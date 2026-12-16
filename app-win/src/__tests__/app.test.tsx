@@ -17,6 +17,43 @@ vi.mock('../api', async (importOriginal) => {
       cancel: vi.fn(),
       openPath: vi.fn(),
       onScanNow: vi.fn(),
+      readConfig: vi.fn(),
+      completeSetup: vi.fn(),
+      getLoginItem: vi.fn(),
+      setLoginItem: vi.fn(),
+      listRoots: vi.fn(),
+      addRoot: vi.fn(),
+      removeRoot: vi.fn(),
+      setConfig: vi.fn(),
+      editSafetyList: vi.fn(),
+      checkUpdates: vi.fn(),
+      listProjects: vi.fn(),
+      setProjectPolicy: vi.fn(),
+      listWorktrees: vi.fn(),
+      listBackups: vi.fn(),
+      pruneBackups: vi.fn(),
+      restoreBackup: vi.fn(),
+      listHistory: vi.fn(),
+      listSchedules: vi.fn(),
+      listSchedulePresets: vi.fn(),
+      addSchedulePreset: vi.fn(),
+      setGuard: vi.fn(),
+      removeSchedule: vi.fn(),
+      enableSchedule: vi.fn(),
+      disableSchedule: vi.fn(),
+      runSchedule: vi.fn(),
+      installScheduler: vi.fn(),
+      uninstallScheduler: vi.fn(),
+      scheduleLog: vi.fn(),
+      listHooks: vi.fn(),
+      installHook: vi.fn(),
+      uninstallHook: vi.fn(),
+      hooksLog: vi.fn(),
+      integrationStatus: vi.fn(),
+      installIntegration: vi.fn(),
+      uninstallIntegration: vi.fn(),
+      listRules: vi.fn(),
+      toggleRule: vi.fn(),
     },
   };
 });
@@ -34,6 +71,23 @@ function cloneFixture(): typeof fixture {
 function scanOutput(report: unknown, runId = 'run'): PooOutput {
   return { runId, code: 0, stdout: JSON.stringify(report), parsed: report };
 }
+
+function output(value: unknown): PooOutput {
+  return { runId: 'test', code: 0, stdout: JSON.stringify(value), parsed: value };
+}
+
+const completedConfig = {
+  setup: { completed_at: 1, by: 'Poo for Windows', notes: null },
+  safety: { auto_max_tier: 'idle', keep: [], check_first: [], disposable: [] },
+  scan: { pace: 'default', hot_minutes: 60, warm_days: 7, idle_days: 3, keep_recent_checkouts: 2, idle_hours: 6, landed_idle_hours: 1, worktree_idle_hours: 4, pr_lookup: true },
+  backup: {},
+  agents: { auto_clean_max_tier: 'cold' },
+  hooks: { on_agent_done: 'landed', remove_landed_worktrees: false, notify: true },
+  updates: { check: true, auto: true },
+  telemetry: { enabled: false },
+  hints: { enabled: false },
+  projects: {},
+};
 
 beforeEach(() => {
   vi.spyOn(Date, 'now').mockReturnValue(FIXED_NOW);
@@ -57,6 +111,17 @@ beforeEach(() => {
   mockedApi.runClean.mockResolvedValue({ runId: 'clean', code: 0, stdout: '{}', parsed: {} });
   mockedApi.cancel.mockResolvedValue(true);
   mockedApi.openPath.mockResolvedValue(undefined);
+  mockedApi.readConfig.mockResolvedValue(output(completedConfig));
+  mockedApi.listRoots.mockResolvedValue(output({ roots: [], detected: false, worktree_homes: [] }));
+  mockedApi.getLoginItem.mockResolvedValue({ enabled: false, command: null });
+  mockedApi.listSchedules.mockResolvedValue(output({ schedules: [], agent_installed: false, agent_loaded: false }));
+  mockedApi.listSchedulePresets.mockResolvedValue(output({ presets: [] }));
+  mockedApi.integrationStatus.mockResolvedValue(output({ targets: [] }));
+  mockedApi.listHooks.mockResolvedValue(output({ targets: [], on_agent_done: 'landed', remove_landed_worktrees: false }));
+  mockedApi.listRules.mockResolvedValue(output({ rules: [] }));
+  mockedApi.listProjects.mockResolvedValue(output({ projects: fixture.projects }));
+  mockedApi.listBackups.mockResolvedValue(output({ backups: [], total_bytes: 0, dir: null, budget_bytes: null, auto_prune_days: 90 }));
+  mockedApi.listHistory.mockResolvedValue(output({ history: [] }));
 });
 
 describe('app shell', () => {
@@ -134,7 +199,8 @@ describe('app shell', () => {
     expect(screen.getByText('58.08 GB free of 523.24 GB')).toBeTruthy();
   });
 
-  it('starts a scan automatically when there is no cached report', async () => {
+  it('shows onboarding when there is no cached report and skips into a scan', async () => {
+    const user = userEvent.setup();
     let resolveScan: ((value: PooOutput) => void) | null = null;
     mockedApi.readReport.mockResolvedValue(null);
     mockedApi.runScan.mockImplementation(() => {
@@ -143,8 +209,10 @@ describe('app shell', () => {
       });
     });
     render(<App initialLocale="en" />);
+    expect(await screen.findByRole('heading', { name: 'Welcome to Poo' })).toBeTruthy();
+    expect(mockedApi.runScan).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Skip setup' }));
     expect(await screen.findByRole('heading', { name: 'No scan yet' })).toBeTruthy();
-    expect(screen.getByText(/Poo looks through your dev folders/)).toBeTruthy();
     expect(mockedApi.runScan).toHaveBeenCalledWith(expect.objectContaining({ full: false }));
     const busy = screen.getAllByRole('button', { name: 'Scanning…' }) as HTMLButtonElement[];
     expect(busy.every((button) => button.disabled)).toBe(true);
@@ -176,6 +244,7 @@ describe('app shell', () => {
     expect(mockedApi.runScan).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole('button', { name: /Settings/ }));
+    await user.click(screen.getByRole('tab', { name: 'About this build' }));
     expect(await screen.findByText('Not found')).toBeTruthy();
     expect(screen.getByText('C:\\state\\report.json')).toBeTruthy();
   });
@@ -186,9 +255,10 @@ describe('app shell', () => {
     await screen.findByText('58.08 GB free of 523.24 GB');
     await user.click(screen.getByRole('button', { name: 'Projects' }));
     expect(screen.getByRole('heading', { name: 'Projects', level: 1 })).toBeTruthy();
-    expect(screen.getByText(/Projects, their policies and their artifacts will live here/)).toBeTruthy();
+    expect((await screen.findAllByText(fixture.projects[0].name)).length).toBeGreaterThan(0);
     await user.click(screen.getByRole('button', { name: 'Backups' }));
     expect(screen.getByRole('heading', { name: 'Backups', level: 1 })).toBeTruthy();
+    expect(await screen.findByText('No backups yet')).toBeTruthy();
   });
 
   it('switches the theme preference to dark and updates the document', async () => {

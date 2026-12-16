@@ -86,6 +86,10 @@ fn safe_token(token: &str, max_len: usize) -> bool {
         && token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
 }
 
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
 /// Validates a plan id against the known plans and the safe-token grammar.
 pub fn validate_plan(plan: &str) -> Result<(), PooError> {
     if !safe_token(plan, MAX_PLAN_LEN) {
@@ -185,6 +189,634 @@ pub fn clean_args(
         args.push("--yes".to_string());
     }
     Ok(args)
+}
+
+const MAX_PATH_LEN: usize = 1024;
+const MAX_NOTE_LEN: usize = 500;
+const MAX_ENTRY_LEN: usize = 512;
+const MAX_TOKEN_LEN: usize = 128;
+
+/// A project policy the CLI accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    Auto,
+    Active,
+    Stale,
+    Protected,
+}
+
+impl Policy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Policy::Auto => "auto",
+            Policy::Active => "active",
+            Policy::Stale => "stale",
+            Policy::Protected => "protected",
+        }
+    }
+}
+
+/// Schedule presets exposed by the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SchedulePreset {
+    Nightly,
+    Quick,
+    Guard,
+    Weekly,
+}
+
+impl SchedulePreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SchedulePreset::Nightly => "nightly",
+            SchedulePreset::Quick => "quick",
+            SchedulePreset::Guard => "guard",
+            SchedulePreset::Weekly => "weekly",
+        }
+    }
+}
+
+/// Hook targets the CLI knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookAgent {
+    Claude,
+    Codex,
+    Antigravity,
+    All,
+}
+
+impl HookAgent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookAgent::Claude => "claude",
+            HookAgent::Codex => "codex",
+            HookAgent::Antigravity => "antigravity",
+            HookAgent::All => "all",
+        }
+    }
+}
+
+/// Integration targets the CLI knows. `All` is valid only for installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IntegrationAgent {
+    Claude,
+    Codex,
+    Antigravity,
+    Cursor,
+    Opencode,
+    Gemini,
+    Windsurf,
+    ClaudeDesktop,
+    Agents,
+    All,
+}
+
+impl IntegrationAgent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IntegrationAgent::Claude => "claude",
+            IntegrationAgent::Codex => "codex",
+            IntegrationAgent::Antigravity => "antigravity",
+            IntegrationAgent::Cursor => "cursor",
+            IntegrationAgent::Opencode => "opencode",
+            IntegrationAgent::Gemini => "gemini",
+            IntegrationAgent::Windsurf => "windsurf",
+            IntegrationAgent::ClaudeDesktop => "claude-desktop",
+            IntegrationAgent::Agents => "agents",
+            IntegrationAgent::All => "all",
+        }
+    }
+}
+
+/// One of the three user safety lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyList {
+    Keep,
+    CheckFirst,
+    Disposable,
+}
+
+impl SafetyList {
+    pub fn key(self) -> &'static str {
+        match self {
+            SafetyList::Keep => "safety.keep",
+            SafetyList::CheckFirst => "safety.check_first",
+            SafetyList::Disposable => "safety.disposable",
+        }
+    }
+}
+
+/// Every config key the renderer may change. Values are validated per key in Rust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SettingKey {
+    #[serde(rename = "safety.auto_max_tier")]
+    SafetyAutoMaxTier,
+    #[serde(rename = "agents.auto_clean_max_tier")]
+    AgentsAutoCleanMaxTier,
+    #[serde(rename = "scan.pace")]
+    ScanPace,
+    #[serde(rename = "scan.hot_minutes")]
+    ScanHotMinutes,
+    #[serde(rename = "scan.warm_days")]
+    ScanWarmDays,
+    #[serde(rename = "scan.idle_days")]
+    ScanIdleDays,
+    #[serde(rename = "scan.idle_hours")]
+    ScanIdleHours,
+    #[serde(rename = "scan.keep_recent_checkouts")]
+    ScanKeepRecentCheckouts,
+    #[serde(rename = "scan.landed_idle_hours")]
+    ScanLandedIdleHours,
+    #[serde(rename = "scan.worktree_idle_hours")]
+    ScanWorktreeIdleHours,
+    #[serde(rename = "scan.pr_lookup")]
+    ScanPrLookup,
+    #[serde(rename = "updates.check")]
+    UpdatesCheck,
+    #[serde(rename = "updates.auto")]
+    UpdatesAuto,
+    #[serde(rename = "telemetry.enabled")]
+    TelemetryEnabled,
+    #[serde(rename = "hints.enabled")]
+    HintsEnabled,
+    #[serde(rename = "hooks.on_agent_done")]
+    HooksOnAgentDone,
+    #[serde(rename = "hooks.remove_landed_worktrees")]
+    HooksRemoveLandedWorktrees,
+    #[serde(rename = "hooks.notify")]
+    HooksNotify,
+    #[serde(rename = "backup.config_files")]
+    BackupConfigFiles,
+    #[serde(rename = "backup.ignored_data")]
+    BackupIgnoredData,
+    #[serde(rename = "backup.stash_dirty")]
+    BackupStashDirty,
+    #[serde(rename = "backup.rescue_branches")]
+    BackupRescueBranches,
+    #[serde(rename = "backup.use_trash")]
+    BackupUseTrash,
+    #[serde(rename = "backup.auto_prune_git")]
+    BackupAutoPruneGit,
+    #[serde(rename = "backup.max_file_bytes")]
+    BackupMaxFileBytes,
+    #[serde(rename = "backup.max_backup_bytes")]
+    BackupMaxBackupBytes,
+    #[serde(rename = "backup.auto_prune_days")]
+    BackupAutoPruneDays,
+}
+
+impl SettingKey {
+    pub fn key(self) -> &'static str {
+        match self {
+            SettingKey::SafetyAutoMaxTier => "safety.auto_max_tier",
+            SettingKey::AgentsAutoCleanMaxTier => "agents.auto_clean_max_tier",
+            SettingKey::ScanPace => "scan.pace",
+            SettingKey::ScanHotMinutes => "scan.hot_minutes",
+            SettingKey::ScanWarmDays => "scan.warm_days",
+            SettingKey::ScanIdleDays => "scan.idle_days",
+            SettingKey::ScanIdleHours => "scan.idle_hours",
+            SettingKey::ScanKeepRecentCheckouts => "scan.keep_recent_checkouts",
+            SettingKey::ScanLandedIdleHours => "scan.landed_idle_hours",
+            SettingKey::ScanWorktreeIdleHours => "scan.worktree_idle_hours",
+            SettingKey::ScanPrLookup => "scan.pr_lookup",
+            SettingKey::UpdatesCheck => "updates.check",
+            SettingKey::UpdatesAuto => "updates.auto",
+            SettingKey::TelemetryEnabled => "telemetry.enabled",
+            SettingKey::HintsEnabled => "hints.enabled",
+            SettingKey::HooksOnAgentDone => "hooks.on_agent_done",
+            SettingKey::HooksRemoveLandedWorktrees => "hooks.remove_landed_worktrees",
+            SettingKey::HooksNotify => "hooks.notify",
+            SettingKey::BackupConfigFiles => "backup.config_files",
+            SettingKey::BackupIgnoredData => "backup.ignored_data",
+            SettingKey::BackupStashDirty => "backup.stash_dirty",
+            SettingKey::BackupRescueBranches => "backup.rescue_branches",
+            SettingKey::BackupUseTrash => "backup.use_trash",
+            SettingKey::BackupAutoPruneGit => "backup.auto_prune_git",
+            SettingKey::BackupMaxFileBytes => "backup.max_file_bytes",
+            SettingKey::BackupMaxBackupBytes => "backup.max_backup_bytes",
+            SettingKey::BackupAutoPruneDays => "backup.auto_prune_days",
+        }
+    }
+}
+
+fn invalid_arg(message: impl Into<String>) -> PooError {
+    PooError::new("invalid", message)
+}
+
+fn validate_token_arg(kind: &str, value: &str) -> Result<String, PooError> {
+    let trimmed = value.trim();
+    if !safe_token(trimmed, MAX_TOKEN_LEN) {
+        return Err(invalid_arg(format!("Invalid {kind}.")));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn path_chars_ok(value: &str) -> bool {
+    value.len() <= MAX_PATH_LEN
+        && !value.is_empty()
+        && !value.starts_with('-')
+        && !value.chars().any(|c| {
+            c.is_control() || matches!(c, '"' | '*' | '?' | '<' | '>' | '|')
+        })
+}
+
+/// A user-supplied folder path: local drive absolute (`C:\...`) normalized by the same rules as
+/// the shell-open path validator, or a `~/...` path stored by config (`poo roots ls`). No
+/// traversal, UNC or device paths.
+pub fn validate_folder_arg(raw: &str) -> Result<String, PooError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PATH_LEN || !path_chars_ok(trimmed) {
+        return Err(invalid_arg("Enter a folder path like C:\\Users\\you\\dev."));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in rest.split(['\\', '/']) {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." || part.contains(':') {
+                return Err(invalid_arg("That path is not a local folder."));
+            }
+            parts.push(part);
+        }
+        if parts.is_empty() {
+            return Err(invalid_arg("Enter a folder path like C:\\Users\\you\\dev."));
+        }
+        return Ok(format!("~/{}", parts.join("/")));
+    }
+    let normalized = crate::commands::validate_open_path(trimmed)
+        .map_err(|_| invalid_arg("Enter a folder path like C:\\Users\\you\\dev."))?;
+    let out = normalized.display().to_string();
+    path_chars_ok(&out).then_some(out).ok_or_else(|| invalid_arg("That path is not a local folder."))
+}
+
+/// A note attached to a project policy: optional, trimmed, bounded, no control characters.
+pub fn validate_note_arg(note: Option<String>) -> Result<Option<String>, PooError> {
+    let Some(note) = note else {
+        return Ok(None);
+    };
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_NOTE_LEN || trimmed.chars().any(|c| c.is_control()) {
+        return Err(invalid_arg("A note must be at most 500 characters on one line."));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// A safety-list entry: `bucket:<id>`, `rule:<id>`, `tag:<name>`, or a folder/glob path.
+/// The CLI validates that referenced buckets, rules and tags exist.
+pub fn validate_safety_entry(raw: &str) -> Result<String, PooError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ENTRY_LEN
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c == '"')
+    {
+        return Err(invalid_arg("Enter a folder, glob, bucket:<id>, rule:<id> or tag:<name>."));
+    }
+    for (prefix, kind) in [("bucket:", "bucket"), ("rule:", "rule"), ("tag:", "tag")] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if !safe_token(rest.trim(), MAX_TOKEN_LEN) {
+                return Err(invalid_arg(format!("Invalid {kind} in that entry.")));
+            }
+            return Ok(trimmed.to_string());
+        }
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") || trimmed.starts_with("**") {
+        if trimmed.split(['\\', '/']).any(|p| p == "..") {
+            return Err(invalid_arg("That entry cannot contain `..`."));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Ok(path) = crate::commands::validate_open_path(trimmed) {
+        return Ok(path.display().to_string());
+    }
+    Err(invalid_arg("Enter a folder, glob, bucket:<id>, rule:<id> or tag:<name>."))
+}
+
+fn parse_bool(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "true" => Some("true"),
+        "false" => Some("false"),
+        _ => None,
+    }
+}
+
+fn parse_int_in(value: &str, min: u32, max: u32) -> Option<String> {
+    let n: u32 = value.trim().parse().ok()?;
+    (min..=max).contains(&n).then(|| n.to_string())
+}
+
+/// Validates a setting value and returns its canonical string form.
+pub fn validate_setting_value(key: SettingKey, value: &str) -> Result<String, PooError> {
+    let bad = || invalid_arg("That value is not valid for this setting.");
+    let out = match key {
+        SettingKey::SafetyAutoMaxTier | SettingKey::AgentsAutoCleanMaxTier => match value.trim() {
+            v @ ("junk" | "cold" | "idle" | "warm") => v.to_string(),
+            _ => return Err(bad()),
+        },
+        SettingKey::ScanPace => match value.trim() {
+            v @ ("relaxed" | "default" | "eager") => v.to_string(),
+            _ => return Err(bad()),
+        },
+        SettingKey::ScanHotMinutes => {
+            parse_int_in(value, 5, 720).ok_or_else(bad)?
+        }
+        SettingKey::ScanWarmDays => parse_int_in(value, 1, 365).ok_or_else(bad)?,
+        SettingKey::ScanIdleDays => parse_int_in(value, 1, 90).ok_or_else(bad)?,
+        SettingKey::ScanIdleHours
+        | SettingKey::ScanLandedIdleHours
+        | SettingKey::ScanWorktreeIdleHours => parse_int_in(value, 1, 168).ok_or_else(bad)?,
+        SettingKey::ScanKeepRecentCheckouts => parse_int_in(value, 0, 20).ok_or_else(bad)?,
+        SettingKey::ScanPrLookup
+        | SettingKey::UpdatesCheck
+        | SettingKey::UpdatesAuto
+        | SettingKey::TelemetryEnabled
+        | SettingKey::HintsEnabled
+        | SettingKey::HooksRemoveLandedWorktrees
+        | SettingKey::HooksNotify
+        | SettingKey::BackupConfigFiles
+        | SettingKey::BackupIgnoredData
+        | SettingKey::BackupStashDirty
+        | SettingKey::BackupRescueBranches
+        | SettingKey::BackupUseTrash
+        | SettingKey::BackupAutoPruneGit => parse_bool(value).ok_or_else(bad)?.to_string(),
+        SettingKey::HooksOnAgentDone => match value.trim() {
+            v @ ("landed" | "always" | "off") => v.to_string(),
+            _ => return Err(bad()),
+        },
+        SettingKey::BackupMaxFileBytes => match value.trim().parse::<u64>() {
+            Ok(v @ (1_000_000 | 5_000_000 | 10_000_000)) => v.to_string(),
+            _ => return Err(bad()),
+        },
+        SettingKey::BackupMaxBackupBytes => match value.trim().parse::<u64>() {
+            Ok(v @ (500_000_000 | 2_000_000_000 | 10_000_000_000)) => v.to_string(),
+            _ => return Err(bad()),
+        },
+        SettingKey::BackupAutoPruneDays => match value.trim().parse::<u32>() {
+            Ok(v @ (0 | 30 | 90 | 180)) => v.to_string(),
+            _ => return Err(bad()),
+        },
+    };
+    Ok(out)
+}
+
+pub fn projects_ls_args() -> Vec<String> {
+    args(&["projects", "ls", "--json"])
+}
+
+pub fn project_set_args(
+    path: &str,
+    policy: Policy,
+    note: Option<String>,
+) -> Result<Vec<String>, PooError> {
+    let path = validate_folder_arg(path)?;
+    let note = validate_note_arg(note)?;
+    let mut argv = args(&["projects", "set", &path, policy.as_str(), "--yes", "--json"]);
+    if let Some(note) = note {
+        argv.insert(4, format!("--note={note}"));
+    }
+    Ok(argv)
+}
+
+pub fn worktrees_args() -> Vec<String> {
+    args(&["worktrees", "--json"])
+}
+
+pub fn roots_ls_args() -> Vec<String> {
+    args(&["roots", "ls", "--json"])
+}
+
+pub fn roots_add_args(path: &str) -> Result<Vec<String>, PooError> {
+    let path = validate_folder_arg(path)?;
+    Ok(args(&["roots", "add", &path, "--yes", "--json"]))
+}
+
+pub fn roots_rm_args(path: &str) -> Result<Vec<String>, PooError> {
+    let path = validate_folder_arg(path)?;
+    Ok(args(&["roots", "rm", &path, "--json"]))
+}
+
+pub fn config_show_args() -> Vec<String> {
+    args(&["config", "show", "--json"])
+}
+
+pub fn config_set_args(key: SettingKey, value: &str) -> Result<Vec<String>, PooError> {
+    let value = validate_setting_value(key, value)?;
+    Ok(args(&["config", "set", key.key(), &value, "--yes", "--json"]))
+}
+
+pub fn config_list_args(list: SafetyList, entry: &str, add: bool) -> Result<Vec<String>, PooError> {
+    let entry = validate_safety_entry(entry)?;
+    let op = if add { "add" } else { "rm" };
+    Ok(args(&["config", op, list.key(), &entry, "--yes", "--json"]))
+}
+
+pub fn history_args(rebuilt: bool, limit: u32) -> Result<Vec<String>, PooError> {
+    if !(1..=500).contains(&limit) {
+        return Err(invalid_arg("History limit must be between 1 and 500."));
+    }
+    let mut argv = args(&["history", "-n", &limit.to_string()]);
+    if rebuilt {
+        argv.push("--rebuilt".to_string());
+    }
+    argv.push("--json".to_string());
+    Ok(argv)
+}
+
+pub fn setup_done_args() -> Vec<String> {
+    args(&["setup", "--done", "--by", "Poo for Windows", "--json"])
+}
+
+pub fn backups_ls_args() -> Vec<String> {
+    args(&["backups", "ls", "--json"])
+}
+
+/// `poo backups prune <ids...> | --older-than Nd | --all [--dry-run] [--yes] --json`.
+/// `--yes` is added only for real prunes; the builder requires exactly one selection kind.
+pub fn backups_prune_args(
+    ids: &[String],
+    older_than_days: Option<u32>,
+    all: bool,
+    dry_run: bool,
+) -> Result<Vec<String>, PooError> {
+    let kinds = usize::from(!ids.is_empty()) + usize::from(older_than_days.is_some()) + usize::from(all);
+    if kinds != 1 {
+        return Err(PooError::new("usage", "Choose backup ids, an age, or all backups."));
+    }
+    let mut argv = args(&["backups", "prune"]);
+    if !ids.is_empty() {
+        if ids.len() > 500 {
+            return Err(PooError::new("usage", "Too many backups for one prune."));
+        }
+        let mut seen = HashSet::new();
+        for id in ids {
+            let id = validate_token_arg("backup id", id)?;
+            if !seen.insert(id.clone()) {
+                return Err(PooError::new("usage", "Duplicate backup id."));
+            }
+            argv.push(id);
+        }
+    }
+    if let Some(days) = older_than_days {
+        if !(1..=3650).contains(&days) {
+            return Err(invalid_arg("Backup age must be between 1 and 3650 days."));
+        }
+        argv.push("--older-than".to_string());
+        argv.push(format!("{days}d"));
+    }
+    if all {
+        argv.push("--all".to_string());
+    }
+    if dry_run {
+        argv.push("--dry-run".to_string());
+    } else {
+        argv.push("--yes".to_string());
+    }
+    argv.push("--json".to_string());
+    Ok(argv)
+}
+
+pub fn backups_restore_args(id: &str, to: Option<&str>) -> Result<Vec<String>, PooError> {
+    let id = validate_token_arg("backup id", id)?;
+    let mut argv = args(&["backups", "restore", &id]);
+    if let Some(dir) = to {
+        let dir = validate_folder_arg(dir)?;
+        argv.push("--to".to_string());
+        argv.push(dir);
+    }
+    argv.push("--yes".to_string());
+    argv.push("--json".to_string());
+    Ok(argv)
+}
+
+pub fn schedule_ls_args() -> Vec<String> {
+    args(&["schedule", "ls", "--json"])
+}
+
+pub fn schedule_presets_args() -> Vec<String> {
+    args(&["schedule", "presets", "--json"])
+}
+
+pub fn schedule_add_preset_args(preset: SchedulePreset) -> Vec<String> {
+    args(&["schedule", "add", preset.as_str(), "--preset", preset.as_str(), "--yes", "--json"])
+}
+
+pub fn schedule_add_guard_args(below: &str, target: &str) -> Result<Vec<String>, PooError> {
+    let below = match below.trim() {
+        v @ ("5G" | "10G" | "20G" | "30G") => v,
+        _ => return Err(invalid_arg("Choose a free-space threshold like 5G, 10G, 20G or 30G.")),
+    };
+    let target = match target.trim() {
+        v @ ("10G" | "20G" | "30G" | "50G" | "100G") => v,
+        _ => return Err(invalid_arg("Choose a target like 10G, 20G, 30G, 50G or 100G.")),
+    };
+    Ok(args(&[
+        "schedule", "add", "guard", "--preset", "guard", "--when-free-below", below, "--target-free",
+        target, "--yes", "--json",
+    ]))
+}
+
+fn validate_schedule_id(id: &str) -> Result<String, PooError> {
+    validate_token_arg("schedule id", id)
+}
+
+pub fn schedule_rm_args(id: &str) -> Result<Vec<String>, PooError> {
+    let id = validate_schedule_id(id)?;
+    Ok(args(&["schedule", "rm", &id, "--json"]))
+}
+
+pub fn schedule_enable_args(id: &str) -> Result<Vec<String>, PooError> {
+    let id = validate_schedule_id(id)?;
+    Ok(args(&["schedule", "enable", &id, "--yes", "--json"]))
+}
+
+pub fn schedule_disable_args(id: &str) -> Result<Vec<String>, PooError> {
+    let id = validate_schedule_id(id)?;
+    Ok(args(&["schedule", "disable", &id, "--json"]))
+}
+
+pub fn schedule_run_args(id: &str, dry_run: bool) -> Result<Vec<String>, PooError> {
+    let id = validate_schedule_id(id)?;
+    let mut argv = args(&["schedule", "run", &id]);
+    if dry_run {
+        argv.push("--dry-run".to_string());
+    }
+    argv.push("--json".to_string());
+    Ok(argv)
+}
+
+pub fn schedule_install_args() -> Vec<String> {
+    args(&["schedule", "install", "--json"])
+}
+
+pub fn schedule_uninstall_args() -> Vec<String> {
+    args(&["schedule", "uninstall", "--json"])
+}
+
+pub fn schedule_log_args(limit: u32) -> Result<Vec<String>, PooError> {
+    if !(1..=200).contains(&limit) {
+        return Err(invalid_arg("Log limit must be between 1 and 200."));
+    }
+    Ok(args(&["schedule", "log", "-n", &limit.to_string(), "--json"]))
+}
+
+pub fn hooks_status_args() -> Vec<String> {
+    args(&["hooks", "status", "--json"])
+}
+
+pub fn hooks_install_args(agent: HookAgent) -> Vec<String> {
+    args(&["hooks", "install", agent.as_str(), "--yes", "--json"])
+}
+
+pub fn hooks_uninstall_args(agent: HookAgent) -> Vec<String> {
+    args(&["hooks", "uninstall", agent.as_str(), "--json"])
+}
+
+pub fn hooks_log_args(limit: u32) -> Result<Vec<String>, PooError> {
+    if !(1..=200).contains(&limit) {
+        return Err(invalid_arg("Log limit must be between 1 and 200."));
+    }
+    Ok(args(&["hooks", "log", "-n", &limit.to_string(), "--json"]))
+}
+
+pub fn integration_status_args() -> Vec<String> {
+    args(&["integration", "status", "--json"])
+}
+
+pub fn integration_install_args(agent: IntegrationAgent) -> Vec<String> {
+    args(&["integration", "install", agent.as_str(), "--yes", "--json"])
+}
+
+pub fn integration_uninstall_args(agent: IntegrationAgent) -> Result<Vec<String>, PooError> {
+    if agent == IntegrationAgent::All {
+        return Err(PooError::new("usage", "Choose one agent to uninstall."));
+    }
+    Ok(args(&["integration", "uninstall", agent.as_str(), "--json"]))
+}
+
+pub fn rules_ls_args() -> Vec<String> {
+    args(&["rules", "ls", "--json"])
+}
+
+pub fn rule_toggle_args(id: &str, enable: bool) -> Result<Vec<String>, PooError> {
+    let id = validate_token_arg("rule id", id)?;
+    if enable {
+        Ok(args(&["rules", "enable", &id, "--yes", "--json"]))
+    } else {
+        Ok(args(&["rules", "disable", &id, "--json"]))
+    }
+}
+
+pub fn update_check_args() -> Vec<String> {
+    args(&["update", "--check", "--json"])
 }
 
 /// Whether a run id is safe to use in a cancel-file name.

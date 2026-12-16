@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { api, errorText, newRunId, toPooError, type PooStatus } from './api';
+import { outputJson, parseConfig, type AppConfig } from './data';
 import { useI18n } from './i18n/context';
 import {
   cleanIdsForMode,
@@ -31,7 +32,16 @@ import {
 } from './model';
 import { DEFAULT_BROWSE_FILTER, type BrowseFilterState } from './browse';
 
-export type View = 'overview' | 'browse' | 'projects' | 'worktrees' | 'downloads' | 'backups' | 'settings';
+export type View =
+  | 'overview'
+  | 'browse'
+  | 'projects'
+  | 'worktrees'
+  | 'downloads'
+  | 'elsewhere'
+  | 'backups'
+  | 'history'
+  | 'settings';
 
 export interface CleanRequest {
   kind: 'plan' | 'selection';
@@ -90,6 +100,7 @@ export interface PooContextValue {
   cleanRequest: CleanRequest | null;
   openPlanClean: (planId: string) => Promise<void>;
   openSelectionClean: () => void;
+  openItemsClean: (items: Item[]) => void;
   setCleanMode: (mode: CleanMode) => void;
   closeClean: () => void;
   cleanRun: CleanRunState | null;
@@ -99,10 +110,33 @@ export interface PooContextValue {
   revealPath: (path: string) => Promise<void>;
   toast: string | null;
   flash: (message: string) => void;
+  config: AppConfig | null;
+  loadConfig: () => Promise<AppConfig | null>;
+  showOnboarding: boolean;
+  finishOnboarding: () => Promise<void>;
+  skipOnboarding: () => void;
+  startOnboarding: () => void;
 }
 
 const PooContext = createContext<PooContextValue | null>(null);
 const STALE_REPORT_SECONDS = 30 * 60;
+const ONBOARDING_KEY = 'poo.onboarding.skipped';
+
+function onboardingSkipped(): boolean {
+  try {
+    return localStorage.getItem(ONBOARDING_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markOnboardingSkipped() {
+  try {
+    localStorage.setItem(ONBOARDING_KEY, '1');
+  } catch {
+    // Storage can be unavailable; the choice still applies for this session.
+  }
+}
 
 export function PooProvider({ children }: { children: ReactNode }) {
   const { t } = useI18n();
@@ -124,6 +158,8 @@ export function PooProvider({ children }: { children: ReactNode }) {
   const previewSeq = useRef(0);
   const [lastClean, setLastClean] = useState<CleanResult | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [showOnboarding, setShowOnboarding] = useState(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scanRef = useRef<(full?: boolean) => Promise<void>>(async () => {});
 
@@ -153,6 +189,18 @@ export function PooProvider({ children }: { children: ReactNode }) {
       setReportLoaded(true);
     } catch {
       // Keep the report already on screen; the next scan replaces it.
+    }
+  }, []);
+
+  const loadConfig = useCallback(async (): Promise<AppConfig | null> => {
+    try {
+      const out = await api.readConfig();
+      const parsed = parseConfig(outputJson(out));
+      setConfig(parsed);
+      return parsed;
+    } catch (e) {
+      setError(errorText(e));
+      return null;
     }
   }, []);
 
@@ -209,6 +257,18 @@ export function PooProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         if (!cancelled) setError(errorText(e));
       }
+      let loadedConfig: AppConfig | null = null;
+      if (cliFound) {
+        try {
+          const out = await api.readConfig();
+          if (cancelled) return;
+          loadedConfig = parseConfig(outputJson(out));
+          setConfig(loadedConfig);
+        } catch {
+          // An older CLI without `config show` still lets the rest of the app work.
+        }
+      }
+      if (cancelled) return;
       let loaded: Report | null = null;
       try {
         const raw = await api.readReport();
@@ -226,8 +286,13 @@ export function PooProvider({ children }: { children: ReactNode }) {
       }
       if (cancelled) return;
       setReportLoaded(true);
+      const setupDone = loadedConfig
+        ? loadedConfig.setup.completed_at !== null && loadedConfig.setup.completed_at !== undefined
+        : loaded !== null;
+      const onboard = cliFound && !onboardingSkipped() && (!loaded || !setupDone);
+      setShowOnboarding(onboard);
       const age = loaded ? Date.now() / 1000 - loaded.scanned_at : Number.POSITIVE_INFINITY;
-      if (cliFound && age > STALE_REPORT_SECONDS) {
+      if (cliFound && !onboard && age > STALE_REPORT_SECONDS) {
         void scanRef.current();
       }
     };
@@ -385,6 +450,27 @@ export function PooProvider({ children }: { children: ReactNode }) {
       previewError: null,
     });
   }, [selectedItems, t, updateCleanRun]);
+
+  const openItemsClean = useCallback(
+    (items: Item[]) => {
+      if (items.length === 0) return;
+      updateCleanRun(null);
+      setCleanRequest({
+        kind: 'selection',
+        name: t('windows.selectedCount', { count: items.length }),
+        description: '',
+        bytes: items.reduce((sum, item) => sum + item.total_bytes, 0),
+        count: items.length,
+        items,
+        mode: 'safe',
+        modes: modesUpTo(cleanModeFor(items)),
+        previewLoading: false,
+        previewFailed: false,
+        previewError: null,
+      });
+    },
+    [t, updateCleanRun],
+  );
 
   const fetchPlanPreview = useCallback(async (planId: string, mode: CleanMode, seq: number) => {
     try {
@@ -614,6 +700,31 @@ export function PooProvider({ children }: { children: ReactNode }) {
     toastTimer.current = setTimeout(() => setToast(null), 2500);
   }, []);
 
+  const skipOnboarding = useCallback(() => {
+    markOnboardingSkipped();
+    setShowOnboarding(false);
+    setView('overview');
+    void scanRef.current();
+  }, []);
+
+  const finishOnboarding = useCallback(async () => {
+    await api.completeSetup();
+    try {
+      const out = await api.readConfig();
+      setConfig(parseConfig(outputJson(out)));
+    } catch {
+      // The setup flag was saved; a config read is a best-effort refresh.
+    }
+    markOnboardingSkipped();
+    setShowOnboarding(false);
+    setView('overview');
+    await scanRef.current();
+  }, []);
+
+  const startOnboarding = useCallback(() => {
+    setShowOnboarding(true);
+  }, []);
+
   const value = useMemo<PooContextValue>(
     () => ({
       status,
@@ -643,6 +754,7 @@ export function PooProvider({ children }: { children: ReactNode }) {
       cleanRequest,
       openPlanClean,
       openSelectionClean,
+      openItemsClean,
       setCleanMode,
       closeClean,
       cleanRun,
@@ -652,6 +764,12 @@ export function PooProvider({ children }: { children: ReactNode }) {
       revealPath,
       toast,
       flash,
+      config,
+      loadConfig,
+      showOnboarding,
+      finishOnboarding,
+      skipOnboarding,
+      startOnboarding,
     }),
     [
       status,
@@ -679,6 +797,7 @@ export function PooProvider({ children }: { children: ReactNode }) {
       cleanRequest,
       openPlanClean,
       openSelectionClean,
+      openItemsClean,
       setCleanMode,
       closeClean,
       cleanRun,
@@ -688,6 +807,12 @@ export function PooProvider({ children }: { children: ReactNode }) {
       revealPath,
       toast,
       flash,
+      config,
+      loadConfig,
+      showOnboarding,
+      finishOnboarding,
+      skipOnboarding,
+      startOnboarding,
     ],
   );
 

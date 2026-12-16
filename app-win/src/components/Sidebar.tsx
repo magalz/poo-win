@@ -10,7 +10,9 @@ const SECTIONS: Array<{ view: View; icon: IconName; labelKey: string }> = [
   { view: 'projects', icon: 'projects', labelKey: 'Projects' },
   { view: 'worktrees', icon: 'worktrees', labelKey: 'Worktrees' },
   { view: 'downloads', icon: 'downloads', labelKey: 'Big Downloads' },
+  { view: 'elsewhere', icon: 'elsewhere', labelKey: 'windows.elsewhere' },
   { view: 'backups', icon: 'backups', labelKey: 'Backups' },
+  { view: 'history', icon: 'history', labelKey: 'windows.history' },
   { view: 'settings', icon: 'settings', labelKey: 'windows.settings' },
 ];
 

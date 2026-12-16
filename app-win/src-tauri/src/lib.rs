@@ -3,6 +3,7 @@
 
 mod cli;
 mod commands;
+mod extra;
 mod paths;
 mod process;
 
@@ -108,6 +109,43 @@ pub fn run() {
             commands::poo_cancel,
             commands::poo_read_report,
             commands::poo_open_path,
+            extra::poo_config_show,
+            extra::poo_complete_setup,
+            extra::poo_projects_ls,
+            extra::poo_project_set,
+            extra::poo_worktrees,
+            extra::poo_roots_ls,
+            extra::poo_root_add,
+            extra::poo_root_rm,
+            extra::poo_history,
+            extra::poo_backups_ls,
+            extra::poo_backups_prune,
+            extra::poo_backups_restore,
+            extra::poo_schedule_ls,
+            extra::poo_schedule_presets,
+            extra::poo_schedule_add_preset,
+            extra::poo_schedule_set_guard,
+            extra::poo_schedule_remove,
+            extra::poo_schedule_enable,
+            extra::poo_schedule_disable,
+            extra::poo_schedule_run,
+            extra::poo_schedule_install,
+            extra::poo_schedule_uninstall,
+            extra::poo_schedule_log,
+            extra::poo_hooks_status,
+            extra::poo_hooks_install,
+            extra::poo_hooks_uninstall,
+            extra::poo_hooks_log,
+            extra::poo_integration_status,
+            extra::poo_integration_install,
+            extra::poo_integration_uninstall,
+            extra::poo_rules_ls,
+            extra::poo_rule_toggle,
+            extra::poo_set_config,
+            extra::poo_config_list_edit,
+            extra::poo_check_updates,
+            extra::poo_login_item_get,
+            extra::poo_login_item_set,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Poo");

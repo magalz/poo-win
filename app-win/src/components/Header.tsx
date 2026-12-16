@@ -11,7 +11,9 @@ const VIEW_TITLE_KEY: Record<View, string> = {
   projects: 'Projects',
   worktrees: 'Worktrees',
   downloads: 'Big Downloads',
+  elsewhere: 'windows.elsewhere',
   backups: 'Backups',
+  history: 'windows.history',
   settings: 'windows.settings',
 };
 

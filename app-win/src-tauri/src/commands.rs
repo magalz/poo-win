@@ -182,12 +182,12 @@ pub fn begin_clean_run(inner: &Arc<Inner>, run_id: &str) -> Result<CleanRunGuard
     Ok(CleanRunGuard { inner: inner.clone(), run_id: run_id.to_string(), token, path })
 }
 
-fn missing_cli() -> PooError {
+pub(crate) fn missing_cli() -> PooError {
     PooError::new("missing", "The poo command-line tool was not found.")
         .with_hint("Reinstall Poo, or set POO_BIN to a poo.exe for development.")
 }
 
-fn base_env() -> Vec<(String, String)> {
+pub(crate) fn base_env() -> Vec<(String, String)> {
     vec![
         ("POO_CLIENT".to_string(), "app".to_string()),
         ("POO_AGENT".to_string(), "0".to_string()),
@@ -248,6 +248,24 @@ fn output_from(run_id: String, outcome: RunOutcome) -> Result<PooOutput, PooErro
     }
     let parsed = serde_json::from_str::<serde_json::Value>(outcome.stdout.trim()).ok();
     Ok(PooOutput { run_id, code: outcome.code, stdout: outcome.stdout, parsed })
+}
+
+/// Runs a typed CLI invocation built by the Rust builders in `cli.rs` and returns its parsed
+/// JSON output. No caller-supplied argv reaches this function.
+pub(crate) async fn run_typed_cli(
+    app: AppHandle,
+    state: &State<'_, AppState>,
+    args: Vec<String>,
+    timeout: Duration,
+) -> Result<PooOutput, PooError> {
+    let run_id = resolve_run_id(None)?;
+    let inner = state.inner.clone();
+    let Some(program) = resolve_cli(&inner) else {
+        return Err(missing_cli());
+    };
+    let outcome =
+        execute_cli(app, program, args, base_env(), timeout, run_id.clone(), None).await?;
+    output_from(run_id, outcome)
 }
 
 /// Runs `poo scan --progress --json` (with `--full` when asked) and streams progress events.

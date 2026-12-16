@@ -4,6 +4,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { CleanMode } from './model';
+import type {
+  HookAgentValue,
+  IntegrationAgentValue,
+  PolicyValue,
+  SafetyListValue,
+  SchedulePresetValue,
+  SettingKeyValue,
+} from './data';
 
 export const EVENTS = {
   stderr: 'poo://stderr',
@@ -96,6 +104,17 @@ export function newRunId(): string {
 
 function inTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+async function invokeCommand(command: string, payload?: Record<string, unknown>): Promise<PooOutput> {
+  if (!inTauri()) {
+    throw new PooError({ kind: 'missing', message: 'The Poo desktop shell is not available in a browser.' });
+  }
+  try {
+    return await invoke<PooOutput>(command, payload);
+  } catch (error) {
+    throw toPooError(error);
+  }
 }
 
 async function listenFor<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
@@ -200,6 +219,178 @@ export const api = {
   /** Reveals an item's folder in Explorer (selecting the item when it is a file). */
   async openPath(path: string): Promise<void> {
     await invoke<void>('poo_open_path', { path });
+  },
+
+  async readConfig(): Promise<PooOutput> {
+    return invokeCommand('poo_config_show');
+  },
+
+  async completeSetup(): Promise<PooOutput> {
+    return invokeCommand('poo_complete_setup');
+  },
+
+  async listProjects(): Promise<PooOutput> {
+    return invokeCommand('poo_projects_ls');
+  },
+
+  async setProjectPolicy(path: string, policy: PolicyValue, note?: string): Promise<PooOutput> {
+    return invokeCommand('poo_project_set', { path, policy, note: note ?? null });
+  },
+
+  async listWorktrees(): Promise<PooOutput> {
+    return invokeCommand('poo_worktrees');
+  },
+
+  async listRoots(): Promise<PooOutput> {
+    return invokeCommand('poo_roots_ls');
+  },
+
+  async addRoot(path: string): Promise<PooOutput> {
+    return invokeCommand('poo_root_add', { path });
+  },
+
+  async removeRoot(path: string): Promise<PooOutput> {
+    return invokeCommand('poo_root_rm', { path });
+  },
+
+  async listHistory(rebuilt = false, limit = 100): Promise<PooOutput> {
+    return invokeCommand('poo_history', { rebuilt, limit });
+  },
+
+  async listBackups(): Promise<PooOutput> {
+    return invokeCommand('poo_backups_ls');
+  },
+
+  async pruneBackups(opts: {
+    ids?: string[];
+    olderThanDays?: number;
+    all?: boolean;
+    dryRun?: boolean;
+  }): Promise<PooOutput> {
+    return invokeCommand('poo_backups_prune', {
+      ids: opts.ids ?? null,
+      olderThanDays: opts.olderThanDays ?? null,
+      all: opts.all ?? false,
+      dryRun: opts.dryRun ?? false,
+    });
+  },
+
+  async restoreBackup(id: string, to?: string): Promise<PooOutput> {
+    return invokeCommand('poo_backups_restore', { id, to: to ?? null });
+  },
+
+  async listSchedules(): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_ls');
+  },
+
+  async listSchedulePresets(): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_presets');
+  },
+
+  async addSchedulePreset(preset: SchedulePresetValue): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_add_preset', { preset });
+  },
+
+  async setGuard(enabled: boolean, whenFreeBelow: string, targetFree: string): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_set_guard', { enabled, whenFreeBelow, targetFree });
+  },
+
+  async removeSchedule(id: string): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_remove', { id });
+  },
+
+  async enableSchedule(id: string): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_enable', { id });
+  },
+
+  async disableSchedule(id: string): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_disable', { id });
+  },
+
+  async runSchedule(id: string, dryRun = false): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_run', { id, dryRun });
+  },
+
+  async installScheduler(): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_install');
+  },
+
+  async uninstallScheduler(): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_uninstall');
+  },
+
+  async scheduleLog(limit = 50): Promise<PooOutput> {
+    return invokeCommand('poo_schedule_log', { limit });
+  },
+
+  async listHooks(): Promise<PooOutput> {
+    return invokeCommand('poo_hooks_status');
+  },
+
+  async installHook(agent: HookAgentValue): Promise<PooOutput> {
+    return invokeCommand('poo_hooks_install', { agent });
+  },
+
+  async uninstallHook(agent: HookAgentValue): Promise<PooOutput> {
+    return invokeCommand('poo_hooks_uninstall', { agent });
+  },
+
+  async hooksLog(limit = 50): Promise<PooOutput> {
+    return invokeCommand('poo_hooks_log', { limit });
+  },
+
+  async integrationStatus(): Promise<PooOutput> {
+    return invokeCommand('poo_integration_status');
+  },
+
+  async installIntegration(agent: IntegrationAgentValue): Promise<PooOutput> {
+    return invokeCommand('poo_integration_install', { agent });
+  },
+
+  async uninstallIntegration(agent: IntegrationAgentValue): Promise<PooOutput> {
+    return invokeCommand('poo_integration_uninstall', { agent });
+  },
+
+  async listRules(): Promise<PooOutput> {
+    return invokeCommand('poo_rules_ls');
+  },
+
+  async toggleRule(id: string, enabled: boolean): Promise<PooOutput> {
+    return invokeCommand('poo_rule_toggle', { id, enabled });
+  },
+
+  async setConfig(key: SettingKeyValue, value: string): Promise<PooOutput> {
+    return invokeCommand('poo_set_config', { key, value });
+  },
+
+  async editSafetyList(listName: SafetyListValue, entry: string, add: boolean): Promise<PooOutput> {
+    return invokeCommand('poo_config_list_edit', { list: listName, entry, add });
+  },
+
+  async checkUpdates(): Promise<PooOutput> {
+    return invokeCommand('poo_check_updates');
+  },
+
+  async getLoginItem(): Promise<{ enabled: boolean; command: string | null }> {
+    if (!inTauri()) {
+      throw new PooError({ kind: 'missing', message: 'The Poo desktop shell is not available in a browser.' });
+    }
+    try {
+      return await invoke<{ enabled: boolean; command: string | null }>('poo_login_item_get');
+    } catch (error) {
+      throw toPooError(error);
+    }
+  },
+
+  async setLoginItem(enabled: boolean): Promise<{ enabled: boolean; command: string | null }> {
+    if (!inTauri()) {
+      throw new PooError({ kind: 'missing', message: 'The Poo desktop shell is not available in a browser.' });
+    }
+    try {
+      return await invoke<{ enabled: boolean; command: string | null }>('poo_login_item_set', { enabled });
+    } catch (error) {
+      throw toPooError(error);
+    }
   },
 
   /** Tray "Scan Now": the shell shows the window and asks the UI to scan. */
