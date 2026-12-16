@@ -408,7 +408,7 @@ Regenerate after changing the Swift catalogs: `pnpm i18n:export`.
   "not configured" and never downloads anything. The Tauri signing key
   (`TAURI_SIGNING_PRIVATE_KEY`, optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) signs the
   installer `.sig` after bundling finishes, with the release version bound into the signature's
-  trusted comment (`--app-version` is passed by `tauri build`); the workflow disables updater
+  trusted comment (Tauri writes the version from the merged config during `tauri build`); the workflow disables updater
   artifacts when the key, the public key or the Authenticode certificate is missing, and the
   publish job then omits `latest-win.json`. A signed installer built without updater keys is
   still published under its normal name, with release notes saying automatic updates are not

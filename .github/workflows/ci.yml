@@ -92,7 +92,7 @@ jobs:
       - name: PowerShell scripts parse
         shell: pwsh
         run: |
-          foreach ($file in @('install.ps1', 'scripts/windows-vm-acceptance.ps1')) {
+          foreach ($file in @('install.ps1', 'scripts/windows-vm-acceptance.ps1', 'app-win/scripts/sign-windows.ps1')) {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$tokens, [ref]$errors) | Out-Null
