@@ -240,10 +240,14 @@ The debug build of the app was launched against an isolated throwaway profile wi
 sandbox report, and the rendered WebView2 UI was inspected: first frame from the cached
 report, the overview (plans and clean buttons), Browse navigation and Settings all render
 and talk to the bundle through the typed commands; a second launch exits and focuses the
-running instance. Screenshots: [overview](images/windows-overview.png),
-[browse](images/windows-browse.png), [settings](images/windows-settings.png). This was a
-debug build without a real Authenticode certificate or signed updater; the clean-VM flow
-remains the release gate in [windows-acceptance.md](windows-acceptance.md).
+running instance. The clean dialog was also exercised live: preview (plan command), the
+confirmation with the permanent-delete warning, the real clean of a sandbox `rust.target`
+and the post-clean rescan all completed through the bundled CLI. Screenshots:
+[overview](images/windows-overview.png), [browse](images/windows-browse.png),
+[clean dialog](images/windows-clean-dialog.png), [clean result](images/windows-clean-result.png),
+[settings](images/windows-settings.png). This was a debug build without a real Authenticode
+certificate or signed updater; the clean-VM flow remains the release gate in
+[windows-acceptance.md](windows-acceptance.md).
 
 ## Acceptance
 
