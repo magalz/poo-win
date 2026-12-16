@@ -25,6 +25,10 @@ pub fn git(dir: &Path, args: &[&str], timeout: u64) -> Option<String> {
 
 pub fn worktrees(repo: &Path) -> Vec<WorktreeInfo> {
     let Some(out) = git(repo, &["worktree", "list", "--porcelain"], 10) else { return vec![] };
+    worktrees_from_porcelain(&out)
+}
+
+fn worktrees_from_porcelain(out: &str) -> Vec<WorktreeInfo> {
     let mut list = vec![];
     let mut cur: Option<WorktreeInfo> = None;
     for line in out.lines() {
@@ -508,4 +512,28 @@ pub fn agent_for_path(path: &Path, homes: &[(PathBuf, String)]) -> Option<String
         ("/.terragon/", "terragon"),
     ];
     guesses.iter().find(|(m, _)| s.contains(m)).map(|(_, a)| a.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_porcelain_handles_crlf_and_windows_paths() {
+        let out = "worktree C:/repo/main\r\nHEAD abc\r\nbranch refs/heads/main\r\n\r\nworktree C:\\repo\\linked wt\r\nHEAD def\r\nbranch refs/heads/feature\r\ndetached\r\nlocked reason\r\nprunable gitdir file points to non-existent location\r\n";
+        let list = worktrees_from_porcelain(out);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].path.to_string_lossy(), "C:/repo/main");
+        assert_eq!(list[0].branch.as_deref(), Some("main"));
+        assert_eq!(list[0].head.as_deref(), Some("abc"));
+        assert!(list[0].is_main);
+        assert!(!list[0].detached);
+        assert_eq!(list[1].path.to_string_lossy(), "C:\\repo\\linked wt");
+        assert_eq!(list[1].branch.as_deref(), Some("feature"));
+        assert_eq!(list[1].head.as_deref(), Some("def"));
+        assert!(!list[1].is_main);
+        assert!(list[1].detached);
+        assert!(list[1].locked);
+        assert!(list[1].prunable);
+    }
 }

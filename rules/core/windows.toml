@@ -665,3 +665,52 @@ each = true
 min_age_days = 7
 cost = "none"
 description = "Per-user Windows Error Reporting crash report archives and queued reports older than a week; Windows starts fresh ones."
+
+# ---------------------------------------------------------------------------
+# App leftovers
+# ---------------------------------------------------------------------------
+
+[[rule]]
+id = "windows.leftovers-local"
+name = "Local data of uninstalled apps"
+bucket = "junk"
+group = "App leftovers"
+kind = "provider"
+provider = "app-leftovers"
+paths = ["~/AppData/Local/*"]
+params.locations = ["~/AppData/Local"]
+exclude = [
+  "windows", "microsoft", "packages", "programs", "programdata", "temp", "tmp", "docker",
+  "crashdumps", "d3dscache", "dbg", "elevateddiagnostics", "fontcache", "grouppolicy", "iconcache",
+  "inetcache", "connecteddevicesplatform", "peerdistrepub", "publishers", "virtualstore",
+  "temporary internet files", "history", "assembly", "net", "comms", "poo", "poo-cli",
+  "packageddownloads", "placeholdertilelogfolder", "usoshared", "windowsapps", "modifiablewindowsapps",
+  "common files", "application data", "local settings", "start menu", "recent", "sendto", "templates",
+  "cache", "caches", "cookies", "user data", "google", "mozilla", "brave*", "chrome", "chromium",
+  "edge", "firefox", "opera", "vivaldi", "yandex", "webkit", "webview*",
+  "*microsoft*", "*google*", "*mozilla*", "*windows*",
+  "*1password*", "*agilebits*", "*bitwarden*", "*lastpass*", "*dashlane*", "*keepass*", "*enpass*",
+  "*proton*", "*tailscale*", "*wireguard*", "*nordvpn*", "*expressvpn*", "*surfshark*", "*windscribe*",
+  "*openvpn*", "*anyconnect*", "*globalprotect*", "*zscaler*", "*mullvad*",
+  "*dropbox*", "*onedrive*", "*googledrive*", "*google drive*", "*icloud*", "*nextcloud*", "*seafile*",
+  "*jamf*", "*kandji*", "*mosyle*", "*munki*", "*crowdstrike*", "*sentinelone*", "*kolide*", "*tanium*",
+  "*carbonblack*", "*defender*", "*antivirus*",
+  "*credential*", "*secret*", "*token*", "*keychain*", "*keystore*", "*certificate*", "*password*",
+  "*login data*", "*cookies*", "*key4.db*", "*logins.json*",
+  "*chrome*", "*chromium*", "*edge*", "*brave*", "*firefox*", "*opera*", "*vivaldi*", "*yandex*",
+  "*user data*", "*profile*", "*slack*", "*discord*", "*signal*", "*telegram*", "*whatsapp*",
+  "*zoom*", "*teams*", "*outlook*", "*thunderbird*", "*mail*",
+  "*docker*", "*wsl*", "*lxss*", "*vmware*", "*virtualbox*", "*parallels*", "*hyper-v*", "*podman*",
+  "*orbstack*", "*steam*", "*valve*", "*epic*", "*battle.net*", "*riot*", "*ubisoft*", "*gog*", "*adobe*",
+  "npm-cache", "pnpm", "pnpm-cache", "yarn", "pip", "uv", "pypoetry", "nuget", "node-gyp", "node",
+  "electron", "electron-builder", "ms-playwright", "cypress", "pub", "arduino15", "go-build",
+  "golangci-lint", "gopls", "staticcheck", "goimports", "zig", "ccache", "deno", "unity", "unrealengine",
+  "jetbrains", "android", "jupyter", "scoop", "chocolatey", "winget", "wer",
+]
+cost = "none"
+tier = "review"
+min_age_days = 30
+tags = ["windows", "leftovers", "app-data", "uninstalled"]
+stacks = ["windows"]
+description = "Folders directly under AppData/Local named after apps that are no longer installed; they can hold local settings, caches or logs, so they are only shown for review."
+recommend = "Open the folder before deleting it. Reinstalling the app picks its local data up again; AppData/Roaming, Packages and sensitive app data are never offered."
