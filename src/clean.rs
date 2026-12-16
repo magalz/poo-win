@@ -893,12 +893,6 @@ fn trash_dir_for(p: &Path) -> Result<PathBuf, String> {
     Ok(root.join(".Trashes").join(unsafe { libc::getuid() }.to_string()))
 }
 
-/// The Trash for `p`. Not supported on Windows.
-#[cfg(windows)]
-fn trash_dir_for(_p: &Path) -> Result<PathBuf, String> {
-    Err("Trash is not yet supported on Windows".into())
-}
-
 #[cfg(unix)]
 fn trash_path(p: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(p) {
@@ -919,7 +913,11 @@ fn trash_path(p: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn trash_path(p: &Path) -> Result<(), String> {
-    trash_dir_for(p).map(|_| ())
+    match std::fs::symlink_metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GONE.into()),
+        _ => {}
+    }
+    crate::recycle_bin::recycle(p)
 }
 
 /// Erases what earlier cleans left in the graveyard, waiting for a reaper already at it.

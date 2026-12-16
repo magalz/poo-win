@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +10,29 @@ pub fn plural(n: u64, one: &str) -> String {
 
 pub fn home() -> PathBuf {
     crate::platform::home()
+}
+
+/// The running executable's path as a normal display/spawn path (without Windows'
+/// `\\?\` verbatim prefix), falling back to `poo` when it cannot be read.
+pub fn current_exe_path() -> String {
+    let fallback = if cfg!(windows) { "poo.exe" } else { "poo" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(|p| {
+            let s = p.to_string_lossy().into_owned();
+            #[cfg(windows)]
+            {
+                if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                    return format!(r"\\{}", rest);
+                }
+                if let Some(rest) = s.strip_prefix(r"\\?\") {
+                    return rest.to_string();
+                }
+            }
+            s
+        })
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// Folders only Full Disk Access can list, in the order they are tried. macOS 27 no longer
@@ -326,10 +349,12 @@ pub fn run_capture(cmd: &[&str], timeout_secs: u64) -> Option<String> {
 
 pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut c = Command::new(cmd.first()?);
-    c.args(&cmd[1..])
-        .env("PATH", tool_path(cmd.first()?))
+    use std::process::Stdio;
+    let argv: Vec<String> = cmd.iter().map(|s| s.to_string()).collect();
+    let first = cmd.first()?;
+    let program = which(first).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| first.to_string());
+    let mut c = build_command(&argv).ok()?;
+    c.env("PATH", tool_path(&program))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -380,15 +405,17 @@ pub enum Probe {
 /// Runs a probe with a timeout, optionally feeding stdin. Never through a shell.
 pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Probe {
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let Some(bin) = argv.first() else { return Probe::Unknown("empty command".into()) };
     // The same tool, wherever poo was started from: a full PATH, and the home folder as the
     // working folder (the app and launchd start in /, where pnpm looks for a store on the
     // read-only system volume).
     let program = which(bin).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| bin.clone());
-    let mut c = Command::new(&program);
-    c.args(&argv[1..])
-        .env("PATH", tool_path(&program))
+    let mut c = match build_command(argv) {
+        Ok(c) => c,
+        Err(e) => return Probe::Unknown(e),
+    };
+    c.env("PATH", tool_path(&program))
         .current_dir(home())
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -440,6 +467,8 @@ pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Pr
 /// Where developer tools live besides PATH. The app and launchd start poo with a minimal
 /// PATH (/usr/bin:/bin:...), so a tool the user's shell finds must still be found here.
 pub fn tool_dirs() -> Vec<PathBuf> {
+    #[cfg(not(windows))]
+    {
     let h = home();
     let mut v: Vec<PathBuf> = [
         ".cargo/bin", ".local/bin", ".bun/bin", ".volta/bin", ".deno/bin", "go/bin", "Library/pnpm",
@@ -455,15 +484,275 @@ pub fn tool_dirs() -> Vec<PathBuf> {
             .map(PathBuf::from),
     );
     v
+    }
+    #[cfg(windows)]
+    {
+        let h = home();
+        let mut v: Vec<PathBuf> = [".cargo/bin", ".local/bin", ".bun/bin", ".volta/bin", ".deno/bin", "go/bin", ".dotnet/tools"]
+            .iter()
+            .map(|d| h.join(d))
+            .collect();
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            v.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let local = PathBuf::from(local);
+            v.push(local.join("pnpm").join("bin"));
+            v.push(local.join("Microsoft").join("WindowsApps"));
+            v.push(local.join("agy").join("bin"));
+        }
+        v
+    }
 }
 
 pub fn which(bin: &str) -> Option<PathBuf> {
-    if bin.contains('/') || (cfg!(windows) && bin.contains('\\')) {
-        let p = PathBuf::from(bin);
-        return p.is_file().then_some(p);
+    #[cfg(windows)]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let pathext = std::env::var("PATHEXT").unwrap_or_default();
+        return which_windows_in(bin, &path, &pathext, &tool_dirs());
     }
+    #[cfg(not(windows))]
+    {
+        if bin.contains('/') {
+            let p = PathBuf::from(bin);
+            return p.is_file().then_some(p);
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path).chain(tool_dirs()).map(|d| d.join(bin)).find(|p| p.is_file())
+    }
+}
+
+/// Whether `path` names a Windows batch shim (`.cmd` or `.bat`, in any case).
+pub fn is_batch_shim(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("cmd") | Some("bat")
+    )
+}
+
+fn has_extension(path: &Path, ext: &str) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn windows_runnable_ext(ext: &str) -> bool {
+    matches!(ext.to_ascii_lowercase().as_str(), ".com" | ".exe" | ".bat" | ".cmd")
+}
+
+fn windows_pathext(pathext: &str) -> Vec<String> {
+    let raw = if pathext.trim().is_empty() { ".COM;.EXE;.BAT;.CMD" } else { pathext };
+    let mut out = Vec::new();
+    for part in raw.split(';') {
+        let mut ext = part.trim().trim_matches('"').to_ascii_lowercase();
+        if ext.is_empty() {
+            continue;
+        }
+        if !ext.starts_with('.') {
+            ext.insert(0, '.');
+        }
+        if windows_runnable_ext(&ext) && !out.contains(&ext) {
+            out.push(ext);
+        }
+    }
+    out
+}
+
+fn find_file_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+            let p = entry.path();
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn has_path_separator(bin: &str) -> bool {
+    bin.contains('/') || bin.contains('\\') || (bin.len() >= 2 && bin.as_bytes()[1] == b':')
+}
+
+/// Resolves a tool the way Windows shells do: names with a separator are checked as
+/// paths (trying `PATHEXT` when no runnable extension is given); bare names are looked up
+/// in `path` then `extra_dirs`, appending each runnable extension from `pathext`
+/// (`.COM`, `.EXE`, `.BAT`, `.CMD`) and matching file names case-insensitively.
+pub fn which_windows_in(bin: &str, path: &OsStr, pathext: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if bin.is_empty() {
+        return None;
+    }
+    let exts = windows_pathext(pathext);
+    let has_runnable_ext = ["cmd", "bat", "exe", "com"].iter().any(|e| has_extension(Path::new(bin), e));
+    if has_path_separator(bin) {
+        let p = Path::new(bin);
+        let name = p.file_name()?.to_string_lossy().to_string();
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        if has_extension(Path::new(&name), "ps1") {
+            return None;
+        }
+        if has_runnable_ext {
+            return find_file_case_insensitive(dir, &name);
+        }
+        return exts.iter().find_map(|ext| find_file_case_insensitive(dir, &format!("{}{}", name, ext)));
+    }
+    let names: Vec<String> = if has_runnable_ext {
+        vec![bin.to_string()]
+    } else {
+        exts.iter().map(|e| format!("{}{}", bin, e)).collect()
+    };
+    let dirs = std::env::split_paths(path).filter(|d| !d.as_os_str().is_empty()).chain(extra_dirs.iter().cloned());
+    for dir in dirs {
+        for name in &names {
+            if let Some(p) = find_file_case_insensitive(&dir, name) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn ps1_names(bin: &str) -> Vec<String> {
+    if has_extension(Path::new(bin), "ps1") {
+        vec![bin.to_string()]
+    } else {
+        vec![format!("{}.ps1", bin)]
+    }
+}
+
+/// Finds a PowerShell script that would be the only match for `bin`, without running it.
+pub fn ps1_only_windows_in(bin: &str, path: &OsStr, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if bin.is_empty() {
+        return None;
+    }
+    if has_path_separator(bin) {
+        let p = Path::new(bin);
+        let name = p.file_name()?.to_string_lossy().to_string();
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let name = if has_extension(Path::new(&name), "ps1") { name } else { format!("{}.ps1", name) };
+        return find_file_case_insensitive(dir, &name);
+    }
+    let names = ps1_names(bin);
+    let dirs = std::env::split_paths(path).filter(|d| !d.as_os_str().is_empty()).chain(extra_dirs.iter().cloned());
+    for dir in dirs {
+        for name in &names {
+            if let Some(p) = find_file_case_insensitive(&dir, name) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// A clear error when `bin` resolves only to a PowerShell script, which poo never runs
+/// through a shell. `None` when nothing with that name exists.
+pub fn unsupported_tool_reason(bin: &str) -> Option<String> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).chain(tool_dirs()).map(|d| d.join(bin)).find(|p| p.is_file())
+    ps1_only_windows_in(bin, &path, &tool_dirs()).map(|p| {
+        format!(
+            "`{}` is only available as the PowerShell script {}; poo does not run .ps1 scripts through a shell",
+            bin,
+            p.display()
+        )
+    })
+}
+
+fn crt_quote(arg: &str) -> String {
+    let trailing = arg.chars().rev().take_while(|&c| c == '\\').count();
+    let mut out = String::with_capacity(arg.len() + trailing + 2);
+    out.push('"');
+    out.push_str(arg);
+    for _ in 0..trailing {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Quotes one argument for a Windows command line run through `cmd.exe`. Double quotes,
+/// percent signs and CR/LF/NUL cannot be passed safely through cmd's batch parsing and
+/// are refused with an error; spaces, `&`, `|`, parentheses, `!` and `^` are literal
+/// inside the quotes (delayed expansion is disabled by the caller).
+pub fn windows_cmd_arg(arg: &str) -> Result<String, String> {
+    if let Some(c) = arg.chars().find(|c| matches!(c, '"' | '%' | '\0' | '\r' | '\n')) {
+        return Err(format!(
+            "argument contains {:?}, which cannot be passed safely through cmd.exe: {:?}",
+            c, arg
+        ));
+    }
+    Ok(crt_quote(arg))
+}
+
+/// Quotes one argument inside a `.cmd` file. Like [`windows_cmd_arg`], but `%` is doubled
+/// so the batch parser leaves it literal, and CR/LF/NUL and double quotes are refused.
+pub fn windows_batch_script_arg(arg: &str) -> Result<String, String> {
+    if let Some(c) = arg.chars().find(|c| matches!(c, '"' | '\0' | '\r' | '\n')) {
+        return Err(format!(
+            "argument contains {:?}, which cannot be passed safely through a batch script: {:?}",
+            c, arg
+        ));
+    }
+    Ok(crt_quote(&arg.replace('%', "%%")))
+}
+
+/// Builds the raw `cmd.exe` argument list (`/d /v:off /s /c ...`) that runs the batch
+/// shim `script` with `args`. Returns an error when any argument cannot be quoted safely.
+pub fn windows_batch_cmdline(script: &Path, args: &[String]) -> Result<String, String> {
+    let mut inner = windows_cmd_arg(&script.to_string_lossy())?;
+    for arg in args {
+        inner.push(' ');
+        inner.push_str(&windows_cmd_arg(arg)?);
+    }
+    Ok(format!("/d /v:off /s /c \"{}\"", inner))
+}
+
+/// Builds a command for `argv`, resolving `argv[0]` through [`which`]. On Windows a
+/// `.cmd`/`.bat` target runs through `cmd.exe /d /v:off /s /c` with cmd-safe quoting;
+/// PowerShell scripts and arguments that cannot be quoted safely return a clear error.
+pub fn build_command(argv: &[String]) -> Result<std::process::Command, String> {
+    use std::process::Command;
+    let (program, args) = argv.split_first().ok_or_else(|| "empty command".to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(path) = which(program) {
+            if is_batch_shim(&path) {
+                let line = windows_batch_cmdline(&path, args)?;
+                let mut c = Command::new(cmd_exe());
+                c.raw_arg(line);
+                return Ok(c);
+            }
+            let mut c = Command::new(&path);
+            c.args(args);
+            return Ok(c);
+        }
+        if let Some(reason) = unsupported_tool_reason(program) {
+            return Err(reason);
+        }
+        Err(format!("`{}` is not installed", program))
+    }
+    #[cfg(not(windows))]
+    {
+        let resolved = which(program).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| program.clone());
+        let mut c = Command::new(resolved);
+        c.args(args);
+        Ok(c)
+    }
+}
+
+#[cfg(windows)]
+fn cmd_exe() -> PathBuf {
+    if let Some(p) = std::env::var_os("COMSPEC").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return p;
+        }
+    }
+    which("cmd").unwrap_or_else(|| PathBuf::from("cmd.exe"))
 }
 
 /// PATH for a tool poo runs: the tool's own folder first (a `#!/usr/bin/env node` script
@@ -657,5 +946,114 @@ mod tests {
             run_probe(&["cmd".into(), "/C".into(), "exit 3".into()], None, 5),
             Probe::No(_)
         ));
+    }
+
+    #[test]
+    fn windows_which_honours_pathext_and_case() {
+        let root = std::env::temp_dir().join(format!("poo-which-win-{}", std::process::id()));
+        let a = root.join("a");
+        let b = root.join("b");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("Tool.CMD"), "@echo off\r\n").unwrap();
+        std::fs::write(a.join("pick.COM"), "").unwrap();
+        std::fs::write(a.join("pick.EXE"), "").unwrap();
+        std::fs::write(b.join("only-here.EXE"), "").unwrap();
+        std::fs::write(b.join("script-only.ps1"), "").unwrap();
+        let path = std::env::join_paths([&a, &b]).unwrap();
+        let found = which_windows_in("tool", &path, ".COM;.EXE;.BAT;.CMD", &[]).expect("tool.cmd");
+        assert!(found.is_file(), "{found:?}");
+        assert!(found.parent() == Some(a.as_path()), "{found:?}");
+        assert!(found.file_name().unwrap().to_string_lossy().eq_ignore_ascii_case("tool.cmd"), "{found:?}");
+        let found = which_windows_in("only-here", &path, ".COM;.EXE;.BAT;.CMD", &[]).expect("only-here.exe");
+        assert!(found.parent() == Some(b.as_path()), "{found:?}");
+        let pick = which_windows_in("pick", &path, ".COM;.EXE", &[]).expect("pick.com");
+        assert!(pick.file_name().unwrap().to_string_lossy().eq_ignore_ascii_case("pick.com"), "{pick:?}");
+        let pick = which_windows_in("pick", &path, ".EXE;.COM", &[]).expect("pick.exe");
+        assert!(pick.file_name().unwrap().to_string_lossy().eq_ignore_ascii_case("pick.exe"), "{pick:?}");
+        // A .ps1 is never treated as runnable, and is reported separately.
+        assert_eq!(which_windows_in("script-only", &path, ".COM;.EXE;.BAT;.CMD", &[]), None);
+        let ps1 = ps1_only_windows_in("script-only", &path, &[]).expect("ps1");
+        assert!(ps1.ends_with("script-only.ps1"));
+        // Explicit paths try PATHEXT and keep runnable extensions.
+        for found in [
+            which_windows_in(&a.join("tool").to_string_lossy(), &path, ".CMD", &[]).expect("tool path"),
+            which_windows_in(&a.join("tool.cmd").to_string_lossy(), &path, ".EXE", &[]).expect("tool.cmd path"),
+        ] {
+            assert!(found.is_file() && found.parent() == Some(a.as_path()), "{found:?}");
+            assert!(found.file_name().unwrap().to_string_lossy().eq_ignore_ascii_case("tool.cmd"), "{found:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_cmd_quoting_is_safe() {
+        assert_eq!(windows_cmd_arg("hello world").unwrap(), "\"hello world\"");
+        assert_eq!(windows_cmd_arg("a&b | (c) !d! ^e").unwrap(), "\"a&b | (c) !d! ^e\"");
+        assert_eq!(windows_cmd_arg(r"C:\dir\").unwrap(), "\"C:\\dir\\\\\"");
+        for bad in ["say \"hi\"", "100%", "%PATH%", "a\nb", "a\rb"] {
+            assert!(windows_cmd_arg(bad).is_err(), "{bad:?} should be refused");
+        }
+        assert_eq!(windows_batch_script_arg("100% PATH").unwrap(), "\"100%% PATH\"");
+        assert!(windows_batch_script_arg("a \"b\"").is_err());
+        assert!(windows_batch_script_arg("a\nb").is_err());
+        let cmdline = windows_batch_cmdline(
+            Path::new(r"C:\Program Files\Agent\agent.cmd"),
+            &["two words".into(), "a&b".into()],
+        )
+        .unwrap();
+        assert_eq!(cmdline, r#"/d /v:off /s /c ""C:\Program Files\Agent\agent.cmd" "two words" "a&b"""#);
+        assert!(windows_batch_cmdline(Path::new(r"C:\agent.cmd"), &["100%".into()]).is_err());
+        assert!(is_batch_shim(Path::new(r"C:\x\CLAUDE.CMD")));
+        assert!(is_batch_shim(Path::new(r"C:\x\run.bat")));
+        assert!(!is_batch_shim(Path::new(r"C:\x\claude.exe")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_batch_shim_runs_through_which_and_path() {
+        static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PATH_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("poo-cmd-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("poo-test-shim.cmd");
+        std::fs::write(&shim, "@echo off\r\necho shim-got=%~1\r\n").unwrap();
+        let ps1 = dir.join("poo-test-ps1only.ps1");
+        std::fs::write(&ps1, "Write-Output nope\r\n").unwrap();
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs: Vec<PathBuf> = vec![dir.clone()];
+        dirs.extend(std::env::split_paths(&old));
+        let joined = std::env::join_paths(dirs).unwrap();
+        std::env::set_var("PATH", &joined);
+
+        let found = which("poo-test-shim").expect("shim on PATH");
+        assert_eq!(found, shim);
+        assert_eq!(run_capture(&["poo-test-shim", "hello world"], 5).as_deref().map(str::trim), Some("shim-got=hello world"));
+        assert_eq!(
+            run_probe(&["poo-test-shim".into(), "two words".into()], None, 5),
+            Probe::Yes
+        );
+        let argv = vec!["poo-test-shim".to_string(), "x".to_string()];
+        let mut cmd = build_command(&argv).expect("batch command");
+        let out = cmd.output().expect("run shim");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("shim-got=x"));
+        assert!(windows_cmd_arg("100%").is_err());
+        // A PowerShell-only tool is refused with a clear message, never run through a shell.
+        assert_eq!(which("poo-test-ps1only"), None);
+        match run_probe(&["poo-test-ps1only".into()], None, 5) {
+            Probe::Unknown(msg) => assert!(msg.contains("PowerShell") && msg.contains(".ps1"), "{msg}"),
+            other => panic!("expected unsupported error, got {other:?}"),
+        }
+        assert!(run_capture(&["poo-test-ps1only"], 5).is_none());
+        match run_probe(&["poo-test-shim".into(), "100%".into()], None, 5) {
+            Probe::Unknown(msg) => assert!(msg.contains("cmd.exe") && msg.contains('%'), "{msg}"),
+            other => panic!("expected a quoting error, got {other:?}"),
+        }
+        assert!(run_capture(&["poo-test-shim", "100%"], 5).is_none());
+
+        std::env::set_var("PATH", old);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

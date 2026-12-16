@@ -25,6 +25,7 @@ pub mod plan;
 pub mod platform;
 pub mod procs;
 pub mod providers;
+pub mod recycle_bin;
 pub mod scan;
 pub mod schedule;
 #[cfg(windows)]

@@ -347,3 +347,18 @@ fn cancel_file_stops_before_the_next_item_and_leaves_it_intact() {
     assert_eq!(res.cleaned, 1);
     assert!(!first.exists());
 }
+
+#[test]
+fn trash_option_moves_a_sandbox_folder_to_the_recycle_bin_when_opted_in() {
+    if std::env::var("POO_TEST_RECYCLE_BIN").as_deref() != Ok("1") {
+        return;
+    }
+    let sb = Sandbox::new("trash");
+    let target = sb.path("work/cache");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("a.bin"), b"recycle me").unwrap();
+    let cat = sb.catalog();
+    let res = clean::clean(&[item(&target, "fake.cache", 10)], &cat, &CleanOptions { trash: true, ..opts() });
+    assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
+    assert!(!target.exists());
+}

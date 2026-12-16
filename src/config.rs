@@ -86,7 +86,8 @@ pub struct ProjectConfig {
 pub struct AgentsConfig {
     /// Highest tier an agent may clean through MCP without `approved_by_user`.
     pub auto_clean_max_tier: Tier,
-    /// Terminal app terminal launchers open (Terminal, iTerm, Ghostty, Warp...).
+    /// Terminal app terminal launchers open: Windows Terminal (default on Windows), or a
+    /// terminal such as Terminal, iTerm, Ghostty or Warp on macOS/Linux.
     pub terminal_app: String,
     /// Launcher `poo ask` uses when none is named.
     pub default_launcher: Option<String>,
@@ -94,7 +95,8 @@ pub struct AgentsConfig {
 
 impl Default for AgentsConfig {
     fn default() -> Self {
-        Self { auto_clean_max_tier: Tier::Cold, terminal_app: "Terminal".into(), default_launcher: None }
+        let terminal_app = if cfg!(windows) { "Windows Terminal".into() } else { "Terminal".into() };
+        Self { auto_clean_max_tier: Tier::Cold, terminal_app, default_launcher: None }
     }
 }
 

@@ -26,16 +26,16 @@ pub struct HookTarget {
 }
 
 fn claude_settings() -> PathBuf {
-    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude")).join("settings.json")
+    crate::agent::paths().claude.join("settings.json")
 }
 
 fn codex_dir() -> PathBuf {
-    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
+    crate::agent::paths().codex
 }
 
 /// Antigravity's personal hooks file, read by both the App and the CLI (agy).
 fn antigravity_hooks() -> PathBuf {
-    home().join(".gemini/config/hooks.json")
+    crate::agent::paths().antigravity_config.join("hooks.json")
 }
 
 /// The named hook poo owns in Antigravity's hooks.json.
@@ -163,13 +163,14 @@ fn add_ours(v: &mut Value, event: &str, command: String) {
     }
 }
 
+/// Formats the hook command. The executable is quoted so paths with spaces work in
+/// POSIX shells and in cmd/PowerShell.
+pub fn command_for(exe: &str, agent: &str) -> String {
+    format!("\"{}\"{} --agent {}", exe, MARK, agent)
+}
+
 fn command(agent: &str) -> String {
-    let bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "poo".into());
-    format!("\"{}\"{} --agent {}", bin, MARK, agent)
+    command_for(&crate::util::current_exe_path(), agent)
 }
 
 pub fn status() -> Vec<HookTarget> {
@@ -195,7 +196,9 @@ pub fn status() -> Vec<HookTarget> {
         HookTarget {
             id: "antigravity",
             name: "Antigravity",
-            detected: ["config", "antigravity", "antigravity-cli"].iter().any(|d| home().join(".gemini").join(d).is_dir()) || which("agy").is_some(),
+            detected: ["config", "antigravity", "antigravity-cli"].iter().any(|d| home().join(".gemini").join(d).is_dir())
+                || crate::agent::paths().antigravity_also.iter().any(|p| p.exists())
+                || which("agy").is_some(),
             installed: read_json(&antigravity_hooks()).is_ok_and(|v| ag_has_ours(&v, "Stop")),
             event: "Stop",
             file: tilde(&antigravity_hooks()),
@@ -307,12 +310,13 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
             return Ok(());
         }
         let exe = std::env::current_exe()?;
-        std::process::Command::new(exe)
-            .args(["hook", "agent-done", "--agent", agent, "--cwd", &dir, "--detached"])
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["hook", "agent-done", "--agent", agent, "--cwd", &dir, "--detached"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
+            .stderr(std::process::Stdio::null());
+        crate::platform::configure_detached(&mut cmd);
+        cmd.spawn()?;
         return Ok(());
     }
     let ctx = Ctx::load()?;
@@ -387,11 +391,17 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         &ctx.cat,
         &ScanOptions { roots: Some(vec![wt.clone()]), no_providers: true, roots_only: true, full: false, on_progress: None },
     );
-    let prefix = format!("{}/", wt.to_string_lossy());
+    let wt_s = wt.to_string_lossy().to_string();
+    let prefix_slash = format!("{}/", wt_s);
+    let prefix_back = format!("{}\\", wt_s);
     let items: Vec<_> = report
         .items
         .iter()
-        .filter(|i| i.path.starts_with(&prefix) || (i.path == wt.to_string_lossy() && i.action.kind == ActionKind::WorktreeRemove))
+        .filter(|i| {
+            i.path.starts_with(&prefix_slash)
+                || i.path.starts_with(&prefix_back)
+                || (i.path == wt_s && i.action.kind == ActionKind::WorktreeRemove)
+        })
         .filter(|i| {
             if i.action.kind == ActionKind::WorktreeRemove {
                 ctx.cfg.hooks.remove_landed_worktrees && landed && !i.risks.iter().any(|r| r.tag == "dirty")
@@ -453,5 +463,15 @@ mod tests {
         assert_eq!(v["poo"]["Stop"], "not a list");
         let mut arr = json!([1, 2]);
         assert!(ag_add_ours(&mut arr, "Stop", "x hook agent-done".into()).is_err());
+    }
+
+    #[test]
+    fn hook_command_quotes_executables_with_spaces() {
+        let unix = command_for("/Users/me/My Apps/poo", "claude");
+        assert_eq!(unix, "\"/Users/me/My Apps/poo\" hook agent-done --agent claude");
+        let win = command_for(r"C:\Program Files\poo\poo.exe", "antigravity");
+        assert_eq!(win, r#""C:\Program Files\poo\poo.exe" hook agent-done --agent antigravity"#);
+        assert!(win.contains(MARK));
+        assert!(command_for(r"C:\poo\poo.exe", "codex").contains(&format!("\"{}\"{} --agent codex", r"C:\poo\poo.exe", MARK)));
     }
 }

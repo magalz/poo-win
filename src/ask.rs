@@ -241,11 +241,6 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-#[cfg(windows)]
-fn cmd_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
 #[cfg(unix)]
 fn launch_script(dir: &Path, l: &Launcher, b: &Brief) -> Result<PathBuf> {
     let script = dir.join(format!("{}-{}.command", l.id, crate::util::now()));
@@ -262,17 +257,231 @@ fn launch_script(dir: &Path, l: &Launcher, b: &Brief) -> Result<PathBuf> {
     Ok(script)
 }
 
+/// Quotes a literal for a PowerShell single-quoted string.
 #[cfg(windows)]
-fn launch_script(dir: &Path, l: &Launcher, b: &Brief) -> Result<PathBuf> {
-    let script = dir.join(format!("{}-{}.cmd", l.id, crate::util::now()));
-    let args: Vec<String> = l.command.iter().map(|a| cmd_quote(&a.replace("{prompt}", &b.prompt).replace("{cwd}", &b.cwd))).collect();
-    let text = format!(
-        "@echo off\r\ncd /d {} || exit /b 1\r\n{}\r\n",
-        cmd_quote(&b.cwd),
-        args.join(" ")
-    );
-    std::fs::write(&script, text)?;
-    Ok(script)
+pub fn powershell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(windows)]
+fn ps_arg_expr(raw: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut lit = String::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if rest.starts_with("{prompt}") {
+            if !lit.is_empty() {
+                tokens.push(powershell_quote(&lit));
+                lit.clear();
+            }
+            tokens.push("$pooPrompt".into());
+            rest = &rest["{prompt}".len()..];
+        } else if rest.starts_with("{cwd}") {
+            if !lit.is_empty() {
+                tokens.push(powershell_quote(&lit));
+                lit.clear();
+            }
+            tokens.push("$pooCwd".into());
+            rest = &rest["{cwd}".len()..];
+        } else {
+            let c = rest.chars().next().unwrap();
+            lit.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    if !lit.is_empty() {
+        tokens.push(powershell_quote(&lit));
+    }
+    if tokens.is_empty() {
+        return "''".into();
+    }
+    if tokens.len() == 1 {
+        return tokens.remove(0);
+    }
+    format!("({})", tokens.join(" + "))
+}
+
+/// A Windows terminal launcher script. PowerShell scripts run `.exe` launchers and carry
+/// the prompt as a single-quoted literal; batch scripts run `.cmd`/`.bat` shims with the
+/// prompt flattened to one line and `%` doubled for the batch parser.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsLauncherScript {
+    PowerShell(String),
+    Batch(String),
+}
+
+/// Builds the launcher script for `launcher`, whose first command word resolved to
+/// `program`, starting in `cwd` with `prompt`. Every prompt value is quoted for the target
+/// shell; values the target cannot quote safely return an error.
+#[cfg(windows)]
+pub fn windows_launcher_script(l: &Launcher, program: &Path, cwd: &str, prompt: &str) -> std::result::Result<WindowsLauncherScript, String> {
+    if program.as_os_str().is_empty() {
+        return Err("launcher has no command".into());
+    }
+    let ext = program.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    if ext.as_deref() == Some("ps1") {
+        return Err(format!(
+            "{} is a PowerShell script; poo does not run .ps1 scripts through a shell",
+            program.display()
+        ));
+    }
+    let args = l.command.get(1..).unwrap_or(&[]);
+    let program_s = program.to_string_lossy();
+    let program_s = program_s.as_ref();
+    if crate::util::is_batch_shim(program) {
+        let flat_prompt = prompt.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        let token_cwd = crate::util::windows_batch_script_arg(cwd)?;
+        let token_prog = crate::util::windows_batch_script_arg(program_s)?;
+        let mut text = String::from("@echo off\r\nchcp 65001 >nul\r\n");
+        text.push_str(&format!("cd /d {} || exit /b 1\r\n", token_cwd));
+        text.push_str(&token_prog);
+        for arg in args {
+            let replaced = arg.replace("{prompt}", &flat_prompt).replace("{cwd}", cwd);
+            text.push(' ');
+            text.push_str(&crate::util::windows_batch_script_arg(&replaced)?);
+        }
+        text.push_str("\r\n");
+        return Ok(WindowsLauncherScript::Batch(text));
+    }
+    if prompt.contains('\0') || cwd.contains('\0') {
+        return Err("launcher argument contains a NUL byte".into());
+    }
+    let mut text = String::from("$ErrorActionPreference = 'Stop'\r\n");
+    text.push_str(&format!("$pooCwd = {}\r\n", powershell_quote(cwd)));
+    text.push_str(&format!("$pooPrompt = {}\r\n", powershell_quote(prompt)));
+    text.push_str("Set-Location -LiteralPath $pooCwd\r\n");
+    text.push_str(&format!("& {}", powershell_quote(program_s)));
+    for arg in args {
+        text.push(' ');
+        text.push_str(&ps_arg_expr(arg));
+    }
+    text.push_str("\r\n");
+    Ok(WindowsLauncherScript::PowerShell(text))
+}
+
+#[cfg(windows)]
+fn powershell_program(app: &str) -> Option<PathBuf> {
+    let want_pwsh = matches!(app.trim().to_ascii_lowercase().as_str(), "pwsh" | "pwsh.exe");
+    if want_pwsh {
+        if let Some(p) = crate::util::which("pwsh") {
+            return Some(p);
+        }
+    }
+    if let Some(p) = crate::util::which("powershell") {
+        return Some(p);
+    }
+    if let Some(p) = crate::util::which("pwsh") {
+        return Some(p);
+    }
+    let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")).unwrap_or_else(|| "C:\\Windows".into());
+    let p = PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    p.is_file().then_some(p)
+}
+
+#[cfg(windows)]
+fn cmd_program() -> PathBuf {
+    if let Some(p) = std::env::var_os("COMSPEC").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return p;
+        }
+    }
+    crate::util::which("cmd").unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+#[cfg(windows)]
+fn prefer_wt(app: &str) -> bool {
+    let a = app.trim().to_ascii_lowercase();
+    !matches!(a.as_str(), "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "cmd" | "cmd.exe" | "command prompt")
+}
+
+#[cfg(windows)]
+fn open_url_windows(url: &str) -> std::io::Result<bool> {
+    let ok = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        Ok(true)
+    } else {
+        crate::platform::open_url(url)
+    }
+}
+
+#[cfg(windows)]
+fn launch_terminal_windows(cfg: &Config, l: &Launcher, b: &Brief, dir: &Path) -> Result<String> {
+    use std::os::windows::process::CommandExt;
+    let first = l.command.first().filter(|c| !c.is_empty()).ok_or_else(|| anyhow!("launcher {} has no command", l.id))?;
+    let program = match crate::util::which(first) {
+        Some(p) => p,
+        None => {
+            if let Some(reason) = crate::util::unsupported_tool_reason(first) {
+                bail!("{}", reason);
+            }
+            bail!("launcher {}: `{}` is not installed (not found on PATH)", l.id, first);
+        }
+    };
+    let script = windows_launcher_script(l, &program, &b.cwd, &b.prompt).map_err(|e| anyhow!("{}", e))?;
+    let ext = match &script {
+        WindowsLauncherScript::PowerShell(_) => "ps1",
+        WindowsLauncherScript::Batch(_) => "cmd",
+    };
+    let path = dir.join(format!("{}-{}.{}", l.id, crate::util::now(), ext));
+    let bytes: Vec<u8> = match &script {
+        WindowsLauncherScript::PowerShell(text) => {
+            let mut v = Vec::with_capacity(text.len() + 3);
+            v.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            v.extend_from_slice(text.as_bytes());
+            v
+        }
+        WindowsLauncherScript::Batch(text) => text.as_bytes().to_vec(),
+    };
+    std::fs::write(&path, bytes)?;
+
+    let app = cfg.agents.terminal_app.trim();
+    let wt = if prefer_wt(app) { crate::util::which("wt") } else { None };
+    if let Some(wt) = wt {
+        let mut cmd = std::process::Command::new(wt);
+        cmd.arg("-d").arg(&b.cwd);
+        let started = match &script {
+            WindowsLauncherScript::PowerShell(_) => match powershell_program(app) {
+                Some(ps) => {
+                    cmd.arg(&ps).args(["-NoProfile", "-NoExit", "-ExecutionPolicy", "Bypass", "-File"]).arg(&path);
+                    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                    cmd.spawn().is_ok()
+                }
+                None => false,
+            },
+            WindowsLauncherScript::Batch(_) => {
+                cmd.arg(cmd_program()).args(["/d", "/v:off", "/k"]).arg(&path);
+                cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                cmd.spawn().is_ok()
+            }
+        };
+        if started {
+            let shown = if app.is_empty() { "Windows Terminal" } else { app };
+            return Ok(format!("opened {} in {} at {}", l.name, shown, tilde(Path::new(&b.cwd))));
+        }
+    }
+    let mut cmd = match &script {
+        WindowsLauncherScript::PowerShell(_) => {
+            let ps = powershell_program(app).ok_or_else(|| anyhow!("PowerShell was not found on PATH (set agents.terminal_app)"))?;
+            let mut c = std::process::Command::new(ps);
+            c.args(["-NoProfile", "-NoExit", "-ExecutionPolicy", "Bypass", "-File"]).arg(&path);
+            c
+        }
+        WindowsLauncherScript::Batch(_) => {
+            let mut c = std::process::Command::new(cmd_program());
+            c.raw_arg(format!("/d /v:off /s /k \"{}\"", crate::util::windows_cmd_arg(&path.to_string_lossy()).map_err(|e| anyhow!(e))?));
+            c
+        }
+    };
+    cmd.creation_flags(0x0000_0010);
+    cmd.spawn().map_err(|e| anyhow!("could not start the terminal: {}", e))?;
+    let shown = if app.is_empty() { "PowerShell" } else { app };
+    Ok(format!("opened {} in {} at {}", l.name, shown, tilde(Path::new(&b.cwd))))
 }
 
 fn percent_encode(s: &str) -> String {
@@ -301,20 +510,88 @@ pub fn launch(cfg: &Config, l: &Launcher, b: &Brief) -> Result<String> {
                     }
                 }
             }
+            #[cfg(windows)]
+            {
+                launch_terminal_windows(cfg, l, b, &dir)
+            }
+            #[cfg(unix)]
+            {
             let script = launch_script(&dir, l, b)?;
             if !crate::platform::open_with(&cfg.agents.terminal_app, &script)? {
                 bail!("could not open {} (set agents.terminal_app)", cfg.agents.terminal_app);
             }
             Ok(format!("opened {} in {} at {}", l.name, cfg.agents.terminal_app, tilde(Path::new(&b.cwd))))
+            }
         }
         "url" => {
             let tpl = l.url.clone().ok_or_else(|| anyhow!("launcher {} has no url", l.id))?;
             let url = tpl.replace("{prompt}", &percent_encode(&b.prompt)).replace("{cwd}", &percent_encode(&b.cwd));
-            if !crate::platform::open_url(&url)? {
+            #[cfg(windows)]
+            let opened = open_url_windows(&url)?;
+            #[cfg(unix)]
+            let opened = crate::platform::open_url(&url)?;
+            if !opened {
                 bail!("could not open {}", l.name);
             }
             Ok(format!("opened {}", l.name))
         }
         k => bail!("unknown launcher kind `{}`", k),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn launcher(command: &[&str]) -> Launcher {
+        Launcher {
+            id: "test".into(),
+            name: "Test".into(),
+            kind: "terminal".into(),
+            command: command.iter().map(|s| s.to_string()).collect(),
+            url: None,
+            detect: vec![],
+            detect_app: vec![],
+            order: 0,
+            source: "test".into(),
+        }
+    }
+
+    #[test]
+    fn powershell_script_quotes_prompt_and_paths_with_spaces() {
+        let l = launcher(&["claude", "--flag", "{prompt}"]);
+        let prompt = "line1\nit's \"quoted\" & 100%";
+        let script = windows_launcher_script(&l, Path::new(r"C:\Program Files\Agent\claude.exe"), r"C:\Users\me\My Projects", prompt).unwrap();
+        let WindowsLauncherScript::PowerShell(text) = script else { panic!("expected PowerShell script") };
+        assert!(text.contains(r"$pooCwd = 'C:\Users\me\My Projects'"), "{text}");
+        assert!(text.contains("$pooPrompt = 'line1\nit''s \"quoted\" & 100%'"), "{text}");
+        assert!(text.contains(r"Set-Location -LiteralPath $pooCwd"), "{text}");
+        assert!(text.contains(r"& 'C:\Program Files\Agent\claude.exe' '--flag' $pooPrompt"), "{text}");
+        let l = launcher(&["claude", "--prompt={prompt}", "{cwd}"]);
+        let text = match windows_launcher_script(&l, Path::new(r"C:\agent.exe"), r"C:\work dir", "hi").unwrap() {
+            WindowsLauncherScript::PowerShell(t) => t,
+            _ => panic!(),
+        };
+        assert!(text.contains(r"('--prompt=' + $pooPrompt) $pooCwd"), "{text}");
+        assert!(windows_launcher_script(&launcher(&["bad.ps1", "{prompt}"]), Path::new(r"C:\bad.ps1"), r"C:\work", "x").is_err());
+        assert_eq!(powershell_quote("a'b"), "'a''b'");
+    }
+
+    #[test]
+    fn batch_script_quotes_args_safely_and_refuses_quotes() {
+        let l = launcher(&["gemini", "-i", "{prompt}"]);
+        let program = Path::new(r"C:\Users\me\AppData\Roaming\npm\gemini.cmd");
+        let prompt = "line1\nline2 %PATH% & (x) !bang!";
+        let script = windows_launcher_script(&l, program, r"C:\Users\me\My Projects", prompt).unwrap();
+        let WindowsLauncherScript::Batch(text) = script else { panic!("expected batch script") };
+        assert!(text.starts_with("@echo off\r\n"), "{text}");
+        assert!(text.contains("cd /d \"C:\\Users\\me\\My Projects\" || exit /b 1"), "{text}");
+        assert!(text.contains(r#""C:\Users\me\AppData\Roaming\npm\gemini.cmd" "-i" "line1 line2 %%PATH%% & (x) !bang!""#), "{text}");
+        let err = windows_launcher_script(&l, program, r"C:\work", "say \"hi\"").unwrap_err();
+        assert!(err.contains("batch script"), "{err}");
+        assert!(prefer_wt("Windows Terminal"));
+        assert!(prefer_wt(""));
+        assert!(!prefer_wt("PowerShell"));
+        assert!(!prefer_wt("cmd"));
     }
 }

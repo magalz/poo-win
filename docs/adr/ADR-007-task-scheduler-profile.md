@@ -19,13 +19,13 @@ scope: [windows-port, scheduler]
 3. **Per-user Task Scheduler task in `\poo\` running `poo schedule tick` every 15 minutes:** Uses the OS scheduler, needs no stored password or admin, and can mirror the existing profile-conflict rules.
 
 ## Decision
-Create a per-user Task Scheduler task under `\poo\` (task `poo-scheduler`) that runs `poo schedule tick` every 15 minutes as the current user, with no stored password and no admin requirement. Refuse explicit install, removal and takeover as well as automatic sync when the profile is temporary or uses an overridden config/state location. Because the Task Scheduler task cannot carry another profile's environment, Windows refuses any profile with `POO_HOME`, `POO_CONFIG_DIR` or `POO_STATE_DIR` set. Honor `POO_NO_SCHEDULER` analogously to `POO_NO_LAUNCHD`. Send toasts with an AUMID and fall back to the scheduler log file when toasts are unavailable. Keep due-time and DST calculations pure and unit-testable.
+Create a per-user Task Scheduler task under `\poo\` (task `poo-scheduler`) that runs `poo schedule tick` every 15 minutes as the current user, with no stored password and no admin requirement. The task is registered through COM as the interactive user (`TASK_LOGON_INTERACTIVE_TOKEN`, least privilege), hidden, repeating indefinitely. Refuse explicit install, removal and takeover as well as automatic sync when the profile is temporary or uses an overridden config/state location. Because the Task Scheduler task cannot carry another profile's environment, Windows refuses any profile with `POO_HOME`, `POO_CONFIG_DIR` or `POO_STATE_DIR` set. The task's description carries a hash of the profile environment, and a marker in state records the installed executable, environment and task path; any mismatch is refused rather than overwritten. Honor `POO_NO_SCHEDULER` analogously to `POO_NO_LAUNCHD`. Notifications use a short-lived hidden window and `Shell_NotifyIconW` balloon (no shell, no AUMID registration), falling back to a line in `scheduler.log` when Windows rejects or hides them. Keep due-time and DST calculations pure and unit-testable.
 
 ## Consequences
 - **Positive:** Scheduled cleanups work per user without elevation or credentials, and test sandboxes cannot overwrite the real user's task.
 - **Negative / risks:** Tasks only run while the user session exists and Task Scheduler policy can throttle them; toast delivery depends on Windows notification settings.
 
 ## Verification and links
-- **Code / contracts:** `src/schedule.rs` (`LABEL`, `due_at`, `plan_agent`, `agent_state`, `sync_agent`), `src/task_scheduler.rs`, `src/platform/`
-- **Tests:** `tests/schedule.rs`, `src/schedule.rs` planner tests, `tests/windows_scheduler.rs` (planned)
+- **Code / contracts:** `src/schedule.rs` (`LABEL`, `due_at`, `plan_agent`, `plan_agent_windows`, `windows_agent_state_at`, `sync_agent`), `src/task_scheduler.rs` (`TaskSpec`, `install_task`, `uninstall_task`, `notify`), `src/platform/`
+- **Tests:** `tests/schedule.rs`, `src/schedule.rs` planner/marker tests, `src/task_scheduler.rs` pure tests and opt-in COM/notification tests (`POO_TEST_TASK_SCHEDULER=1`, `POO_TEST_NOTIFY=1`)
 - **Tracker:** none
