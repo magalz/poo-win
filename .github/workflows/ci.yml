@@ -63,7 +63,7 @@ jobs:
   # the Tauri app build joins this job once app-win lands.
   windows:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -71,9 +71,24 @@ jobs:
         with:
           shared-key: windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.21.0
       - run: cargo test --all-targets
       - name: core mods load without errors
         run: cargo run --quiet -- mods validate --text
+      - name: desktop app tests and build
+        working-directory: app-win
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm build
+      - name: desktop app shell tests
+        working-directory: app-win/src-tauri
+        run: cargo test
       - name: install.ps1 parses
         shell: pwsh
         run: |
