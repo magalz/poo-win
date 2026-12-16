@@ -137,8 +137,8 @@ pub fn expand_with(path: &str, get: &dyn Fn(&str) -> Option<OsString>) -> PathBu
         for tok in ["$HOME", "$TEMP", "$TMP", "$TMPDIR", "$DARWIN_USER_CACHE_DIR"] {
             if let Some(rest) = path.strip_prefix(tok) {
                 let found = match tok {
-                    "$HOME" => get("USERPROFILE").or_else(|| get("HOME")),
-                    "$TEMP" | "$TMP" | "$TMPDIR" => get("TEMP").or_else(|| get("TMP")),
+                    "$HOME" => get("USERPROFILE").or_else(|| get("HOME")).filter(|v| !v.is_empty()),
+                    "$TEMP" | "$TMP" | "$TMPDIR" => get("TEMP").or_else(|| get("TMP")).filter(|v| !v.is_empty()),
                     _ => None,
                 };
                 return match found {
@@ -162,7 +162,7 @@ pub fn expand_with(path: &str, get: &dyn Fn(&str) -> Option<OsString>) -> PathBu
                     "SYSTEMROOT" | "WINDIR" => &["SYSTEMROOT", "SystemRoot", "WINDIR"],
                     _ => &[],
                 };
-                return match names.iter().find_map(|k| get(k)) {
+                return match names.iter().find_map(|k| get(k).filter(|v| !v.is_empty())) {
                     Some(v) => crate::platform::join_prefix(PathBuf::from(v), tail),
                     None => crate::platform::unresolved_path(tail),
                 };

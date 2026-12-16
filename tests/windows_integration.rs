@@ -251,9 +251,12 @@ fn hooks_install_windows_commands_with_quoted_exe() {
     let settings = sb.home().join(".claude").join("settings.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     let command = v["hooks"]["SessionEnd"][0]["hooks"][0]["command"].as_str().unwrap();
-    assert!(command.contains("-NoProfile -Command \"& '"), "{command}");
-    assert!(command.contains("' hook agent-done --agent claude\""), "{command}");
-    let exe = command.split("& '").nth(1).and_then(|s| s.split("' hook agent-done").next()).unwrap();
+    assert!(command.contains("-NoProfile -EncodedCommand "), "{command}");
+    assert!(!command.contains(" hook agent-done"), "{command}");
+    let script = poo::hooks::encoded_command_script(command).expect("decoded hook script");
+    assert!(script.starts_with("& '"), "{script}");
+    assert!(script.ends_with("' hook agent-done --agent claude"), "{script}");
+    let exe = script.split("& '").nth(1).and_then(|s| s.split("' hook agent-done").next()).unwrap();
     assert!(Path::new(exe).is_file(), "{command}");
     assert!(!exe.starts_with(r"\\?\"), "{command}");
 
@@ -262,14 +265,16 @@ fn hooks_install_windows_commands_with_quoted_exe() {
     let codex_cfg = std::fs::read_to_string(sb.home().join(".codex").join("config.toml")).unwrap();
     assert!(codex_cfg.contains("hooks = true"), "{codex_cfg}");
     let codex_hooks: Value = serde_json::from_str(&std::fs::read_to_string(sb.home().join(".codex").join("hooks.json")).unwrap()).unwrap();
-    assert!(codex_hooks["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap().contains("--agent codex"));
+    let codex_script = poo::hooks::encoded_command_script(codex_hooks["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap()).unwrap();
+    assert!(codex_script.ends_with("' hook agent-done --agent codex"), "{codex_script}");
 
     let o = sb.run(&["hooks", "install", "antigravity", "--yes", "--json"], &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let ag_file = sb.home().join(".gemini").join("config").join("hooks.json");
     let ag: Value = serde_json::from_str(&std::fs::read_to_string(&ag_file).unwrap()).unwrap();
     let cmd = ag["poo"]["Stop"][0]["command"].as_str().unwrap();
-    assert!(cmd.contains("' hook agent-done --agent antigravity\""), "{cmd}");
+    let ag_script = poo::hooks::encoded_command_script(cmd).unwrap();
+    assert!(ag_script.ends_with("' hook agent-done --agent antigravity"), "{ag_script}");
     let status = sb.json(&["hooks", "status", "--json"], &[]);
     let ag_target = status["targets"].as_array().unwrap().iter().find(|t| t["id"] == "antigravity").unwrap();
     assert_eq!(ag_target["installed"], true);
@@ -280,23 +285,64 @@ fn hooks_install_windows_commands_with_quoted_exe() {
     assert!(ag.get("poo").is_none(), "{ag}");
 
     let cmd = poo::hooks::command_for(r"C:\Program Files\Poo App\poo.exe", "claude");
-    assert!(
-        cmd.contains("-NoProfile -Command \"& 'C:\\Program Files\\Poo App\\poo.exe' hook agent-done --agent claude\""),
-        "{cmd}"
+    assert!(cmd.contains("-NoProfile -EncodedCommand "), "{cmd}");
+    assert_eq!(
+        poo::hooks::encoded_command_script(&cmd).unwrap(),
+        "& 'C:\\Program Files\\Poo App\\poo.exe' hook agent-done --agent claude"
     );
 }
 
 #[test]
 fn hook_command_runs_from_cmd_powershell_and_bash_with_spaces_and_apostrophes() {
-    let root = std::env::temp_dir().join(format!("poo hook O'Brien {}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "poo$(echo PWNED) `tick` %USERNAME% O'Brien & {}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let log = root.join("args.txt");
-    let shim = root.join("poo-hook.cmd");
-    let log_text = log.to_string_lossy().replace('%', "%%");
-    std::fs::write(&shim, format!("@echo off\r\necho %*>>\"{}\"\r\n", log_text)).unwrap();
-    let command = poo::hooks::command_for(&shim.to_string_lossy(), "claude");
-    assert!(command.contains(" hook agent-done --agent claude"), "{command}");
+    let runner = std::env::temp_dir().join(format!("poo-hook-runner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&runner);
+    std::fs::create_dir_all(&runner).unwrap();
+    let log = runner.join("args.txt");
+    let Some(rustc) = poo::util::which("rustc") else {
+        let _ = std::fs::remove_dir_all(&runner);
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    };
+    let source = runner.join("hook_helper.rs");
+    std::fs::write(
+        &source,
+        r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Ok(log) = std::env::var("POO_HOOK_TEST_LOG") {
+        let _ = std::fs::write(log, args.join(" "));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let helper = root.join("poo-hook.exe");
+    let compiled = Command::new(&rustc)
+        .args(["--edition=2021", "-O"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&helper)
+        .output()
+        .expect("run rustc");
+    assert!(compiled.status.success(), "rustc failed: {}", String::from_utf8_lossy(&compiled.stderr));
+    let command = poo::hooks::command_for(&helper.to_string_lossy(), "claude");
+    assert!(!command.contains(" hook agent-done"), "the marker is encoded: {command}");
+    assert!(!command.contains("PWNED"), "{command}");
+    assert!(!command.contains("%USERNAME%"), "{command}");
+    assert!(!command.contains('`'), "{command}");
+    assert!(!command.contains('&'), "{command}");
+    assert_eq!(
+        poo::hooks::encoded_command_script(&command).unwrap(),
+        format!(
+            "& '{}' hook agent-done --agent claude",
+            helper.to_string_lossy().replace('\'', "''")
+        )
+    );
 
     let check = |shell: &str| {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -304,30 +350,71 @@ fn hook_command_runs_from_cmd_powershell_and_bash_with_spaces_and_apostrophes() 
         let _ = std::fs::remove_file(&log);
     };
 
-    let cmd_file = root.join("run.cmd");
+    let cmd_file = runner.join("run.cmd");
     std::fs::write(&cmd_file, format!("{}\r\n", command)).unwrap();
     let mut c = Command::new(poo::util::cmd_exe());
     c.raw_arg(format!("/d /c {}", poo::util::windows_cmd_arg(&cmd_file.to_string_lossy()).unwrap()));
+    c.env("POO_HOOK_TEST_LOG", &log);
     let out = c.output().expect("cmd");
     assert!(out.status.success(), "cmd failed: {} {command}", String::from_utf8_lossy(&out.stderr));
     check("cmd");
 
-    let ps_file = root.join("run.ps1");
+    let ps_file = runner.join("run.ps1");
     std::fs::write(&ps_file, format!("{}\r\n", command)).unwrap();
     let out = Command::new(poo::util::powershell_exe())
         .args(["-NoProfile", "-File"])
         .arg(&ps_file)
+        .env("POO_HOOK_TEST_LOG", &log)
         .output()
         .expect("powershell");
     assert!(out.status.success(), "powershell failed: {} {command}", String::from_utf8_lossy(&out.stderr));
     check("powershell");
 
     if let Some(bash) = poo::util::which("bash") {
-        let out = Command::new(bash).args(["-c", &command]).output().expect("bash");
+        let out = Command::new(bash).args(["-c", &command]).env("POO_HOOK_TEST_LOG", &log).output().expect("bash");
         assert!(out.status.success(), "bash failed: {} {command}", String::from_utf8_lossy(&out.stderr));
         check("bash");
     }
+    let _ = std::fs::remove_dir_all(&runner);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hooks_uninstall_removes_legacy_and_encoded_commands() {
+    let sb = Sandbox::new("hooks-legacy");
+    let settings = sb.home().join(".claude").join("settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "hooks": {
+                "SessionEnd": [
+                    {"hooks": [
+                        {"type": "command", "command": "\"/opt/poo\" hook agent-done --agent claude", "timeout": 10},
+                        {"type": "command", "command": "echo keep", "timeout": 10}
+                    ]}
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let status = sb.json(&["hooks", "status", "--json"], &[]);
+    let claude = status["targets"].as_array().unwrap().iter().find(|t| t["id"] == "claude").unwrap();
+    assert_eq!(claude["installed"], true, "legacy command counts as installed");
+    let o = sb.run(&["hooks", "uninstall", "claude", "--json"], &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    let kept: Vec<&str> = v["hooks"]["SessionEnd"][0]["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(kept, vec!["echo keep"]);
+    let status = sb.json(&["hooks", "status", "--json"], &[]);
+    let claude = status["targets"].as_array().unwrap().iter().find(|t| t["id"] == "claude").unwrap();
+    assert_eq!(claude["installed"], false);
 }
 
 #[test]

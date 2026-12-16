@@ -1494,6 +1494,44 @@ mod tests {
     }
 
     #[test]
+    fn windows_empty_env_values_are_unset_for_the_guard_and_tag() {
+        let real = real();
+        let exe = test_exe();
+        let mut empty = EnvMap::new();
+        for key in [
+            "POO_HOME",
+            "POO_CONFIG_DIR",
+            "POO_STATE_DIR",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "HOME",
+        ] {
+            empty.insert(key.to_string(), String::new());
+        }
+        assert_eq!(
+            effective_profile_env(&empty, &real),
+            effective_profile_env(&default_raw(), &real),
+            "empty values resolve to the real profile exactly like absent ones"
+        );
+        assert_eq!(
+            plan_agent_windows(&empty, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Install
+        );
+        let mut mixed = default_raw();
+        for key in ["POO_HOME", "APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
+            mixed.insert(key.into(), String::new());
+        }
+        assert_eq!(
+            plan_agent_windows(&mixed, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Install,
+            "empty overrides never install a wrong-profile task"
+        );
+    }
+
+    #[test]
     fn windows_matching_profile_installs_refreshes_and_uninstalls() {
         let real = real();
         let raw = default_raw();

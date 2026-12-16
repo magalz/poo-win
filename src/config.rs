@@ -14,22 +14,23 @@ pub fn config_dir() -> PathBuf {
 
 /// [`config_dir`] with the environment supplied by `get`.
 pub fn config_dir_from(get: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
-    if let Some(p) = get("POO_CONFIG_DIR") {
+    let nonempty = |k: &str| get(k).filter(|v| !v.is_empty());
+    if let Some(p) = nonempty("POO_CONFIG_DIR") {
         return PathBuf::from(p);
     }
-    if let Some(p) = get("POO_HOME") {
+    if let Some(p) = nonempty("POO_HOME") {
         return PathBuf::from(p).join("config");
     }
     #[cfg(windows)]
     {
-        if let Some(p) = get("APPDATA") {
+        if let Some(p) = nonempty("APPDATA") {
             return PathBuf::from(p).join("poo");
         }
         crate::platform::home_from(get).join("AppData").join("Roaming").join("poo")
     }
     #[cfg(not(windows))]
     {
-        if let Some(p) = get("XDG_CONFIG_HOME") {
+        if let Some(p) = nonempty("XDG_CONFIG_HOME") {
             return PathBuf::from(p).join("poo");
         }
         crate::platform::home_from(get).join(".config/poo")
@@ -44,22 +45,23 @@ pub fn state_dir() -> PathBuf {
 
 /// [`state_dir`] with the environment supplied by `get`.
 pub fn state_dir_from(get: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
-    if let Some(p) = get("POO_STATE_DIR") {
+    let nonempty = |k: &str| get(k).filter(|v| !v.is_empty());
+    if let Some(p) = nonempty("POO_STATE_DIR") {
         return PathBuf::from(p);
     }
-    if let Some(p) = get("POO_HOME") {
+    if let Some(p) = nonempty("POO_HOME") {
         return PathBuf::from(p).join("state");
     }
     #[cfg(windows)]
     {
-        if let Some(p) = get("LOCALAPPDATA") {
+        if let Some(p) = nonempty("LOCALAPPDATA") {
             return PathBuf::from(p).join("poo").join("state");
         }
         crate::platform::home_from(get).join("AppData").join("Local").join("poo").join("state")
     }
     #[cfg(not(windows))]
     {
-        if let Some(p) = get("XDG_STATE_HOME") {
+        if let Some(p) = nonempty("XDG_STATE_HOME") {
             return PathBuf::from(p).join("poo");
         }
         crate::platform::home_from(get).join(".local/state/poo")
@@ -702,5 +704,51 @@ mod tests {
         let profile_only = env(&[("USERPROFILE", r"C:\Users\me"), ("XDG_CONFIG_HOME", r"C:\xdg")]);
         assert_eq!(config_dir_from(&profile_only), PathBuf::from(r"C:\Users\me\AppData\Roaming\poo"));
         assert_eq!(state_dir_from(&profile_only), PathBuf::from(r"C:\Users\me\AppData\Local\poo\state"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_empty_env_values_fall_back_to_the_real_profile() {
+        let get = env(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("APPDATA", ""),
+            ("LOCALAPPDATA", ""),
+            ("POO_HOME", ""),
+            ("POO_CONFIG_DIR", ""),
+            ("POO_STATE_DIR", ""),
+        ]);
+        assert_eq!(config_dir_from(&get), PathBuf::from(r"C:\Users\me\AppData\Roaming\poo"));
+        assert_eq!(state_dir_from(&get), PathBuf::from(r"C:\Users\me\AppData\Local\poo\state"));
+        let with_home = env(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("APPDATA", ""),
+            ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+            ("POO_HOME", ""),
+        ]);
+        assert_eq!(config_dir_from(&with_home), PathBuf::from(r"C:\Users\me\AppData\Roaming\poo"));
+        assert_eq!(state_dir_from(&with_home), PathBuf::from(r"C:\Users\me\AppData\Local\poo\state"));
+        let home_override = env(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("APPDATA", r"C:\Custom\Roaming"),
+            ("LOCALAPPDATA", r"C:\Custom\Local"),
+            ("POO_HOME", ""),
+        ]);
+        assert_eq!(config_dir_from(&home_override), PathBuf::from(r"C:\Custom\Roaming\poo"));
+        assert_eq!(state_dir_from(&home_override), PathBuf::from(r"C:\Custom\Local\poo\state"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_empty_env_values_are_ignored() {
+        let get = env(&[
+            ("HOME", "/home/me"),
+            ("POO_HOME", ""),
+            ("POO_CONFIG_DIR", ""),
+            ("POO_STATE_DIR", ""),
+            ("XDG_CONFIG_HOME", ""),
+            ("XDG_STATE_HOME", ""),
+        ]);
+        assert_eq!(config_dir_from(&get), PathBuf::from("/home/me/.config/poo"));
+        assert_eq!(state_dir_from(&get), PathBuf::from("/home/me/.local/state/poo"));
     }
 }

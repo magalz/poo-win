@@ -13,6 +13,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -165,6 +166,22 @@ fn item(path: &Path, rule: &str, bytes: u64) -> Item {
 
 fn opts() -> CleanOptions {
     CleanOptions { mode: RiskLevel::Standard, ..Default::default() }
+}
+
+fn clean_retrying_procs_unknown(items: &[Item], cat: &catalog::Catalog, opts: &CleanOptions) -> clean::CleanResult {
+    for _ in 0..5 {
+        let res = clean::clean(items, cat, opts);
+        let unknown = !res.results.is_empty()
+            && res.results.iter().all(|r| {
+                r.status == "skipped"
+                    && r.reason.as_deref().is_some_and(|e| e.contains("running processes"))
+            });
+        if !unknown {
+            return res;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    clean::clean(items, cat, opts)
 }
 
 struct HeldDir {
@@ -371,7 +388,7 @@ fn cancel_file_ignores_bad_names_relative_paths_and_directories() {
     fs::write(&wrong, b"stop").unwrap();
     std::env::set_var("POO_CANCEL_FILE", &wrong);
     let it = make(&sb);
-    let res = clean::clean(&[it], &cat, &opts());
+    let res = clean_retrying_procs_unknown(&[it], &cat, &opts());
     assert!(!res.cancelled, "a non-.cancel file must not cancel a clean");
     assert_eq!(res.cleaned, 1);
 
@@ -380,13 +397,13 @@ fn cancel_file_ignores_bad_names_relative_paths_and_directories() {
     std::env::set_var("POO_CANCEL_FILE", &dir_cancel);
     let it = make(&sb);
     assert!(it.path.contains("cache"));
-    let res = clean::clean(&[it], &cat, &opts());
+    let res = clean_retrying_procs_unknown(&[it], &cat, &opts());
     assert!(!res.cancelled, "a directory named *.cancel must not cancel a clean");
     assert_eq!(res.cleaned, 1, "the item was cleaned");
 
     std::env::set_var("POO_CANCEL_FILE", "relative.cancel");
     let it = make(&sb);
-    let res = clean::clean(&[it], &cat, &opts());
+    let res = clean_retrying_procs_unknown(&[it], &cat, &opts());
     assert!(!res.cancelled, "a relative cancel path must be ignored");
     assert_eq!(res.cleaned, 1);
 }
@@ -410,7 +427,7 @@ fn cancel_file_created_by_a_command_stops_the_next_item() {
     let mut cmd_item = item(&first, "fake.cache", 1);
     cmd_item.action = Action { kind: ActionKind::Command, command: Some(vec![helper.to_string_lossy().into_owned()]) };
     let before = fs::metadata(&second).unwrap().file_attributes();
-    let res = clean::clean(&[cmd_item, item(&second, "fake.cache", 1)], &cat, &opts());
+    let res = clean_retrying_procs_unknown(&[cmd_item, item(&second, "fake.cache", 1)], &cat, &opts());
     assert!(res.cancelled, "the clean must stop after the first item: {:?}", res.results);
     assert_eq!(res.results.len(), 1, "{:?}", res.results);
     assert_eq!(res.results[0].path, first.to_string_lossy());
@@ -438,7 +455,7 @@ fn trash_contents_does_not_follow_a_junction_child() {
     it.action = Action { kind: ActionKind::Trash, command: None };
     it.meta.insert("inner".into(), serde_json::json!([link.join("keep.txt").to_string_lossy()]));
     let cat = sb.catalog();
-    let res = clean::clean(&[it], &cat, &CleanOptions { trash: true, ..opts() });
+    let res = clean_retrying_procs_unknown(&[it], &cat, &CleanOptions { trash: true, ..opts() });
     let r = &res.results[0];
     assert_eq!(r.status, "failed", "{:?}", r);
     let reason = r.reason.as_deref().unwrap_or("");

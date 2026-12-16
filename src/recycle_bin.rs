@@ -158,10 +158,19 @@ mod imp {
         Ok(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", guid))
     }
 
+    pub(super) const GIB: u64 = 1024 * 1024 * 1024;
+    pub(super) const BIN_FIRST_TIER: u64 = 40 * GIB;
+
+    pub(super) fn default_capacity_for_total(total: u64) -> u64 {
+        let first = total.min(BIN_FIRST_TIER);
+        let rest = total.saturating_sub(BIN_FIRST_TIER);
+        first / 10 + rest / 100 * 5 + (rest % 100) * 5 / 100
+    }
+
     fn default_capacity_bytes(root: &Path) -> Result<u64, String> {
         let (total, _) = crate::platform::disk_space(root)
             .ok_or_else(|| "could not read this drive's size to check the Recycle Bin capacity".to_string())?;
-        Ok((total / 10).min(40 * 1024 * 1024 * 1024))
+        Ok(default_capacity_for_total(total))
     }
 
     pub(super) fn check_bin_settings(
@@ -552,6 +561,34 @@ mod tests {
         assert!(check_bin_settings(10, Some(0), Some(0), false, 100).is_err());
         assert!(check_bin_settings(50, None, None, false, 100).is_ok());
         assert!(check_bin_settings(101, None, None, false, 100).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_capacity_is_ten_percent_of_first_40gib_plus_five_percent_of_rest() {
+        use super::imp::{default_capacity_for_total, BIN_FIRST_TIER};
+        let g = 1024u64 * 1024 * 1024;
+        assert_eq!(default_capacity_for_total(0), 0);
+        assert_eq!(default_capacity_for_total(10 * g), g);
+        assert_eq!(default_capacity_for_total(BIN_FIRST_TIER), 4 * g);
+        assert_eq!(default_capacity_for_total(BIN_FIRST_TIER + 20 * g), 4 * g + g);
+        let boundaries = [BIN_FIRST_TIER - 1, BIN_FIRST_TIER, BIN_FIRST_TIER + 1, BIN_FIRST_TIER + 100];
+        for total in boundaries {
+            let first = total.min(BIN_FIRST_TIER);
+            let rest = total.saturating_sub(BIN_FIRST_TIER);
+            let expected = ((first as u128) / 10 + (rest as u128) * 5 / 100) as u64;
+            assert_eq!(default_capacity_for_total(total), expected, "total {}", total);
+        }
+        let c_drive = 523_238_240_256u64;
+        let expected = ((BIN_FIRST_TIER as u128) / 10 + ((c_drive - BIN_FIRST_TIER) as u128) * 5 / 100) as u64;
+        assert_eq!(default_capacity_for_total(c_drive), expected);
+        assert_eq!(expected / (1024 * 1024), 26997, "the real C: registry MaxCapacity");
+        assert!(expected < 30 * g && expected > 26 * g, "about 26.4 GiB: {}", expected);
+        let huge = u64::MAX;
+        let expected_huge =
+            ((BIN_FIRST_TIER as u128) / 10 + ((huge - BIN_FIRST_TIER) as u128) * 5 / 100) as u64;
+        assert_eq!(default_capacity_for_total(huge), expected_huge);
+        assert!(default_capacity_for_total(huge) <= huge);
     }
 
     #[cfg(windows)]

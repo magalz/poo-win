@@ -146,10 +146,13 @@ and `%SYSTEMROOT%`; an unresolved token never matches.
   Antigravity, Cursor, OpenCode, Gemini CLI, Windsurf, Claude Desktop and a shared
   `.agents\skills` folder using their Windows config locations, writes the skill (with
   Windows wording) and registers the MCP server by full executable path. `poo hooks install`
-  writes the same opt-in hooks; on Windows a hook invokes the executable through Windows
-  PowerShell (`-NoProfile -Command "& '...'"`) so paths with spaces and apostrophes work in
-  cmd, PowerShell and Git Bash. `.cmd`/`.bat` tool shims are run safely without a free-form
-  shell, and command-line tools are resolved from `PATH` only, never from the current folder.
+  writes the same opt-in hooks; on Windows a hook runs the executable through Windows
+  PowerShell `-NoProfile -EncodedCommand` (UTF-16LE base64 of `& '<exe>' hook agent-done
+  --agent <agent>`), so paths with spaces, apostrophes, `$`, backticks and `%` work in cmd,
+  PowerShell and Git Bash without shell interpolation. Commands over the Windows command-line
+  limit are refused with a clear error. Uninstall recognises both this form and older quoted
+  commands. `.cmd`/`.bat` tool shims are run safely without a free-form shell, and
+  command-line tools are resolved from `PATH` only, never from the current folder.
 - **File watching:** `poo watch` uses `ReadDirectoryChangesW` on Windows. Incremental
   rescans use the NTFS USN change journal when it is readable without elevation; otherwise
   they fall back to a full scan with the reason recorded by tracing. Nothing requires

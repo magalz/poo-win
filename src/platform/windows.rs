@@ -35,7 +35,10 @@ pub fn home_from(get: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
     if let Some(p) = get("USERPROFILE").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
-    if let (Some(drive), Some(path)) = (get("HOMEDRIVE"), get("HOMEPATH")) {
+    if let (Some(drive), Some(path)) = (
+        get("HOMEDRIVE").filter(|p| !p.is_empty()),
+        get("HOMEPATH").filter(|p| !p.is_empty()),
+    ) {
         let mut s = drive;
         s.push(path);
         if !s.is_empty() {
