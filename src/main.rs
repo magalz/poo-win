@@ -2005,7 +2005,8 @@ fn real_main(cli: Cli) -> R {
                         Err(e) => log.push(format!("{}: failed: {}", id, e)),
                     }
                 }
-                let failed = log.iter().filter(|l| l.contains(": failed: ")).count();
+                // The app shows only the error, so it carries the reasons.
+                let failed: Vec<String> = log.iter().filter(|l| l.contains(": failed: ")).cloned().collect();
                 if out.json {
                     emit(&out, &json!({"done": log}));
                 } else {
@@ -2013,8 +2014,8 @@ fn real_main(cli: Cli) -> R {
                         println!("{}", l);
                     }
                 }
-                if failed > 0 {
-                    return Err(CliError::new("partial", 6, format!("{} of the installs failed", failed)));
+                if !failed.is_empty() {
+                    return Err(CliError::new("partial", 6, format!("{} of the installs failed ({})", failed.len(), failed.join("; "))));
                 }
             }
             IntegrationCmd::Uninstall { agent } => {
@@ -2408,6 +2409,8 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
     let enabled = ctx.cfg.schedule.iter().filter(|s| s.enabled).count();
     if enabled == 0 {
         line(None, "no schedules".into(), Some("see `poo schedule presets`".into()));
+    } else if !cfg!(target_os = "macos") {
+        line(None, format!("{} schedule{} on", enabled, if enabled == 1 { "" } else { "s" }), Some(poo::schedule::NO_LAUNCHD.into()));
     } else if poo::schedule::agent_loaded() {
         line(Some(true), format!("scheduler running for {} schedule{}", enabled, if enabled == 1 { "" } else { "s" }), None);
     } else {

@@ -40,6 +40,8 @@ pub struct Proc {
     /// The arguments (and any response files) were read. Without them poo knows only the
     /// name and cwd, and treats the build as using its whole checkout.
     pub args_known: bool,
+    /// The program file it runs, when the system says (a real path, symlinks resolved).
+    pub exe: Option<PathBuf>,
 }
 
 impl Proc {
@@ -193,7 +195,7 @@ pub fn is_leaf(tool: &str) -> bool {
 
 const CARGO_PIN: &[&str] = &["rust.target", "rust.target-custom"];
 const DERIVED_DATA_PIN: &[&str] = &["xcode.custom-derived-data", "xcode.derived-data"];
-const SWIFTPM_PIN: &[&str] = &["swift.build"];
+const SWIFTPM_PIN: &[&str] = &["swift.build", "swift.build-output"];
 
 /// Per tool, the flags that say where it writes, and what that covers. `-o` names every
 /// output of a compiler but means something else to make or uv; `-derivedDataPath` says
@@ -703,6 +705,10 @@ pub struct Scope<'a> {
     pub tools: Vec<&'a str>,
     /// Packages of these stacks never read each other's output (SwiftPM).
     pub isolated: bool,
+    /// The item sits inside another build folder of the same tool (a rule's
+    /// `params.parent_name`, SwiftPM's `.build/out`): a build writing to that folder writes
+    /// here too, and its package is one level further up.
+    pub nested: bool,
 }
 
 /// Whether build process `p` may be writing or reading `item`. When unsure, it is.
@@ -730,20 +736,20 @@ pub fn build_touches(p: &Proc, item: &Path, checkout: Option<&Path>, scope: Opti
         return true;
     }
     if p.pins(s.rule) {
-        return false;
+        return s.nested && item.parent().is_some_and(|parent| p.names(parent));
     }
     if s.isolated {
-        return near(p, item, k);
+        return near(p, item, k, s.nested);
     }
     true
 }
 
-fn near(p: &Proc, item: &Path, checkout: &Path) -> bool {
+fn near(p: &Proc, item: &Path, checkout: &Path, nested: bool) -> bool {
     if !path_starts_with(item, checkout) {
         // Outside the checkout but attributed to it: no folders to compare.
         return true;
     }
-    let parent = item.parent().unwrap_or(item);
+    let parent = item.ancestors().nth(if nested { 2 } else { 1 }).unwrap_or(item);
     p.dirs
         .iter()
         .filter(|d| path_starts_with(d, checkout))
@@ -815,10 +821,16 @@ pub fn try_list() -> Option<Vec<Proc>> {
             String::new()
         };
         let cwd = PathBuf::from(cwd);
-        let p = match wants_args(&name).then(|| args_of(pid)).flatten() {
+        let mut p = match wants_args(&name).then(|| args_of(pid)).flatten() {
             Some((args, env)) => Proc::with_args(pid, &name, &cwd, &args, &env),
             None => Proc::bare(pid, &name, &cwd),
         };
+        let mut exe_buf = [0u8; 4096];
+        let len = unsafe { libc::proc_pidpath(pid, exe_buf.as_mut_ptr() as *mut libc::c_void, exe_buf.len() as u32) };
+        if len > 0 {
+            use std::os::unix::ffi::OsStrExt;
+            p.exe = Some(PathBuf::from(std::ffi::OsStr::from_bytes(&exe_buf[..len as usize])));
+        }
         out.push(p);
     }
     Some(out)
@@ -887,6 +899,8 @@ pub fn try_list() -> Option<Vec<Proc>> {
             }
             None => Proc::bare(pid, &name, &cwd),
         };
+        let mut p = p;
+        p.exe = std::fs::read_link(e.path().join("exe")).ok();
         out.push(p);
     }
     Some(out)
@@ -1022,6 +1036,7 @@ mod windows_impl {
 
     #[derive(Default)]
     struct Inspection {
+        exe: Option<PathBuf>,
         cwd: Option<PathBuf>,
         args: Option<Vec<String>>,
         env: Option<Vec<(String, String)>>,
@@ -1375,6 +1390,7 @@ mod windows_impl {
         let Some(limited) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
             return info;
         };
+        info.exe = process_image_path(limited.0).map(PathBuf::from);
         if want_args {
             if let Some(raw) = command_line(limited.0) {
                 let args = split_command_line(&raw);
@@ -1439,10 +1455,14 @@ mod windows_impl {
                     }
                     None => vec![],
                 };
-                out.push(Proc::with_args(entry.pid as i32, &name, &cwd, &args, &env));
+                let mut p = Proc::with_args(entry.pid as i32, &name, &cwd, &args, &env);
+                p.exe = info.exe;
+                out.push(p);
             } else {
                 let cwd = info.cwd.unwrap_or_default();
-                out.push(Proc::bare(entry.pid as i32, &name, &cwd));
+                let mut p = Proc::bare(entry.pid as i32, &name, &cwd);
+                p.exe = info.exe;
+                out.push(p);
             }
         }
         Some(out)
@@ -1485,6 +1505,29 @@ pub fn name_matches(process: &str, expected: &str) -> bool {
     }
 }
 
+/// A process whose program file is `path` or lies inside it: deleting it breaks that process
+/// the next time it starts the program again (a CLI spawning itself, a version the installer
+/// moved past while a session kept running), and frees nothing until it exits.
+#[cfg(unix)]
+pub fn running_from<'a>(procs: &'a [Proc], path: &std::path::Path) -> Option<&'a Proc> {
+    use std::os::unix::ffi::OsStrExt;
+    // Bytes, not Path::starts_with: this runs for every item against every process, and
+    // comparing component by component cost 0.6 s a scan.
+    let dir = path.as_os_str().as_bytes();
+    let dir = dir.strip_suffix(b"/").unwrap_or(dir);
+    procs.iter().find(|p| {
+        p.exe.as_ref().is_some_and(|e| {
+            let e = e.as_os_str().as_bytes();
+            e.starts_with(dir) && (e.len() == dir.len() || e[dir.len()] == b'/')
+        })
+    })
+}
+
+#[cfg(not(unix))]
+pub fn running_from<'a>(procs: &'a [Proc], path: &std::path::Path) -> Option<&'a Proc> {
+    procs.iter().find(|p| p.exe.as_ref().is_some_and(|e| path_starts_with(e, path)))
+}
+
 /// Build processes working inside `path` or naming a path inside it.
 pub fn builds_inside<'a>(procs: &'a [Proc], path: &std::path::Path, extra: &[String]) -> Vec<&'a Proc> {
     procs
@@ -1509,6 +1552,18 @@ pub fn presence_inside(procs: &[Proc], path: &std::path::Path) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn running_from_matches_whole_path_components() {
+        let p = Proc { exe: Some(PathBuf::from("/u/.local/share/claude/versions/2.1.308")), ..Proc::bare(7, "claude", Path::new("/")) };
+        let procs = [p];
+        for hit in ["/u/.local/share/claude/versions/2.1.308", "/u/.local/share/claude/versions", "/u/.local/share/claude/versions/"] {
+            assert!(running_from(&procs, Path::new(hit)).is_some(), "{hit}");
+        }
+        for miss in ["/u/.local/share/claude/versions/2.1.30", "/u/.local/share/claude/versions/2.1.3080", "/u/other"] {
+            assert!(running_from(&procs, Path::new(miss)).is_none(), "{miss}");
+        }
+    }
+
     fn proc_(name: &str, cwd: &str, args: &[&str]) -> Proc {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         Proc::with_args(1, name, Path::new(cwd), &args, &[])
@@ -1521,19 +1576,19 @@ mod tests {
         build_touches(p, Path::new(item), Some(Path::new(K)), scope)
     }
     fn rust() -> Scope<'static> {
-        Scope { rule: "rust.target", tools: vec!["cargo", "rustc"], isolated: false }
+        Scope { rule: "rust.target", tools: vec!["cargo", "rustc"], isolated: false, nested: false }
     }
     fn swift() -> Scope<'static> {
-        Scope { rule: "swift.build", tools: vec!["swift-build", "swift-frontend"], isolated: true }
+        Scope { rule: "swift.build", tools: vec!["swift-build", "swift-frontend"], isolated: true, nested: false }
     }
     fn dd() -> Scope<'static> {
-        Scope { rule: "xcode.custom-derived-data", tools: vec!["xcodebuild", "swift-frontend"], isolated: false }
+        Scope { rule: "xcode.custom-derived-data", tools: vec!["xcodebuild", "swift-frontend"], isolated: false, nested: false }
     }
     fn legacy() -> Scope<'static> {
-        Scope { rule: "xcode.legacy-build", tools: vec!["xcodebuild", "swift-frontend"], isolated: false }
+        Scope { rule: "xcode.legacy-build", tools: vec!["xcodebuild", "swift-frontend"], isolated: false, nested: false }
     }
     fn dist() -> Scope<'static> {
-        Scope { rule: "node.dist", tools: vec!["npm", "vite", "tsc"], isolated: false }
+        Scope { rule: "node.dist", tools: vec!["npm", "vite", "tsc"], isolated: false, nested: false }
     }
 
     #[test]
@@ -1694,6 +1749,17 @@ mod tests {
         assert!(touches(&bare, "/r/ios/Pods", None));
         // Unknown arguments: no scoping even for its own output.
         assert!(touches(&bare, "/r/.dd-x", Some(&dd())));
+    }
+
+    #[test]
+    fn swiftpm_output_guard_matches_parent_from_subdirectory() {
+        let output = Scope { rule: "swift.build-output", nested: true, ..swift() };
+        for args in [vec!["swift-build"], vec!["swift-build", "--package-path", "/r/apple/Kit"], vec!["swift-build", "--scratch-path", "/r/apple/Kit/.build"]] {
+            let p = proc_("swift-build", "/r/apple/Kit/Sources/Foo", &args);
+            assert!(touches(&p, "/r/apple/Kit/.build/out", Some(&output)), "{args:?}");
+        }
+        let p = proc_("swift-build", "/r/apple/Kit/Sources/Foo", &["swift-build", "--scratch-path", "/r/elsewhere"]);
+        assert!(!touches(&p, "/r/apple/Kit/.build/out", Some(&output)));
     }
 
     #[test]

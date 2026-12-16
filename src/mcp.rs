@@ -44,7 +44,7 @@ fn tools() -> Value {
         {"name": "clean", "description": "Clean items by id, or a plan. Dry run unless dry_run is false. Items above the user's autonomy tier need approved_by_user after the user approved them.",
          "inputSchema": {"type": "object", "properties": {
             "ids": {"type": "array", "items": {"type": "string"}, "description": "Item ids, or exact item paths"},
-            "plan": {"type": "string", "description": "Instead of ids: a plan; takes the same filters as the plan tool"},
+            "plan": {"type": "string", "description": "Instead of ids: a plan, planned again now with the same filters as the plan tool, so it may include items found since a preview. To clean what the user approved, pass the ids the plan returned."},
             "free": {"type": "string", "description": "With plan: target size, decimal (20G = 20,000,000,000 bytes)"},
             "bucket": filter_props["bucket"], "group": filter_props["group"], "tier": filter_props["tier"],
             "project": filter_props["project"], "min_size": filter_props["min_size"], "query": filter_props["query"],
@@ -242,6 +242,23 @@ fn mode_from(a: &Value) -> RiskLevel {
 }
 
 fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
+    crate::scan::set_wait_budget(ctx.cfg.scan.mcp_wait_seconds);
+    ops::take_stale_note();
+    let mut v = call_tool(ctx, name, a)?;
+    // Answered from the last report while an update still runs: whatever the tool, say so.
+    if let Some(note) = ops::take_stale_note() {
+        if let Some(brief) = v.get("brief").and_then(|b| b.as_str()) {
+            v["brief"] = json!(format!("> {}\n\n{}", note, brief));
+        }
+        match v.get_mut("warnings").and_then(|w| w.as_array_mut()) {
+            Some(w) => w.insert(0, json!(note)),
+            None => v["warnings"] = json!([note]),
+        }
+    }
+    Ok(v)
+}
+
+fn call_tool(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
     let full = a.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
     let rescan = full || a.get("rescan").and_then(|v| v.as_bool()).unwrap_or(false);
     match name {
@@ -319,9 +336,16 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
         "clean" => {
             let id_keys: Option<Vec<String>> =
                 a.get("ids").and_then(|v| v.as_array()).map(|ids| ids.iter().filter_map(|x| x.as_str().map(String::from)).collect());
-            let mut r = match &id_keys {
-                Some(keys) => ops::report_for_ids(ctx, keys, ScanOptions::default())?,
-                None => ops::report(ctx, false, ScanOptions::default())?,
+            let picked = match &id_keys {
+                Some(keys) => ops::report_for_ids(ctx, keys, ScanOptions::default()),
+                None => ops::report_current(ctx, ScanOptions::default()),
+            };
+            // Never from a report an update is still replacing: busy, like another clean.
+            let mut r = match picked {
+                Err(e) if e.is::<crate::scan::ScanBusy>() => {
+                    return Ok(json!({"status": "busy", "message": format!("{}; nothing was cleaned. Try again in a minute.", e)}));
+                }
+                r => r?,
             };
             let dry = a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
             let approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -627,6 +651,8 @@ pub fn schedule_preview(ctx: &mut Ctx, x: &crate::config::Schedule) -> Result<Va
 fn error_json(msg: &str) -> Value {
     let (kind, hint) = if msg.starts_with("no item") || msg.starts_with("no items") {
         ("not_found", "ids come from overview, list_items or plan; inspect also takes an absolute path. Rescan with overview {rescan: true} if the disk changed.")
+    } else if msg.ends_with("is still running") {
+        ("busy", "there is no report to answer from until that scan saves one; ask again in a minute")
     } else if msg.starts_with("no schedule") {
         ("not_found", "schedules {action: list} shows the ids")
     } else if msg.contains("config.toml") {
@@ -646,6 +672,15 @@ fn error_json(msg: &str) -> Value {
 }
 
 pub fn serve() -> Result<()> {
+    // The agent went away while poo was answering: the session is over, not an error
+    // (it was reported as one, POO-18).
+    match serve_until_closed() {
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe) => Ok(()),
+        r => r,
+    }
+}
+
+fn serve_until_closed() -> Result<()> {
     // A broken config must not kill the server: report it on each call and retry the load.
     // The config as it was when loaded: the app, the CLI or a person editing config.toml can
     // change it while the server runs (safety lists, hints.enabled), so a call after that

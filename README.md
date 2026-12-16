@@ -123,8 +123,14 @@ Homebrew.
 | idle | builds of older checkouts, untouched for hours | stale, deep, emergency |
 | warm | in active use | deep, emergency |
 | hot | a build or its app is running | never |
-| review | big downloads, unknown folders, uncommitted worktrees | never |
+| review | big downloads, unknown folders, uncommitted worktrees, build folders holding a likely credential | never |
 | protected | data, Docker volumes, projects you protected | never |
+
+A build folder holding a file named like a credential (`.env`, `*.p12`, `*.p8`, `*.jks`,
+`*.keystore`, `*.key`, an SSH key) goes to `review`, and so does one poo could not finish
+checking. Only names are read, never contents. Example `.env` files and downloaded dependencies
+inside the folder (node_modules, SwiftPM checkouts, Pods) are skipped: reinstalling brings
+those back.
 
 Schedules and the low-disk guard stop at `idle` by default. Nothing automatic ever touches
 `review` or `protected`. Change what counts as safe in Settings or with `poo config`.
@@ -132,6 +138,8 @@ Schedules and the low-disk guard stop at `idle` by default. Nothing automatic ev
 ## Safety
 
 - Nothing is deleted until you confirm it or turn on a schedule or hook.
+- A worktree with a Git bisect, rebase, merge, cherry-pick or revert in progress is kept,
+  checked again right before removal; only `--dangerously-include-protected` removes it.
 - Worktrees are backed up first: uncommitted work is stashed, detached commits saved to a
   branch, small ignored files like `.env` copied aside. `poo backups` restores them.
   Other ignored files go with the worktree; `backup.ignored_data = true` backs up the ones
@@ -139,7 +147,10 @@ Schedules and the low-disk guard stop at `idle` by default. Nothing automatic ev
   keeps a worktree whose backup would not fit in `backup.max_backup_bytes`. Once a worktree
   is gone, `poo backups restore <id> --to <folder>` puts its files into the recreated checkout.
 - Folders git ignores in a project that no rule explains are shown, never cleaned.
-- poo skips projects with a running build or agent, never deletes through a symlink or
+- Pack files Git itself reports as garbage (left by an interrupted fetch or repack) are shown
+  once per repository, with each file's size and age, never cleaned: the item says how `git gc`
+  removes them. Anything Git's answer leaves unclear is skipped.
+- poo skips projects with a running build or agent and anything a running program was started from (an old CLI version a session still runs), never deletes through a symlink or
   outside your home and temp folders, and never touches `.ssh`, Keychains or iCloud Drive.
   The one exception is a root you added on an external drive (`poo roots add
   /Volumes/SSD/dev`): build output and dependencies inside it clean as they do in home.

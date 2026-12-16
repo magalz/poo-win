@@ -218,14 +218,27 @@ fn specs() -> Vec<Spec> {
     ]
 }
 
+/// A `poo` entry under the servers key itself: "poo" anywhere else in the file (a project
+/// folder, a tool name) is not a registration.
 fn mcp_registered(spec: &Spec) -> bool {
+    let json_has = |path: &Path, key: &str| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .is_some_and(|v| v.get(key).and_then(|m| m.as_object()).is_some_and(|m| m.contains_key("poo")))
+    };
     match &spec.mcp {
         McpKind::ClaudeCli => {
             let files = [home().join(".claude.json"), spec.dir.join(".claude.json")];
-            files.iter().any(|f| std::fs::read_to_string(f).map(|t| t.contains("\"poo\"")).unwrap_or(false))
+            files.iter().any(|f| json_has(f, "mcpServers"))
         }
-        McpKind::CodexToml(p) => std::fs::read_to_string(p).map(|t| t.contains("[mcp_servers.poo]")).unwrap_or(false),
-        McpKind::JsonServers(p) | McpKind::OpenCode(p) => std::fs::read_to_string(p).map(|t| t.contains("\"poo\"")).unwrap_or(false),
+        // A config this toml parser cannot read still counts by the table header poo writes.
+        McpKind::CodexToml(p) => std::fs::read_to_string(p).is_ok_and(|t| match t.parse::<toml::Table>() {
+            Ok(table) => table.get("mcp_servers").and_then(|v| v.as_table()).is_some_and(|m| m.contains_key("poo")),
+            Err(_) => t.contains("[mcp_servers.poo]"),
+        }),
+        McpKind::JsonServers(p) => json_has(p, "mcpServers"),
+        McpKind::OpenCode(p) => json_has(p, "mcp"),
         McpKind::None => false,
     }
 }
@@ -307,7 +320,9 @@ fn toml_string(s: &str) -> String {
 
 fn run_tool(argv: &[&str]) -> std::result::Result<std::process::Output, String> {
     let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+    let program = which(&argv[0]).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| argv[0].clone());
     let mut c = crate::util::build_command(&argv)?;
+    c.env("PATH", crate::util::tool_path(&program));
     crate::platform::configure_capture(&mut c);
     c.output().map_err(|e| format!("running {}: {}", argv[0], e))
 }

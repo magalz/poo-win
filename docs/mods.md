@@ -97,13 +97,16 @@ action = "delete"          # delete | trash | command
   location outside your home folder.
   An exact path in one rule beats the same path produced by another rule's `each`, and a
   path claimed by a more specific rule is subtracted from its parent's size.
-  `params.artifacts_below = 3` on an `each` rule looks up to that many levels below each
-  child for folders an artifact rule recognises (DerivedData a tool keeps per worktree in
+  `params.artifacts_below = 3` on an `each` or artifact rule looks up to that many levels below
+  each matched folder for folders an artifact rule recognises (DerivedData a tool keeps per worktree in
   `~/.cache/<tool>`): each becomes its own item, with its own tier and running-build check,
-  and the child keeps the rest. A child that is itself an artifact takes that rule. Checkouts
-  are not searched.
+  and the matched folder keeps the rest. An `each` child that is itself an artifact takes that rule.
+  Checkouts are not searched. `params.artifacts_below_rules` optionally limits discovery to
+  the listed rule IDs. `params.parent_name` and `params.grandparent_file` require a real
+  parent directory of that name and a file in its parent. `params.children_by_name` maps
+  name globs to lists of child globs, at least one of which must match for that name.
 - `provider` asks a provider for items. Built-in providers: `git-worktrees`,
-  `git-ignored`, `xcode-derived-data`, `simulator-devices`, `simulator-runtimes`,
+  `git-ignored`, `git-pack-garbage`, `xcode-derived-data`, `simulator-devices`, `simulator-runtimes`,
   `docker`, `homebrew`, `versions`, `exec`. Providers take parameters under `params`.
   `versions` lists old versions in `params.path`, keeping the one any `params.active`
   symlink points into and the newest `params.keep` others.
@@ -201,8 +204,8 @@ Every item carries `risks`. Each risk names the mode that may clean it anyway:
 | mode (JSON) | CLI flag | allows |
 |---|---|---|
 | `safe` | (default) | items without risks; plans and schedules only ever use this |
-| `in-use` | `--include-in-use` | `recent`, `agent-active`, `review`, `whole-checkout`, `dirty` (poo stashes the real changes first, never build output) |
-| `dangerous` | `--dangerously-include-protected` | `build-running`, `app-running`, `data`, `protected`, `unreachable-commits` (saved to a `poo/<name>` branch first), paths outside your home folder except system trees (your own `roots` on an external drive need no flag) |
+| `in-use` | `--include-in-use` | `recent`, `agent-active`, `review`, `whole-checkout`, `dirty` (poo stashes the real changes first, never build output), `credential` and `credential-check-incomplete` (a build folder holding a file named like a key or `.env`, or one poo could not finish checking) |
+| `dangerous` | `--dangerously-include-protected` | `build-running`, `app-running` (also a running program started from inside the item, such as a Claude Code version a session still runs), `data`, `protected`, `unreachable-commits` (saved to a `poo/<name>` branch first), `git-operation` (a bisect, rebase, merge, cherry-pick or revert paused in a worktree, which removal loses), paths outside your home folder except system trees (your own `roots` on an external drive need no flag) |
 
 Status labels people see: junk, unused (cold), idle, in use (warm), active now (hot), check
 first (review), kept (protected).
@@ -483,6 +486,9 @@ hot_minutes = 60
 warm_days = 7
 idle_days = 3
 pace = "default"               # relaxed doubles every window, eager halves
+threads = 0                    # scan threads; 0 is half the logical cores (POO_SCAN_THREADS overrides)
+low_priority = true            # `poo watch` scans yield CPU and disk to your work (macOS)
+mcp_wait_seconds = 20          # agents wait this long for a scan, then get the last report (cleans: busy)
 
 [menubar]
 show = true                    # Poo.app follows these too, live

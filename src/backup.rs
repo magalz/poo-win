@@ -52,6 +52,12 @@ pub fn new_folder(label: &str) -> std::io::Result<PathBuf> {
     let safe: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
     let parent = dir().join(date);
     std::fs::create_dir_all(&parent)?;
+    // Backups hold copies of .env and other secrets: only the user may look inside.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir(), std::fs::Permissions::from_mode(0o700))?;
+    }
     let base = format!("{}-{}", time, safe);
     for n in 1u32.. {
         let path = if n == 1 { parent.join(&base) } else { parent.join(format!("{}-{}", base, n)) };
@@ -145,9 +151,7 @@ fn write_all(list: &[Backup]) -> Result<()> {
 }
 
 fn git(dir: &str, args: &[&str]) -> Option<String> {
-    let mut argv = vec!["git".to_string(), "-C".to_string(), dir.to_string()];
-    argv.extend(args.iter().map(|a| (*a).to_string()));
-    let out = crate::util::build_command(&argv).ok()?.output().ok()?;
+    let out = crate::providers::git::command(Path::new(dir)).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
