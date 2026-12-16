@@ -3353,8 +3353,8 @@ mod journal_path_tests {
     #[cfg(not(windows))]
     #[test]
     fn path_forms_and_keys_keep_unix_behaviour() {
-        let known: HashSet<PathBuf> = [PathBuf::from("/private/var/x")].into_iter().collect();
-        assert_eq!(nearest_known(Path::new("/var/x/a"), &known), Some(PathBuf::from("/private/var/x")));
+        let known: HashSet<PathBuf> = [PathBuf::from("/var/x")].into_iter().collect();
+        assert_eq!(nearest_known(Path::new("/private/var/x/a"), &known), Some(PathBuf::from("/var/x")));
         assert!(!path_under(Path::new("/private/var/x/a"), Path::new("/private/var/x2")));
         assert_eq!(path_key(Path::new("/private/var/x/")), "/private/var/x");
         assert!(relative_below(Path::new("/private/var/x/a"), Path::new("/private/var/x")).is_some());
