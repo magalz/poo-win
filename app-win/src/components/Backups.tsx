@@ -80,6 +80,15 @@ export function Backups() {
     }
   };
 
+  const pickRestoreFolder = async () => {
+    try {
+      const picked = await api.pickFolder(t('windows.restoreToOptional'));
+      if (picked) setRestoreTo(picked);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
   const kindLabel = (kind: string) => {
     if (kind === 'files') return t('windows.kindFiles');
     if (kind === 'stash') return t('windows.kindStash');
@@ -279,12 +288,17 @@ export function Backups() {
           {pending.kind === 'restore' && (
             <label className="dialog-field">
               <span>{t('windows.restoreToOptional')}</span>
-              <input
-                type="text"
-                value={restoreTo}
-                placeholder={t('windows.restoreToPlaceholder')}
-                onChange={(event) => setRestoreTo(event.target.value)}
-              />
+              <div className="onboarding-path-row">
+                <input
+                  type="text"
+                  value={restoreTo}
+                  placeholder={t('windows.restoreToPlaceholder')}
+                  onChange={(event) => setRestoreTo(event.target.value)}
+                />
+                <button type="button" className="secondary-button" disabled={busy} onClick={() => void pickRestoreFolder()}>
+                  {t('windows.browse')}
+                </button>
+              </div>
             </label>
           )}
         </ConfirmDialog>

@@ -399,6 +399,87 @@ pub struct LoginItemStatus {
     pub command: Option<String>,
 }
 
+/// Native folder picker for dev folders and restore destinations. Returns the selected
+/// absolute path, or `None` when the user cancels. The title is a short fixed label from the
+/// UI, never a path or command.
+pub fn validate_picker_title(title: Option<&str>) -> Option<String> {
+    title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().filter(|c| !c.is_control()).take(80).collect::<String>())
+        .filter(|t| !t.is_empty())
+}
+
+#[cfg(windows)]
+mod folder_picker {
+    use crate::cli::PooError;
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileDialog, IFileOpenDialog, IModalWindow, IShellItem, FOS_FORCEFILESYSTEM,
+        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+
+    pub fn pick(title: Option<&str>) -> Result<Option<String>, PooError> {
+        unsafe {
+            let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let initialized = init.is_ok();
+            let result = (|| -> windows::core::Result<Option<String>> {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+                let file_dialog: IFileDialog = dialog.cast()?;
+                let options = file_dialog.GetOptions()?;
+                file_dialog.SetOptions(
+                    options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+                )?;
+                if let Some(title) = title {
+                    if !title.is_empty() {
+                        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+                        file_dialog.SetTitle(PCWSTR(wide.as_ptr()))?;
+                    }
+                }
+                let modal: IModalWindow = dialog.cast()?;
+                if let Err(e) = modal.Show(None) {
+                    if e.code() == ERROR_CANCELLED.to_hresult() {
+                        return Ok(None);
+                    }
+                    return Err(e);
+                }
+                let item: IShellItem = file_dialog.GetResult()?;
+                let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let text = name.to_string().map_err(windows::core::Error::from);
+                CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
+                text.map(Some)
+            })();
+            if initialized {
+                CoUninitialize();
+            }
+            result.map_err(|e| PooError::new("error", format!("Could not open the folder picker: {e}")))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod folder_picker {
+    use crate::cli::PooError;
+
+    pub fn pick(_title: Option<&str>) -> Result<Option<String>, PooError> {
+        Err(PooError::new("unsupported", "The folder picker is only implemented on Windows."))
+    }
+}
+
+#[tauri::command]
+pub async fn poo_pick_folder(title: Option<String>) -> Result<Option<String>, PooError> {
+    let title = validate_picker_title(title.as_deref());
+    tauri::async_runtime::spawn_blocking(move || folder_picker::pick(title.as_deref()))
+        .await
+        .map_err(|e| PooError::new("error", format!("Could not open the folder picker: {e}")))?
+}
+
 #[cfg(windows)]
 mod login_item {
     use super::LoginItemStatus;
@@ -721,6 +802,16 @@ mod tests {
         for bad in ["", "--root", r"\\server\share", r"C:\a\..\b", "~/dev/../x", "C:relative"] {
             assert!(validate_folder_arg(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn picker_title_is_trimmed_bounded_and_control_free() {
+        assert_eq!(validate_picker_title(Some("  Pick a folder  ")).as_deref(), Some("Pick a folder"));
+        assert_eq!(validate_picker_title(Some("   ")), None);
+        assert_eq!(validate_picker_title(None), None);
+        assert_eq!(validate_picker_title(Some("a
+b	c")).as_deref(), Some("abc"));
+        assert_eq!(validate_picker_title(Some(&"x".repeat(200))).unwrap().chars().count(), 80);
     }
 
     #[cfg(windows)]

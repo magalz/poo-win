@@ -24,6 +24,7 @@ releases page. It installs for the current user under `%LOCALAPPDATA%\Programs\P
 its own `poo.exe` sidecar, creates Start Menu and desktop shortcuts and an uninstaller, and
 does not join the machine-wide `PATH`. The app never deletes anything itself: every action
 goes through its bundled CLI so the safety floor, guards and history stay in one place.
+The app is single-instance: launching it again focuses the existing window and tray icon.
 
 Releases without Authenticode keys are marked unsigned and are kept out of `latest.json`, so
 they are never offered as automatic updates. The installer refuses an unsigned download, so
@@ -38,6 +39,17 @@ into the binary at build time (`POO_WINDOWS_SIGNER_SHA1`, set by the release wor
 the signing certificate). A release build without a pinned thumbprint refuses to replace
 itself. Unsigned preview builds therefore do not self-update; download a signed release and
 install it manually.
+
+**Desktop app updates.** The app updates itself through the signed Tauri 2 updater, separate
+from the standalone CLI. `Settings > Updates > Check for updates` reads `latest-win.json` from
+the latest GitHub release and shows whether a newer version is available. **Install update**
+asks for confirmation, refuses while a clean or scan is running, downloads the NSIS installer,
+verifies its Tauri updater signature against the public key compiled into the app, and runs
+the per-user installer, which replaces the app and its bundled `bin\poo.exe` sidecar and
+restarts Poo. The manifest is only published for a release with both a valid Authenticode
+signature and a Tauri updater signature; unsigned preview installers (renamed
+`*-setup-unsigned.exe`) are never offered as updates. A build without an updater public key
+shows "not configured for automatic updates" and offers the releases page instead.
 
 The binary swap happens next to the running `poo.exe` inside a uniquely named
 `.poo-update-<pid>-<millis>` folder: the old binary is moved aside, the new one takes its
@@ -120,6 +132,16 @@ and `%SYSTEMROOT%`; an unresolved token never matches.
   and `poo schedule remove` manage it; `POO_NO_SCHEDULER=1` stops automatic changes. The
   low-disk guard works with the same presets as macOS. Notifications are a Windows balloon;
   if Windows hides them, the line goes to `%LOCALAPPDATA%\poo\state\scheduler.log`.
+- **Low-disk guard in the app:** while the Poo desktop app runs in the tray it checks free space
+  on your profile volume every 60 seconds (using the enabled `guard` schedule's
+  `when_free_below` threshold, e.g. `5G` or `10%`). Below the threshold, when no clean or scan is
+  running and at least 15 minutes passed since the last guard run, it runs the same
+  `poo schedule run guard --json` path, refreshes the report and posts a Windows notification
+  about what was freed. A calm low-space notification is posted once per crossing below
+  `menubar.warn_below` when `menubar.notify` is enabled in config; `app.notify_cleans` and the
+  schedule's `notify` flag control freed-space notifications. `POO_NO_GUARD=1` disables the
+  in-app loop for development. The Task Scheduler task remains the path for schedules when the
+  app is closed.
 - **Hooks and agents:** `poo integration install all` discovers Claude Code, Codex,
   Antigravity, Cursor, OpenCode, Gemini CLI, Windsurf, Claude Desktop and a shared
   `.agents\skills` folder using their Windows config locations, writes the skill (with
@@ -168,5 +190,11 @@ The `windows` CI job runs the full Rust test suite and rule validation. The `win
 release job builds `poo-x86_64-pc-windows-msvc.zip` and signs `poo.exe` with Authenticode
 when `WINDOWS_CERT_PFX_BASE64` and `WINDOWS_CERT_PASSWORD` are set; without those secrets the
 zip is uploaded as `poo-x86_64-pc-windows-msvc-unsigned.zip` and left out of `latest.json`.
-The desktop installer and its signed Tauri updater are added in a later phase; see
-`app-win/README.md` for the build steps and `docs/releasing.md` for secrets.
+The `windows-app` release job builds the Tauri app with the signed CLI staged as its sidecar,
+Authenticode-signs the app executable and NSIS installer with the same certificate secrets,
+and produces the Tauri updater signature when `TAURI_SIGNING_PRIVATE_KEY` (and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if set) and `TAURI_UPDATER_PUBKEY` are configured. The
+publish job uploads `Poo_<version>_x64-setup.exe` and `latest-win.json` only for a fully signed
+build; otherwise it publishes the installer as `Poo_<version>_x64-setup-unsigned.exe` without
+an updater manifest. See `app-win/README.md` for build details and `docs/releasing.md` for the
+secrets table.

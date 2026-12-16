@@ -45,7 +45,7 @@ describe('formatAge', () => {
     expect(formatAge(now / 1000 - 4 * 3600, now, pt)).toBe('há 4h');
     expect(formatAge(now / 1000 - 400 * 86_400, now, pt)).toBe('há 1a');
     const de = (key: string, vars?: Record<string, string | number>) => translate('de', key, vars);
-    expect(formatAge(now / 1000 - 29 * 60, now, de)).toBe('29m ago');
+    expect(formatAge(now / 1000 - 29 * 60, now, de)).toBe('vor 29 Min.');
   });
 });
 

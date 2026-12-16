@@ -68,6 +68,74 @@ def check_workflows():
     assert '"cli-x86_64-pc-windows-msvc"' in publish
     assert "unsigned Windows CLI leaked into latest.json" in publish
     assert "signed Windows CLI is missing from latest.json" in publish
+    # Windows desktop app: signed installer and optional Tauri updater manifest.
+    wagon = release["jobs"]["windows-app"]
+    assert wagon["needs"] == "version"
+    assert wagon["runs-on"] == "windows-2025"
+    for key in (
+        "WINDOWS_CERT_PFX_BASE64",
+        "WINDOWS_CERT_PASSWORD",
+        "TAURI_SIGNING_PRIVATE_KEY",
+        "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+        "TAURI_UPDATER_PUBKEY",
+    ):
+        assert key in wagon["env"], f"windows-app env lacks {key}"
+    app_steps = wagon["steps"]
+    ordered_names = [
+        "resolve Windows signer thumbprint",
+        "stamp version",
+        "build CLI",
+        "sign the CLI",
+        "stage the sidecar",
+        "configure updater",
+        "install and test app dependencies",
+        "build the app without bundling",
+        "sign the app executable",
+        "build the NSIS installer",
+        "sign the installer",
+        "package the app artifacts",
+    ]
+    indexed = [next(i for i, s in enumerate(app_steps) if s.get("name") == name) for name in ordered_names]
+    assert indexed == sorted(indexed), "windows-app steps are out of order"
+    app_stage = step_named(app_steps, "stage the sidecar")
+    assert "--version" in app_stage["run"]
+    assert "resources/bin/poo.exe" in app_stage["run"]
+    assert "app-win/src-tauri/Cargo.toml" in app_stage["run"]
+    updater = step_named(app_steps, "configure updater")
+    assert "createUpdaterArtifacts" in updater["run"]
+    assert "TAURI_UPDATER_PUBKEY" in updater["run"]
+    assert "TAURI_SIGNING_PRIVATE_KEY" in updater["run"]
+    no_bundle = step_named(app_steps, "build the app without bundling")
+    assert "--no-bundle" in no_bundle["run"]
+    assert "--config src-tauri/updater.conf.json" in no_bundle["run"]
+    bundle = step_named(app_steps, "build the NSIS installer")
+    assert "--bundles nsis" in bundle["run"]
+    assert "--config src-tauri/updater.conf.json" in bundle["run"]
+    sign_app = step_named(app_steps, "sign the app executable")
+    assert "poo-app.exe" in sign_app["run"]
+    assert "Get-AuthenticodeSignature" in sign_app["run"]
+    sign_installer = step_named(app_steps, "sign the installer")
+    assert "Poo_$env:VERSION" in sign_installer["run"]
+    assert "Get-AuthenticodeSignature" in sign_installer["run"]
+    package_app = step_named(app_steps, "package the app artifacts")
+    assert "updater=$updater" in package_app["run"]
+    assert "installer=Poo_$env:VERSION" in package_app["run"]
+    assert "app-windows" in str(wagon["steps"][-1])
+    assert "windows-app" in release["jobs"]["publish"]["needs"]
+    publish_env = release["jobs"]["publish"]["env"]
+    assert "WINDOWS_APP_SIGNED" in publish_env
+    assert "WINDOWS_APP_UPDATER" in publish_env
+    assert "WINDOWS_APP_INSTALLER" in publish_env
+    assert "latest-win.json" in publish
+    assert "unsigned Windows app installer would enter latest-win.json" in publish
+    assert "missing from the release artifacts" in publish
+    assert '"windows-x86_64"' in publish
+    assert '"signature": signature' in publish
+    assert '"pub_date"' in publish
+    assert "*.exe" in publish
+    publish_job = step_named(release["jobs"]["publish"]["steps"], "publish the release")["run"]
+    assert "artifacts/*.exe" in publish_job
+    assert "latest-win.json" in publish_job
 
 
 def check_manifest():

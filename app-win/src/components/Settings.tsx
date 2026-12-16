@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api, errorText } from '../api';
+import { api, errorText, type AppUpdateState, type UpdateProgress } from '../api';
 import {
   outputJson,
   parseHooks,
@@ -139,14 +139,19 @@ function GeneralSettings({
   onTextSizeChange: (size: TextSize) => void;
 }) {
   const { t, locale, setLocale } = useI18n();
-  const { status, config, loadConfig, revealPath, startOnboarding, flash } = usePoo();
+  const { status, config, loadConfig, revealPath, startOnboarding, flash, scanning, cleanRun } = usePoo();
   const [roots, setRoots] = useState<RootsInfo | null>(null);
   const [rootPath, setRootPath] = useState('');
   const [login, setLogin] = useState<LoginItemStatus | null>(null);
   const [update, setUpdate] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
+  const [checkingApp, setCheckingApp] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { ask, dialog, busy } = useConfirmAction(setError);
+  const updateBusy = scanning || cleanRun?.status === 'running' || cleanRun?.status === 'canceling';
 
   const loadRoots = useCallback(async () => {
     try {
@@ -165,6 +170,35 @@ function GeneralSettings({
       .then((value) => setLogin(parseLoginItem(value)))
       .catch((e: unknown) => setError(errorText(e)));
   }, [loadRoots, loadConfig]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let stop: (() => void) | undefined;
+    const subscription = api.onUpdateProgress?.((progress) => {
+      setUpdateProgress(progress);
+    });
+    subscription
+      ?.then((unlisten) => {
+        if (cancelled) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {
+        // Progress events are best-effort; the install result still reports failures.
+      });
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
+  }, []);
+
+  const pickFolder = async () => {
+    try {
+      const picked = await api.pickFolder(t('windows.addFolder'));
+      if (picked) setRootPath(picked);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
 
   const addRoot = () => {
     const path = rootPath.trim();
@@ -237,6 +271,60 @@ function GeneralSettings({
     } finally {
       setChecking(false);
     }
+  };
+
+  const checkAppUpdate = async () => {
+    setCheckingApp(true);
+    setAppUpdate(null);
+    setUpdateProgress(null);
+    try {
+      setAppUpdate(await api.checkAppUpdate());
+    } catch (e) {
+      setAppUpdate({
+        status: 'error',
+        currentVersion: status?.appVersion ?? '',
+        version: null,
+        notes: null,
+        message: errorText(e),
+      });
+    } finally {
+      setCheckingApp(false);
+    }
+  };
+
+  const installUpdate = () => {
+    if (!appUpdate || appUpdate.status !== 'available' || !appUpdate.version) return;
+    const version = appUpdate.version;
+    ask({
+      title: t('windows.confirmInstallUpdateTitle', { version }),
+      body: <p>{t('windows.confirmInstallUpdateBody')}</p>,
+      label: t('windows.installUpdate'),
+      run: async () => {
+        setInstallingUpdate(true);
+        setUpdateProgress(null);
+        try {
+          await api.installAppUpdate();
+        } catch (e) {
+          setInstallingUpdate(false);
+          setAppUpdate({
+            ...appUpdate,
+            status: 'error',
+            message: errorText(e),
+          });
+          throw e;
+        }
+      },
+    });
+  };
+
+  const updateProgressLabel = (): string => {
+    if (!updateProgress) return t('windows.updateDownloadingPercent', { percent: 0 });
+    if (updateProgress.done) return t('windows.updateInstalling');
+    if (updateProgress.total && updateProgress.total > 0) {
+      const percent = Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100));
+      return t('windows.updateDownloadingPercent', { percent });
+    }
+    return t('windows.updateDownloadingBytes', { done: formatBytes(updateProgress.downloaded) });
   };
 
   return (
@@ -318,6 +406,9 @@ function GeneralSettings({
               }}
             />
           </label>
+          <button type="button" className="secondary-button" disabled={busy} onClick={() => void pickFolder()}>
+            {t('windows.browse')}
+          </button>
           <button type="button" className="secondary-button" disabled={!rootPath.trim() || busy} onClick={addRoot}>
             {t('windows.add')}
           </button>
@@ -384,12 +475,51 @@ function GeneralSettings({
           />
         </label>
         <div className="section-toolbar">
+          <button type="button" className="secondary-button" disabled={checkingApp || installingUpdate} onClick={() => void checkAppUpdate()}>
+            {checkingApp ? t('windows.working') : t('windows.checkForUpdates')}
+          </button>
+          {installingUpdate && <span className="row-sub" role="status">{updateProgressLabel()}</span>}
+        </div>
+        {appUpdate && appUpdate.status === 'available' && (
+          <>
+            <p role="status">
+              {t('windows.appUpdateAvailable', {
+                latest: appUpdate.version ?? '',
+                current: appUpdate.currentVersion,
+              })}
+            </p>
+            {appUpdate.notes && <p className="section-note update-notes">{appUpdate.notes}</p>}
+            <div className="section-toolbar">
+              <button
+                type="button"
+                className="primary-button"
+                disabled={installingUpdate || updateBusy}
+                onClick={installUpdate}
+              >
+                {installingUpdate ? t('windows.working') : t('windows.installUpdate')}
+              </button>
+              {updateBusy && <span className="row-sub" role="status">{t('windows.updateBusy')}</span>}
+            </div>
+          </>
+        )}
+        {appUpdate?.status === 'upToDate' && (
+          <p role="status">{t('windows.appUpdateLatest', { current: appUpdate.currentVersion })}</p>
+        )}
+        {appUpdate?.status === 'notConfigured' && (
+          <p role="status">{t('windows.updateNotConfigured')}</p>
+        )}
+        {appUpdate?.status === 'error' && (
+          <p role="alert">{t('windows.updateCheckFailed', { message: appUpdate.message ?? '' })}</p>
+        )}
+        <p className="section-note">{t('windows.updateInstallLater')}</p>
+        <h3 className="subsection-title">{t('windows.cliUpdates')}</h3>
+        <p className="section-note">{t('windows.updateCliNote')}</p>
+        <div className="section-toolbar">
           <button type="button" className="secondary-button" disabled={checking} onClick={() => void checkUpdates()}>
-            {checking ? t('windows.working') : t('windows.checkForUpdates')}
+            {checking ? t('windows.working') : t('windows.checkCliUpdates')}
           </button>
           {update && <span className="row-sub" role="status">{update}</span>}
         </div>
-        <p className="section-note">{t('windows.updateInstallLater')}</p>
       </section>
 
       <section className="card settings-section">

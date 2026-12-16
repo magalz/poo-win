@@ -310,9 +310,23 @@ export function PooProvider({ children }: { children: ReactNode }) {
         // Not inside the desktop shell (browser preview or tests without the adapter mocked).
       });
 
+    let stopReport: (() => void) | undefined;
+    const reportChanged = api.onReportChanged?.(() => {
+      void reloadCachedReport();
+    });
+    reportChanged
+      ?.then((stop) => {
+        if (cancelled) stop();
+        else stopReport = stop;
+      })
+      .catch(() => {
+        // Older shells do not emit report changes.
+      });
+
     return () => {
       cancelled = true;
       unlisten?.();
+      stopReport?.();
     };
   }, []);
 

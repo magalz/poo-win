@@ -80,6 +80,15 @@ export function Onboarding() {
     }
   };
 
+  const pickFolder = async () => {
+    try {
+      const picked = await api.pickFolder(t('windows.addFolder'));
+      if (picked) setPath(picked);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
   const removeRoot = async (root: string) => {
     setBusy(true);
     try {
@@ -240,6 +249,9 @@ export function Onboarding() {
                   }}
                 />
               </label>
+              <button type="button" className="secondary-button" disabled={busy} onClick={() => void pickFolder()}>
+                {t('windows.browse')}
+              </button>
               <button type="button" className="secondary-button" disabled={busy || !path.trim()} onClick={() => void addRoot()}>
                 {t('windows.add')}
               </button>

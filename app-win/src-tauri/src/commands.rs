@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 pub const EVENT_STDERR: &str = "poo://stderr";
 pub const EVENT_EXIT: &str = "poo://exit";
+pub const EVENT_REPORT_CHANGED: &str = "poo://report-changed";
 
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -44,12 +45,27 @@ struct ActiveRun {
     token: u64,
 }
 
+/// Status the background low-disk guard publishes for the UI and tray tooltip.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardSnapshot {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub low_disk: bool,
+    pub last_run_at: Option<i64>,
+    pub last_freed_bytes: Option<u64>,
+    pub last_status: Option<String>,
+}
+
 pub struct Inner {
     /// Cancel-file path of each running clean, keyed by run id, with a generation token.
     active: Mutex<HashMap<String, ActiveRun>>,
     cancel_dir: PathBuf,
     next_token: AtomicU64,
     quitting: AtomicBool,
+    scanning: Arc<AtomicBool>,
+    guard_running: Arc<AtomicBool>,
+    guard: Mutex<GuardSnapshot>,
     resource_dir: Option<PathBuf>,
     exe_dir: Option<PathBuf>,
     cwd: Option<PathBuf>,
@@ -58,6 +74,41 @@ pub struct Inner {
 impl Inner {
     fn cancel_path(&self, run_id: &str) -> PathBuf {
         self.cancel_dir.join(format!("{run_id}.cancel"))
+    }
+
+    pub fn guard_running_flag(&self) -> Arc<AtomicBool> {
+        self.guard_running.clone()
+    }
+
+    /// True while a clean, scan or guard run is active. Updates must not restart the app then.
+    pub fn is_busy(&self) -> bool {
+        lock_active(self).len() > 0
+            || self.scanning.load(Ordering::SeqCst)
+            || self.guard_running.load(Ordering::SeqCst)
+    }
+
+    pub fn guard_snapshot(&self) -> GuardSnapshot {
+        self.guard.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_guard_snapshot(&self, snapshot: GuardSnapshot) {
+        *self.guard.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    }
+}
+
+/// Marks an activity flag while held and clears it on every return path.
+pub struct BusyFlag(Arc<AtomicBool>);
+
+impl BusyFlag {
+    pub fn acquire(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag.clone())
+    }
+}
+
+impl Drop for BusyFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -81,6 +132,9 @@ impl AppState {
                 cancel_dir: std::env::temp_dir().join("poo-app-cancel"),
                 next_token: AtomicU64::new(0),
                 quitting: AtomicBool::new(false),
+                scanning: Arc::new(AtomicBool::new(false)),
+                guard_running: Arc::new(AtomicBool::new(false)),
+                guard: Mutex::new(GuardSnapshot::default()),
                 resource_dir,
                 exe_dir,
                 cwd,
@@ -258,8 +312,18 @@ pub(crate) async fn run_typed_cli(
     args: Vec<String>,
     timeout: Duration,
 ) -> Result<PooOutput, PooError> {
+    run_cli_inner(app, state.inner.clone(), args, timeout).await
+}
+
+/// Same as `run_typed_cli` for callers that hold the shared inner state (the guard thread)
+/// instead of a Tauri `State`.
+pub(crate) async fn run_cli_inner(
+    app: AppHandle,
+    inner: Arc<Inner>,
+    args: Vec<String>,
+    timeout: Duration,
+) -> Result<PooOutput, PooError> {
     let run_id = resolve_run_id(None)?;
-    let inner = state.inner.clone();
     let Some(program) = resolve_cli(&inner) else {
         return Err(missing_cli());
     };
@@ -283,6 +347,7 @@ pub async fn run_scan(
         return Err(missing_cli());
     };
     let args = scan_args(full.unwrap_or(false));
+    let _busy = BusyFlag::acquire(&inner.scanning);
     let outcome = execute_cli(app, program, args, base_env(), SCAN_TIMEOUT, run_id.clone(), None).await?;
     output_from(run_id, outcome)
 }
@@ -643,6 +708,9 @@ mod tests {
                 cancel_dir,
                 next_token: AtomicU64::new(0),
                 quitting: AtomicBool::new(false),
+                scanning: Arc::new(AtomicBool::new(false)),
+                guard_running: Arc::new(AtomicBool::new(false)),
+                guard: Mutex::new(GuardSnapshot::default()),
                 resource_dir: None,
                 exe_dir: None,
                 cwd: None,
@@ -864,6 +932,28 @@ mod tests {
         assert_eq!(active_run_count(&inner), 0);
         finisher.join().unwrap();
         assert!(wait_for_no_active_runs(&inner, Duration::from_millis(1), Some(Duration::from_millis(1))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_state_tracks_cleans_scans_and_guard_runs() {
+        let dir = temp_test_dir("busy");
+        let inner = Inner::test(dir.clone());
+        assert!(!inner.is_busy());
+        {
+            let _scan = BusyFlag::acquire(&inner.scanning);
+            assert!(inner.is_busy());
+        }
+        assert!(!inner.is_busy());
+        {
+            let _guard = BusyFlag::acquire(&inner.guard_running);
+            assert!(inner.is_busy());
+        }
+        assert!(!inner.is_busy());
+        let clean = begin_clean_run(&inner, "busy-run").unwrap();
+        assert!(inner.is_busy());
+        drop(clean);
+        assert!(!inner.is_busy());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

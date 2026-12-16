@@ -9,8 +9,17 @@ import ptBR from './locales/pt-BR.json';
 import ru from './locales/ru.json';
 import zhHans from './locales/zh-Hans.json';
 import zhHant from './locales/zh-Hant.json';
+import windowsDe from './windows/de.json';
 import windowsEn from './windows/en.json';
+import windowsEs from './windows/es.json';
+import windowsFr from './windows/fr.json';
+import windowsIt from './windows/it.json';
+import windowsJa from './windows/ja.json';
+import windowsKo from './windows/ko.json';
 import windowsPtBR from './windows/pt-BR.json';
+import windowsRu from './windows/ru.json';
+import windowsZhHans from './windows/zh-Hans.json';
+import windowsZhHant from './windows/zh-Hant.json';
 
 export const LOCALES = ['en', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'pt-BR', 'ru', 'zh-Hans', 'zh-Hant'] as const;
 export type Locale = (typeof LOCALES)[number];
@@ -34,10 +43,19 @@ export const catalogs: Record<Locale, Bundle> = {
   'zh-Hant': zhHant,
 };
 
-/** Windows-only strings live in their own namespace; locales without a bundle fall back to en. */
-export const windowsBundles: Partial<Record<Locale, Bundle>> = {
+/** Windows-only strings live in their own namespace, one bundle for every supported locale. */
+export const windowsBundles: Record<Locale, Bundle> = {
   en: windowsEn,
+  de: windowsDe,
+  es: windowsEs,
+  fr: windowsFr,
+  it: windowsIt,
+  ja: windowsJa,
+  ko: windowsKo,
   'pt-BR': windowsPtBR,
+  ru: windowsRu,
+  'zh-Hans': windowsZhHans,
+  'zh-Hant': windowsZhHant,
 };
 
 const WINDOWS_PREFIX = 'windows.';

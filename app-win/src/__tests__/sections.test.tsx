@@ -27,6 +27,11 @@ vi.mock('../api', async (importOriginal) => {
       setConfig: vi.fn(),
       editSafetyList: vi.fn(),
       checkUpdates: vi.fn(),
+      checkAppUpdate: vi.fn(),
+      installAppUpdate: vi.fn(),
+      onUpdateProgress: vi.fn(),
+      onReportChanged: vi.fn(),
+      pickFolder: vi.fn(),
       listProjects: vi.fn(),
       setProjectPolicy: vi.fn(),
       listWorktrees: vi.fn(),
@@ -179,6 +184,9 @@ beforeEach(() => {
   mockedApi.status.mockResolvedValue(status);
   mockedApi.readReport.mockResolvedValue(fixture);
   mockedApi.onScanNow.mockResolvedValue(() => {});
+  mockedApi.onUpdateProgress.mockResolvedValue(() => {});
+  mockedApi.onReportChanged.mockResolvedValue(() => {});
+  mockedApi.pickFolder.mockResolvedValue(null);
   mockedApi.runScan.mockResolvedValue(out(fixture));
   mockedApi.runPlanPreview.mockResolvedValue(out({}));
   mockedApi.runClean.mockResolvedValue(out({}));
@@ -194,6 +202,14 @@ beforeEach(() => {
   mockedApi.setConfig.mockResolvedValue(out({ ok: true }));
   mockedApi.editSafetyList.mockResolvedValue(out({ ok: true }));
   mockedApi.checkUpdates.mockResolvedValue(out({ update_available: true, latest: '0.2.0', current: '0.1.0', managed_by: null }));
+  mockedApi.checkAppUpdate.mockResolvedValue({
+    status: 'available',
+    currentVersion: '0.1.0',
+    version: '0.2.0',
+    notes: 'Faster scans',
+    message: null,
+  });
+  mockedApi.installAppUpdate.mockResolvedValue(null);
   mockedApi.listProjects.mockResolvedValue(out({ projects: fixture.projects }));
   mockedApi.setProjectPolicy.mockResolvedValue(out({ ok: true }));
   mockedApi.listWorktrees.mockResolvedValue(
@@ -453,11 +469,45 @@ describe('Settings', () => {
     await waitFor(() => expect(mockedApi.setLoginItem).toHaveBeenCalledWith(true));
   });
 
-  it('checks for updates and shows the result', async () => {
+  it('checks the signed app update and installs only after confirmation', async () => {
     const user = userEvent.setup();
     await openView(user, 'Settings');
     await user.click(await screen.findByRole('button', { name: 'Check for updates' }));
+    expect(await screen.findByText('Poo 0.2.0 is available (you have 0.1.0).')).toBeTruthy();
+    expect(screen.getByText('Faster scans')).toBeTruthy();
+    expect(mockedApi.installAppUpdate).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Install update' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Install Poo 0.2.0?' });
+    expect(mockedApi.installAppUpdate).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole('button', { name: 'Install update' }));
+    await waitFor(() => expect(mockedApi.installAppUpdate).toHaveBeenCalled());
+  });
+
+  it('surfaces not-configured builds clearly and keeps the read-only CLI check', async () => {
+    const user = userEvent.setup();
+    mockedApi.checkAppUpdate.mockResolvedValue({
+      status: 'notConfigured',
+      currentVersion: '0.1.0',
+      version: null,
+      notes: null,
+      message: 'not configured',
+    });
+    await openView(user, 'Settings');
+    await user.click(await screen.findByRole('button', { name: 'Check for updates' }));
+    expect(await screen.findByText(/not configured for automatic updates/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Install update' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Check CLI updates' }));
     expect(await screen.findByText(/poo 0.2.0 is available/)).toBeTruthy();
+    expect(mockedApi.checkUpdates).toHaveBeenCalled();
+  });
+
+  it('uses the native folder picker for dev folders', async () => {
+    const user = userEvent.setup();
+    mockedApi.pickFolder.mockResolvedValue('D:\\picked');
+    await openView(user, 'Settings');
+    await user.click(await screen.findByRole('button', { name: 'Browse…' }));
+    await waitFor(() => expect(mockedApi.pickFolder).toHaveBeenCalledWith('Add folder'));
+    expect((screen.getByLabelText('Add folder') as HTMLInputElement).value).toBe('D:\\picked');
   });
 
   it('confirms cleaning settings and safety list changes', async () => {

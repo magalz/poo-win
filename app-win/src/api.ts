@@ -17,7 +17,26 @@ export const EVENTS = {
   stderr: 'poo://stderr',
   exit: 'poo://exit',
   scanNow: 'poo://scan-now',
+  reportChanged: 'poo://report-changed',
+  updateProgress: 'poo://update-progress',
+  guardStatus: 'poo://guard-status',
 } as const;
+
+export type AppUpdateStatus = 'available' | 'upToDate' | 'notConfigured' | 'error';
+
+export interface AppUpdateState {
+  status: AppUpdateStatus;
+  currentVersion: string;
+  version: string | null;
+  notes: string | null;
+  message: string | null;
+}
+
+export interface UpdateProgress {
+  downloaded: number;
+  total: number | null;
+  done: boolean;
+}
 
 export interface PooStatus {
   cliFound: boolean;
@@ -369,6 +388,53 @@ export const api = {
 
   async checkUpdates(): Promise<PooOutput> {
     return invokeCommand('poo_check_updates');
+  },
+
+  /** Checks the signed Tauri app update without downloading it. */
+  async checkAppUpdate(): Promise<AppUpdateState> {
+    if (!inTauri()) {
+      throw new PooError({ kind: 'missing', message: 'The Poo desktop shell is not available in a browser.' });
+    }
+    try {
+      return await invoke<AppUpdateState>('check_app_update');
+    } catch (error) {
+      throw toPooError(error);
+    }
+  },
+
+  /** Downloads and installs the pending signed app update; the app restarts afterwards. */
+  async installAppUpdate(): Promise<null> {
+    if (!inTauri()) {
+      throw new PooError({ kind: 'missing', message: 'The Poo desktop shell is not available in a browser.' });
+    }
+    try {
+      return await invoke<null>('install_app_update');
+    } catch (error) {
+      throw toPooError(error);
+    }
+  },
+
+  async onUpdateProgress(handler: (progress: UpdateProgress) => void): Promise<UnlistenFn> {
+    if (!inTauri()) return () => {};
+    return listenFor<UpdateProgress>(EVENTS.updateProgress, handler);
+  },
+
+  /** Low-disk guard refreshed the cached report or history. */
+  async onReportChanged(handler: () => void): Promise<UnlistenFn> {
+    if (!inTauri()) return () => {};
+    return listenFor<null>(EVENTS.reportChanged, () => handler());
+  },
+
+  /** Native Windows folder picker; null when the user cancels. */
+  async pickFolder(title?: string): Promise<string | null> {
+    if (!inTauri()) {
+      throw new PooError({ kind: 'missing', message: 'The Poo desktop shell is not available in a browser.' });
+    }
+    try {
+      return await invoke<string | null>('poo_pick_folder', { title: title ?? null });
+    } catch (error) {
+      throw toPooError(error);
+    }
   },
 
   async getLoginItem(): Promise<{ enabled: boolean; command: string | null }> {

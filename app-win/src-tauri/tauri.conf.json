@@ -30,7 +30,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "category": "Utility",
     "shortDescription": "Find and safely free disk space on Windows.",
     "longDescription": "Poo finds build output, caches, worktrees and other dev storage, shows what is safe to remove, and cleans it through its command-line tool with a safety floor.",
@@ -52,10 +54,25 @@
       "nsis": {
         "installMode": "currentUser",
         "installerIcon": "icons/icon.ico",
-        "languages": ["English", "PortugueseBR"],
+        "languages": [
+          "English",
+          "PortugueseBR"
+        ],
         "displayLanguageSelector": false,
         "startMenuFolder": "Poo",
         "installerHooks": "nsis/hooks.nsh"
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "POO_UPDATER_PUBKEY_NOT_CONFIGURED",
+      "endpoints": [
+        "https://github.com/morajabi/poo/releases/latest/download/latest-win.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

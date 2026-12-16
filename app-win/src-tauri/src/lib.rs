@@ -4,8 +4,10 @@
 mod cli;
 mod commands;
 mod extra;
+mod guard;
 mod paths;
 mod process;
+mod update;
 
 use commands::AppState;
 use std::time::Duration;
@@ -86,11 +88,17 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let state = AppState::new(&handle);
             app.manage(state);
             setup_tray(&handle)?;
+            guard::spawn(handle.clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -146,6 +154,10 @@ pub fn run() {
             extra::poo_check_updates,
             extra::poo_login_item_get,
             extra::poo_login_item_set,
+            extra::poo_pick_folder,
+            update::check_app_update,
+            update::install_app_update,
+            guard::poo_guard_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Poo");

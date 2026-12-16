@@ -12,8 +12,17 @@ import ptBR from '../i18n/locales/pt-BR.json';
 import ru from '../i18n/locales/ru.json';
 import zhHans from '../i18n/locales/zh-Hans.json';
 import zhHant from '../i18n/locales/zh-Hant.json';
+import windowsDe from '../i18n/windows/de.json';
 import windowsEn from '../i18n/windows/en.json';
+import windowsEs from '../i18n/windows/es.json';
+import windowsFr from '../i18n/windows/fr.json';
+import windowsIt from '../i18n/windows/it.json';
+import windowsJa from '../i18n/windows/ja.json';
+import windowsKo from '../i18n/windows/ko.json';
 import windowsPtBR from '../i18n/windows/pt-BR.json';
+import windowsRu from '../i18n/windows/ru.json';
+import windowsZhHans from '../i18n/windows/zh-Hans.json';
+import windowsZhHant from '../i18n/windows/zh-Hant.json';
 import { LOCALES, catalogs, detectLocale, getLocale, setLocale, t, translate, windowsBundles } from '../i18n';
 import { STATUS_LABEL_KEY, TIER_EXPLANATION_KEY, TIER_LABEL_KEY } from '../model';
 
@@ -33,6 +42,19 @@ const LOCALE_BUNDLES: Record<string, Record<string, unknown>> = {
 
 const WINDOWS_EN = windowsEn as Record<string, string>;
 const WINDOWS_PT = windowsPtBR as Record<string, string>;
+const WINDOWS_BUNDLES: Record<string, Record<string, string>> = {
+  en: WINDOWS_EN,
+  de: windowsDe,
+  es: windowsEs,
+  fr: windowsFr,
+  it: windowsIt,
+  ja: windowsJa,
+  ko: windowsKo,
+  'pt-BR': WINDOWS_PT,
+  ru: windowsRu,
+  'zh-Hans': windowsZhHans,
+  'zh-Hant': windowsZhHant,
+};
 const EN = en as Record<string, unknown>;
 
 function placeholders(text: string): string[] {
@@ -87,8 +109,10 @@ describe('translate', () => {
   it('translates Windows-only strings with a windows namespace and falls back to en', () => {
     expect(translate('en', 'windows.scan')).toBe('Scan');
     expect(translate('pt-BR', 'windows.scan')).toBe('Analisar');
-    expect(translate('de', 'windows.scan')).toBe('Scan');
-    expect(translate('fr', 'windows.freeOf', { free: '1 GB', total: '10 GB' })).toBe('1 GB free of 10 GB');
+    expect(translate('de', 'windows.scan')).toBe('Scannen');
+    expect(translate('fr', 'windows.freeOf', { free: '1 GB', total: '10 GB' })).toBe(
+      '1 GB disponibles sur 10 GB',
+    );
     expect(translate('pt-BR', 'windows.freeOf', { free: '1 GB', total: '10 GB' })).toBe('1 GB livres de 10 GB');
     expect(translate('en', 'windows.doesNotExist')).toBe('windows.doesNotExist');
   });
@@ -152,25 +176,28 @@ describe('catalog completeness', () => {
     expect(problems).toEqual([]);
   });
 
-  it('keeps Windows-only strings complete in en and pt-BR with consistent placeholders', () => {
-    expect(Object.keys(WINDOWS_EN).sort()).toEqual(Object.keys(WINDOWS_PT).sort());
-    for (const [key, value] of Object.entries(WINDOWS_EN)) {
-      expect(value.trim(), `en windows.${key}`).not.toBe('');
-      expect(WINDOWS_PT[key].trim(), `pt-BR windows.${key}`).not.toBe('');
-      expect(placeholders(WINDOWS_PT[key]).join(','), `placeholders of windows.${key}`).toBe(
-        placeholders(value).join(','),
-      );
+  it('keeps Windows-only strings complete in all 11 locales with consistent placeholders', () => {
+    expect(Object.keys(WINDOWS_BUNDLES).sort()).toEqual([...LOCALES].sort());
+    const enKeys = Object.keys(WINDOWS_EN).sort();
+    for (const locale of LOCALES) {
+      const bundle = WINDOWS_BUNDLES[locale];
+      expect(bundle, `windows bundle for ${locale}`).toBeDefined();
+      expect(Object.keys(bundle).sort(), `windows keys of ${locale}`).toEqual(enKeys);
+      for (const [key, value] of Object.entries(WINDOWS_EN)) {
+        expect(bundle[key].trim(), `${locale} windows.${key}`).not.toBe('');
+        expect(placeholders(bundle[key]).join(','), `${locale} placeholders of windows.${key}`).toBe(
+          placeholders(value).join(','),
+        );
+      }
     }
   });
 
-  it('has a Windows bundle fallback for locales other than en and pt-BR', () => {
-    expect(windowsBundles.en).toBeDefined();
-    expect(windowsBundles['pt-BR']).toBeDefined();
-    expect(windowsBundles.de).toBeUndefined();
+  it('ships a Windows bundle for every locale and translates windows.* through it', () => {
     for (const locale of LOCALES) {
+      const bundle = windowsBundles[locale];
+      expect(bundle, `windowsBundles.${locale}`).toBeDefined();
       const translated = translate(locale, 'windows.scan');
-      const expected = locale === 'pt-BR' ? WINDOWS_PT.scan : WINDOWS_EN.scan;
-      expect(translated).toBe(expected);
+      expect(translated).toBe(WINDOWS_BUNDLES[locale].scan);
     }
   });
 

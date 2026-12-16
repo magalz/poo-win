@@ -7,9 +7,10 @@ progress and reads the cached `report.json` read-only.
 
 The app covers the first-run onboarding flow, the main window sections (Overview, Browse,
 Projects, Worktrees, Big Downloads, Elsewhere on this PC, Backups, History and Settings), the
-clean dialog with cooperative cancel, the i18n groundwork, tests and a per-user NSIS installer.
-Every screen talks to `poo.exe` through typed Rust commands; no shell, fs, dialog or HTTP plugin
-is enabled.
+clean dialog with cooperative cancel, full localization in 11 locales, tests and a per-user NSIS
+installer. Every screen talks to `poo.exe` through typed Rust commands; no shell, fs, dialog or
+HTTP plugin is exposed to the renderer. The Tauri updater, notification and single-instance
+plugins are registered in Rust only, and the native folder picker is a typed Rust command.
 
 ## Requirements
 
@@ -70,6 +71,8 @@ app-win/
       extra.rs                     typed reads/actions for projects, worktrees, roots, backups,
                                    history, settings, schedules, hooks, integrations, rules and
                                    the per-user Windows login item
+      update.rs                    signed Tauri updater check/install commands and progress events
+      guard.rs                     low-disk guard background thread, notifications and status
 ```
 
 ## CLI binary resolution
@@ -163,13 +166,18 @@ style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://
 | `poo_config_list_edit(list, entry, add)` | Typed `SafetyList` (`keep \| check_first \| disposable`) mapped to `safety.*`; `entry` must be `bucket:<token>`, `rule:<token>`, `tag:<token>`, a `~/` or local drive path/glob without `..`, control characters, quotes or a leading `-`. Builds `config add\|rm <key> <entry> --yes --json`. |
 | `poo_check_updates()` | `poo update --check --json`, read-only version check (does not install). |
 | `poo_login_item_get()` / `poo_login_item_set(enabled)` | Reads or writes only the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Poo` value pointing at this app executable through `reg.exe` with fixed arguments (no shell). The UI confirms before changing it. No path comes from the renderer. |
+| `poo_pick_folder(title?)` | Native Windows folder picker (`IFileOpenDialog`, `FOS_PICKFOLDERS`) through a typed Rust command; returns the selected absolute path or `null` on cancel. The title is a short control-free label capped at 80 characters. Used by dev-folder inputs and the backup restore destination. |
+| `check_app_update()` | Checks the signed Tauri updater endpoint (`latest-win.json`) without downloading. Returns a typed state: `available` (version, notes), `upToDate`, `notConfigured`, or `error`; never throws for network/missing-key conditions. Supports `POO_APP_UPDATE_URL` (https only) as a runtime override for tests; `POO_UPDATER_PUBKEY_NOT_CONFIGURED`/empty pubkey reports `notConfigured`. |
+| `install_app_update()` | Downloads, verifies and installs the pending signed update after the UI confirmation, emitting `poo://update-progress` `{downloaded, total, done}`. Refuses with `kind: "busy"` while a clean, scan or guard run is active, and with `kind: "unavailable"` when the build has no updater key. The Tauri NSIS installer handles the swap and restarts the app; `bin\poo.exe` is replaced with the app. |
+| `poo_guard_status()` | Read-only snapshot `{freeBytes, totalBytes, lowDisk, lastRunAt, lastFreedBytes, lastStatus}` published by the background low-disk guard. |
 
 There is still no generic `poo_run` or free-form argument command. The renderer can reach only
 the typed commands above; `config edit`, mods, bucket editing/removal, plan overrides, `ask`,
 `prompt`, `watch`, `hint`, `mods`, `update` (install) and `gc`, plus `--root`, `--cancel-file`,
 `--text` and caller-supplied `--json`, remain unreachable. Every builder appends `--json` itself
-and spawns without a shell. The new commands add no plugins or capabilities; the capability file
-is unchanged (`core:event:allow-listen`/`allow-unlisten` only).
+and spawns without a shell. The capability file is unchanged
+(`core:event:allow-listen`/`allow-unlisten` only): the updater and notification plugin commands
+are not granted to the renderer, so only these Rust commands trigger them.
 
 ### Timeouts
 
@@ -201,14 +209,39 @@ handled specially; a clean killed that way may be interrupted between items.
 
 ## Tray, window and lifecycle
 
+- Single instance: `tauri-plugin-single-instance` focuses the existing window when the app is
+  launched again, so a second tray icon and background guard never start. It is registered first
+  in the Rust builder; tests never call `run()` so they are unaffected.
 - Tray icon (`icons/tray.png` at runtime from the embedded window icon) with menu **Show Poo**,
   **Scan Now** and **Quit**. Left-click (or double-click) shows and focuses the main window.
+  The tooltip shows free space (and a low-space note) refreshed by the guard tick.
 - **Scan Now** shows the window and emits `poo://scan-now`; the UI starts the same scan as the
   header button.
 - Closing the main window hides it to the tray (`WindowEvent::CloseRequested` is prevented);
   the app stays running until **Quit**.
 - **Quit** requests cooperative cancellation for active runs (see above) then exits.
 - The window opens at 1120×740 with a 900×560 minimum, standard Windows decorations, centred.
+
+### Low-disk guard
+
+While the app runs in the tray, a Rust background thread (`guard.rs`) ticks every 60 seconds
+(disabled by `POO_NO_GUARD` for tests/development). Each tick reads free/total bytes on the
+profile volume with `GetDiskFreeSpaceExW`, runs the fixed read-only commands
+`poo config show --json` and `poo schedule ls --json` through the hardened process runner, and
+parses `menubar.notify`, `menubar.warn_below`, `app.notify_cleans` and the `guard` schedule.
+
+- When the `guard` schedule is enabled with `when_free_below`, free space is below the parsed
+  threshold (`5G`, `10%`, decimals and `B`/`I` suffixes supported), no clean/scan/guard run is
+  active, and at least 15 minutes passed since the last guard run, it runs
+  `poo schedule run guard --json`. It emits `poo://report-changed` so the UI reloads the cached
+  report, updates the snapshot, and posts a notification when something was freed and
+  notifications are enabled.
+- Low-space crossing notifications follow the macOS `LowDiskGuard.swift` rule: `menubar.notify`
+  posts one calm note per crossing below `menubar.warn_below`, re-armed after recovery above the
+  threshold plus 2 GB.
+- Notifications use `tauri-plugin-notification` from Rust. If showing one fails, the tray
+  tooltip carries the message as a fallback. Threshold parsing, due/busy logic, crossing,
+  bodies, schedule/config parsing and a live `GetDiskFreeSpaceExW` read are unit-tested.
 
 ## UI behaviour
 
@@ -276,6 +309,14 @@ handled specially; a clean killed that way may be interrupted between items.
   status/install/remove, hook mode, hook log), Rules (search and enable/disable with
   confirmation) and About (CLI/version/folders). Every mutating control routes through a
   confirmation dialog; every successful read has loading/error/empty states.
+  In **Updates**, **Check for updates** calls the signed Tauri updater check and shows
+  available / up-to-date / not-configured / error states. When an update is available,
+  **Install update** asks for confirmation, is disabled while a clean or scan is active
+  (the backend also refuses with `busy`), shows download progress from `poo://update-progress`,
+  and restarts into the installed version. **Check CLI updates** keeps the read-only
+  `poo update --check --json` check for the standalone CLI.
+- **Folder picker:** dev-folder inputs (Settings and onboarding) and the backup restore
+  destination have a **Browse…** button backed by the native Windows folder dialog.
 - **Theme and accessibility:** system/light/dark theme via CSS variables, `prefers-color-scheme`
   and `prefers-reduced-motion`; semantic buttons/inputs/selects, `aria-current`, `aria-pressed`,
   `aria-label`s, focus-visible outlines, `role="alert"` errors and `role="status"` progress.
@@ -289,16 +330,15 @@ handled specially; a clean killed that way may be interrupted between items.
   `vars.count`/`vars.n` (simple one/other handling; no locale-specific plural categories yet).
   Printf placeholders (`%@`, `%lld`, …) are left untouched in catalog strings; Windows UI code
   uses only `{name}` interpolation and avoids printf-keyed catalog entries.
-- Windows-only strings live in the `windows.*` namespace (`src/i18n/windows/en.json`,
-  `pt-BR.json`); locales without a Windows bundle fall back to English. Add new UI text there in
-  both languages (the source-key test fails on missing keys or mismatched placeholders).
-  Relative ages (`formatAge`) use the `windows.age*` keys with the active translator instead of
-  hardcoded English; the remaining locales still fall back to English for the Windows namespace.
+- Windows-only strings live in the `windows.*` namespace with a bundle for every supported
+  locale (`src/i18n/windows/{en,de,es,fr,it,ja,ko,pt-BR,ru,zh-Hans,zh-Hant}.json`). Add new UI
+  text in all 11 files; the source-key and completeness tests fail on missing keys or mismatched
+  placeholders. Entries whose English text also exists in the shared exported catalogs reuse
+  those translations; the rest are translated directly.
 - `detectLocale()` maps `navigator.language` (e.g. `pt`, `pt-BR`, `zh-CN`, `zh-TW`) to a catalog,
   defaulting to English. The choice is persisted in `localStorage`.
 - The base screens use the shared catalog for tier/status/bucket/plan names, descriptions and
-  common labels, and the Windows namespace for new shell labels. Full translation of every
-  screen and the remaining 9 Windows-namespace locales is Phase 5.
+  common labels, and the Windows namespace for shell labels.
 
 Regenerate after changing the Swift catalogs: `pnpm i18n:export`.
 
@@ -323,38 +363,54 @@ Regenerate after changing the Swift catalogs: `pnpm i18n:export`.
   `src/update.rs` (outside `app-win`) must accept both paths.
 - Icons were generated from `docs/images/icon.png` (512×512) with Pillow: `icon.ico` (16–256),
   `32x32.png`, `128x128.png`, `128x128@2x.png` (256), `icon.png`, `tray.png` (32) — committed.
-- Not done in this slice: Authenticode signing, the Tauri updater plugin/endpoints, clean-VM
-  install verification (ADR-009), a custom WebView2-missing HTML message (the NSIS bootstrapper
-  covers install-time).
+- Not done in this slice: clean-VM install verification (ADR-009) and a custom
+  WebView2-missing HTML message (the NSIS bootstrapper covers install-time).
+- **Updater:** `tauri.conf.json` sets `bundle.createUpdaterArtifacts: true` and
+  `plugins.updater.endpoints` to
+  `https://github.com/morajabi/poo/releases/latest/download/latest-win.json`. The committed
+  `plugins.updater.pubkey` is the sentinel `POO_UPDATER_PUBKEY_NOT_CONFIGURED`; a release build
+  overrides it (and the app version) with `--config src-tauri/updater.conf.json`, generated by
+  the release job from `TAURI_UPDATER_PUBKEY`. Without that key the app reports
+  "not configured" and never downloads anything. The Tauri signing key
+  (`TAURI_SIGNING_PRIVATE_KEY`, optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) signs the
+  installer `.sig`; the workflow disables updater artifacts when the key, the public key or the
+  Authenticode certificate is missing, and the publish job then omits `latest-win.json`.
+  `POO_APP_UPDATE_URL` overrides the endpoint at runtime for tests (https only).
+- **Release job `windows-app`** in `.github/workflows/release.yml`: builds and signs the CLI,
+  stages it as the sidecar, stamps the app version, runs `pnpm test`, builds the app without
+  bundling, Authenticode-signs `poo-app.exe`, bundles NSIS (signing the installer afterwards),
+  verifies both signatures, and uploads `app-windows` containing
+  `Poo_<version>_x64-setup.exe` and, when updater signing is enabled, its `.sig`. The `publish`
+  job either generates `latest-win.json` (version, notes, `pub_date`, `platforms.windows-x86_64`
+  with `signature` and the versioned installer URL) for a signed build with updater artifacts,
+  or renames the installer to `Poo_<version>_x64-setup-unsigned.exe` and warns; `latest-win.json`
+  is never published for an unsigned installer. Secrets needed: `WINDOWS_CERT_PFX_BASE64`,
+  `WINDOWS_CERT_PASSWORD`, `TAURI_SIGNING_PRIVATE_KEY`,
+  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (if the key is password-protected) and
+  `TAURI_UPDATER_PUBKEY`. `scripts/check-release.py` validates the job/step invariants.
 
-### Release CI steps needed (workflow edits are owned by the release work, not this slice)
+### Release CI
 
-1. Set up Node 26 + pnpm 11 and the Rust MSVC toolchain on `windows-latest`.
-2. Build the CLI: `cargo build --release --bin poo` (the `windows` CI job already runs root
-   tests); stage `poo/poo.exe` for `poo-x86_64-pc-windows-msvc.zip` as the release manifest
-   expects.
-3. Copy `target/release/poo.exe` to `app-win/src-tauri/resources/bin/poo.exe`.
-4. `cd app-win && pnpm install --frozen-lockfile && pnpm test && pnpm tauri build`.
-5. Upload `app-win/src-tauri/target/release/bundle/nsis/Poo_<version>_x64-setup.exe` together
-   with the CLI zip and manifest (`scripts/release-manifest.py` builds the `latest` assets and
-   sha256 maps per the lead's note). Sign the CLI, the app exe, the sidecar and the installer
-   with Authenticode when keys exist (Tauri supports certificate thumbprint / signCommand in the
-   bundle config); configure the Tauri updater signing keys and never publish an unsigned
-   auto-update.
-6. Optional CI check: run `cargo test` in `app-win/src-tauri` and `pnpm test`/`pnpm build` in
-   `app-win`; no NSIS install on a clean VM yet.
+The `windows-app` job owns the app build. It stamps the root CLI version, builds and signs the
+CLI with the same Authenticode secret flow as `windows-cli`, stages the sidecar, patches
+`app-win/src-tauri/Cargo.toml` and passes the version/pubkey through
+`app-win/src-tauri/updater.conf.json`, builds with `--no-bundle`, signs `poo-app.exe`, then
+builds the NSIS bundle (which embeds the signed exe) and signs the installer; the publish job
+handles `latest-win.json`, checksums and unsigned-preview renaming. A clean-VM install test is
+still manual.
 
-## Verification (run in this worktree on Windows 11, 2026-12-16, after the parity slice)
+## Verification (run in this worktree on Windows 11, 2026-12-16, after the platform slice)
 
 | Command | Result |
 | --- | --- |
-| `cd app-win && pnpm install` | ok, lockfile generated (pnpm 11.21.0) |
-| `pnpm build` (`tsc --noEmit && vite build`) | ok; JS bundle 1,015.69 kB (308.71 kB gzip), CSS 32.51 kB |
-| `pnpm test` | 9 files, **94 tests passed** (includes section, onboarding and settings tests) |
-| `cd src-tauri && cargo test` | **41 tests passed** (lib), 0 failed (34 base + 7 new typed-command/validation/login-item tests) |
-| `pnpm tauri build --debug --no-bundle` | ok; `src-tauri/target/debug/poo-app.exe` built |
-| `pnpm tauri build --debug` (base slice) | ok; debug NSIS installer was produced before this slice; not re-run after these changes |
-| Generated NSIS script inspection | `installer.nsi` includes `nsis/hooks.nsh`; `bin\poo.exe` copied; install mode `currentUser`; `allowDowngrades` checked by the template |
+| `pnpm typecheck` | ok |
+| `pnpm build` (`tsc --noEmit && vite build`) | ok; JS bundle 1,271.83 kB (378.45 kB gzip), CSS 32.51 kB |
+| `pnpm test` | 9 files, **96 tests passed** (i18n completeness in all 11 locales, update check/install confirmation, not-configured state, folder picker, sections) |
+| `cd src-tauri && cargo test` | **56 tests passed** (includes updater state/refusal tests, guard threshold/due/crossing/body tests, live `GetDiskFreeSpaceExW` read, picker title validation) |
+| `cargo check` (in `src-tauri`) | ok |
+| `pnpm tauri build --debug --no-bundle --ci` | ok; `src-tauri/target/debug/poo-app.exe` built |
+| `pnpm tauri build --debug --no-bundle --ci --config src-tauri/tmp-test.conf.json` | ok; proved `--config` merge (version/pubkey/updater object) used by the release job |
+| `python scripts/check-release.py` | ok (includes `windows-app` job/step order, updater config, publish `latest-win.json` guards) |
 
 The debug installer contains the placeholder sidecar (development build); a release build was
 not run here because the real release sidecar is produced by the release pipeline and
@@ -364,16 +420,9 @@ WebView2 window in this session.
 
 ## Notes and gaps
 
-- **Not implemented in this slice (remaining macOS parity gaps):**
-  - App-side low-disk free-space polling/notification (`LowDiskGuard.swift` in the macOS app)
-    is not implemented; the guard runs only through the Windows Task Scheduler `guard` preset
-    once the scheduler task is installed. Tray/window notifications are not present (no
-    notification plugin was added).
-  - No native folder picker: dev folders and restore destinations are validated text/path
-    inputs. `manage_url` actions in Elsewhere are displayed but only local folders can be
-    revealed; no URL opener command exists.
-  - Tauri updater/install flow is not implemented; Settings only runs the CLI read-only
-    `poo update --check` and shows the result, with update-check/auto toggles in config.
+- **Not implemented / remaining parity gaps:**
+  - `manage_url` actions in Elsewhere are displayed but only local folders can be revealed; no
+    allowlisted external-URL opener command exists.
   - Buckets/mods editing, custom schedule creation beyond presets + guard thresholds,
     `backup enforce`, launcher/MCP configuration, live `poo watch` sync and the menu-bar panel
     are not exposed. Rules support search and enable/disable only.
@@ -383,10 +432,30 @@ WebView2 window in this session.
     client-side allowlist even though the CLI accepts them.
   - Text size uses CSS `zoom` on `#root` with width/height compensation; it was not visually
     verified in a real WebView2 window.
-- Integration with a real built `poo.exe` sidecar was not exercised end-to-end here: the root
+- Integration with a real release `poo.exe` sidecar was not exercised end-to-end here: the root
   CLI and tests were being modified concurrently by other agents and the root workspace was
   left untouched. Rust command construction/validation is unit-tested and the frontend tests
   mock the Tauri adapter; the debug app binary was built, not launched in a window.
+- **Signed updater:** not live-tested against a real `latest-win.json`, signed installer or
+  install-and-restart cycle; the release workflow and signing steps were not run on CI here.
+  `check_app_update` maps states via unit-tested pure functions; the plugin check/install path
+  compiled only. `POO_APP_UPDATE_URL` override and `notConfigured` behavior follow the plugin
+  API.
+- **Low-disk guard:** the background loop, tray tooltip, WinRT notification display and
+  notification-failure fallback were not observed live in a running WebView2/tray session; the
+  pure logic, `GetDiskFreeSpaceExW` read and CLI JSON parsing are unit-tested. The macOS-style
+  `menubar.notify`/`menubar.warn_below` config keys are read from `poo config show` (there is
+  no Windows UI toggle for those two keys yet).
+- **Single instance:** compiles and is registered first; a manual two-instance launch was not
+  performed here.
+- **Folder picker:** `IFileOpenDialog` compiles and title validation is tested; the dialog was
+  not interactively exercised in a running app.
+- **Translations:** the 9 new Windows locale bundles are complete (keys/placeholders validated
+  by tests) but were not reviewed by native speakers; entries overlapping the shared Swift
+  catalogs reuse those translations.
+- **Debug bundling:** `pnpm tauri build --debug` without updater keys needs
+  `--config '{"bundle":{"createUpdaterArtifacts":false}}'` (or the release job's config
+  override) because `createUpdaterArtifacts` is enabled in `tauri.conf.json`.
 - `poo_open_path` uses the Windows Shell API only; other platforms return `unsupported` (tests
   run on Windows). Validation and path normalization are covered by unit tests; opening a real
   Explorer window is not asserted in tests.
@@ -398,5 +467,5 @@ WebView2 window in this session.
   result `{freed_bytes:0, results:[]}`, and plan previews with missing optional fields.
 - The JS bundle includes all 11 locale catalogs eagerly (~50–80 kB each); code-splitting the
   non-default locales is a Phase 5/performance follow-up if startup size matters.
-- The Windows namespace is complete in `en` and `pt-BR` for every screen added in this slice;
-  the other 9 locales still fall back to English for `windows.*` keys.
+- The Windows namespace is complete in all 11 locales (`en`, `de`, `es`, `fr`, `it`, `ja`, `ko`,
+  `pt-BR`, `ru`, `zh-Hans`, `zh-Hant`) with no English fallback for existing keys.
