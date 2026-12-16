@@ -1,0 +1,593 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { api, errorText, newRunId, toPooError, type PooStatus } from './api';
+import { useI18n } from './i18n/context';
+import {
+  cleanModeFlag,
+  cleanModeFor,
+  findItem,
+  findPlan,
+  isCleanable,
+  parseCleanProgressLine,
+  parseCleanResult,
+  parseReport,
+  parseScanProgressLine,
+  type CleanMode,
+  type CleanResult,
+  type Item,
+  type PlanResult,
+  type Report,
+  type ScanProgress,
+} from './model';
+import { DEFAULT_BROWSE_FILTER, type BrowseFilterState } from './browse';
+
+export type View = 'overview' | 'browse' | 'projects' | 'worktrees' | 'downloads' | 'backups' | 'settings';
+
+export interface CleanRequest {
+  kind: 'plan' | 'selection';
+  planId?: string;
+  name: string;
+  description: string;
+  bytes: number;
+  count: number;
+  items: Item[];
+  mode: CleanMode;
+  previewLoading: boolean;
+}
+
+export interface CleanRunState {
+  runId: string;
+  dryRun: boolean;
+  status: 'running' | 'canceling' | 'done' | 'failed';
+  done: number;
+  total: number;
+  freedBytes: number;
+  totalBytes: number | null;
+  current: string | null;
+  result?: CleanResult;
+  message?: string;
+  canceled?: boolean;
+}
+
+export interface PooContextValue {
+  status: PooStatus | null;
+  report: Report | null;
+  reportLoaded: boolean;
+  scanning: boolean;
+  scanProgress: ScanProgress | null;
+  scanError: string | null;
+  error: string | null;
+  dismissErrors: () => void;
+  scan: (full?: boolean) => Promise<void>;
+  reloadCachedReport: () => Promise<void>;
+  refreshStatus: () => Promise<void>;
+  view: View;
+  setView: (view: View) => void;
+  openBucket: (bucketId: string) => void;
+  filter: BrowseFilterState;
+  setFilter: (patch: Partial<BrowseFilterState>) => void;
+  resetFilter: () => void;
+  inspectedId: string | null;
+  setInspectedId: (id: string | null) => void;
+  selection: Set<string>;
+  toggleSelect: (id: string) => void;
+  selectItems: (items: Item[], on: boolean) => void;
+  clearSelection: () => void;
+  selectedItems: Item[];
+  cleanRequest: CleanRequest | null;
+  openPlanClean: (planId: string) => Promise<void>;
+  openSelectionClean: () => void;
+  closeClean: () => void;
+  cleanRun: CleanRunState | null;
+  startClean: (dryRun: boolean) => Promise<void>;
+  cancelClean: () => Promise<void>;
+  lastClean: CleanResult | null;
+  revealPath: (path: string) => Promise<void>;
+  toast: string | null;
+  flash: (message: string) => void;
+}
+
+const PooContext = createContext<PooContextValue | null>(null);
+const STALE_REPORT_SECONDS = 30 * 60;
+
+export function PooProvider({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<PooStatus | null>(null);
+  const [report, setReport] = useState<Report | null>(null);
+  const [reportLoaded, setReportLoaded] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const scanningRef = useRef(false);
+  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [view, setView] = useState<View>('overview');
+  const [filter, setFilterState] = useState<BrowseFilterState>(DEFAULT_BROWSE_FILTER);
+  const [inspectedId, setInspectedId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<Set<string>>(() => new Set());
+  const [cleanRequest, setCleanRequest] = useState<CleanRequest | null>(null);
+  const [cleanRun, setCleanRun] = useState<CleanRunState | null>(null);
+  const cleanRunRef = useRef<CleanRunState | null>(null);
+  const [lastClean, setLastClean] = useState<CleanResult | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scanRef = useRef<(full?: boolean) => Promise<void>>(async () => {});
+
+  const updateCleanRun = useCallback((next: CleanRunState | null) => {
+    cleanRunRef.current = next;
+    setCleanRun(next);
+  }, []);
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      setStatus(await api.status());
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }, []);
+
+  const dismissErrors = useCallback(() => {
+    setError(null);
+    setScanError(null);
+  }, []);
+
+  const reloadCachedReport = useCallback(async () => {
+    try {
+      const raw = await api.readReport();
+      if (raw === null) return;
+      setReport(parseReport(raw));
+      setReportLoaded(true);
+    } catch {
+      // Keep the report already on screen; the next scan replaces it.
+    }
+  }, []);
+
+  const scan = useCallback(async (full = false) => {
+    if (scanningRef.current) return;
+    scanningRef.current = true;
+    setScanning(true);
+    setScanProgress(null);
+    setScanError(null);
+    const runOnce = async (args: string[]) => {
+      const out = await api.run(args, {
+        onStderrLine: (line) => {
+          const progress = parseScanProgressLine(line);
+          if (progress) setScanProgress(progress);
+        },
+      });
+      const raw = out.parsed ?? JSON.parse(out.stdout);
+      setReport(parseReport(raw));
+      setReportLoaded(true);
+    };
+    try {
+      try {
+        await runOnce(full ? ['scan', '--progress', '--full'] : ['scan', '--progress']);
+      } catch (e) {
+        const failure = toPooError(e);
+        if (full && failure.kind === 'usage') {
+          await runOnce(['scan', '--progress']);
+        } else {
+          throw failure;
+        }
+      }
+    } catch (e) {
+      setScanError(errorText(e));
+    } finally {
+      scanningRef.current = false;
+      setScanning(false);
+      setScanProgress(null);
+    }
+  }, []);
+  scanRef.current = scan;
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+
+    const init = async () => {
+      let cliFound = true;
+      try {
+        const s = await api.status();
+        if (cancelled) return;
+        setStatus(s);
+        cliFound = s.cliFound;
+      } catch (e) {
+        if (!cancelled) setError(errorText(e));
+      }
+      let loaded: Report | null = null;
+      try {
+        const raw = await api.readReport();
+        if (cancelled) return;
+        if (raw !== null) {
+          try {
+            loaded = parseReport(raw);
+            setReport(loaded);
+          } catch (e) {
+            setScanError(errorText(e));
+          }
+        }
+      } catch (e) {
+        if (!cancelled) setScanError(errorText(e));
+      }
+      if (cancelled) return;
+      setReportLoaded(true);
+      const age = loaded ? Date.now() / 1000 - loaded.scanned_at : Number.POSITIVE_INFINITY;
+      if (cliFound && age > STALE_REPORT_SECONDS) {
+        void scanRef.current();
+      }
+    };
+    void init();
+
+    api
+      .onScanNow(() => {
+        void scanRef.current();
+      })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {
+        // Not inside the desktop shell (browser preview or tests without the adapter mocked).
+      });
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    },
+    [],
+  );
+
+  const setFilter = useCallback((patch: Partial<BrowseFilterState>) => {
+    setFilterState((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const resetFilter = useCallback(() => {
+    setFilterState((current) => ({
+      ...DEFAULT_BROWSE_FILTER,
+      sort: current.sort,
+      grouping: current.grouping,
+    }));
+  }, []);
+
+  const openBucket = useCallback((bucketId: string) => {
+    setFilterState((current) => ({ ...current, bucket: bucketId, query: '' }));
+    setView('browse');
+  }, []);
+
+  const toggleSelect = useCallback(
+    (id: string) => {
+      const item = findItem(report, id);
+      if (!item || !isCleanable(item)) return;
+      setSelection((current) => {
+        const next = new Set(current);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    },
+    [report],
+  );
+
+  const selectItems = useCallback((items: Item[], on: boolean) => {
+    setSelection((current) => {
+      const next = new Set(current);
+      for (const item of items) {
+        if (!isCleanable(item)) continue;
+        if (on) next.add(item.id);
+        else next.delete(item.id);
+      }
+      return next;
+    });
+  }, []);
+
+  const clearSelection = useCallback(() => setSelection(new Set()), []);
+
+  const selectedItems = useMemo(() => {
+    if (!report || selection.size === 0) return [];
+    return report.items
+      .filter((item) => selection.has(item.id) && isCleanable(item))
+      .sort((a, b) => b.total_bytes - a.total_bytes);
+  }, [report, selection]);
+
+  const openPlanClean = useCallback(
+    async (planId: string) => {
+      const plan = findPlan(report, planId);
+      if (!plan) return;
+      updateCleanRun(null);
+      setCleanRequest({
+        kind: 'plan',
+        planId,
+        name: t(plan.name),
+        description: t(plan.description),
+        bytes: plan.bytes,
+        count: plan.count,
+        items: [],
+        mode: 'safe',
+        previewLoading: true,
+      });
+      try {
+        const out = await api.run(['plan', planId]);
+        const result = (out.parsed ?? JSON.parse(out.stdout)) as PlanResult;
+        const items = Array.isArray(result.items) ? result.items : [];
+        setCleanRequest((current) =>
+          current && current.kind === 'plan' && current.planId === planId
+            ? {
+                ...current,
+                items,
+                bytes: typeof result.bytes === 'number' ? result.bytes : current.bytes,
+                count: typeof result.count === 'number' ? result.count : current.count,
+                mode: cleanModeFor(items),
+                previewLoading: false,
+              }
+            : current,
+        );
+      } catch (e) {
+        setCleanRequest((current) =>
+          current && current.kind === 'plan' && current.planId === planId
+            ? { ...current, previewLoading: false }
+            : current,
+        );
+        setError(errorText(e));
+      }
+    },
+    [report, t, updateCleanRun],
+  );
+
+  const openSelectionClean = useCallback(() => {
+    if (selectedItems.length === 0) return;
+    updateCleanRun(null);
+    setCleanRequest({
+      kind: 'selection',
+      name: t('windows.selectedCount', { count: selectedItems.length }),
+      description: '',
+      bytes: selectedItems.reduce((sum, item) => sum + item.total_bytes, 0),
+      count: selectedItems.length,
+      items: selectedItems,
+      mode: cleanModeFor(selectedItems),
+      previewLoading: false,
+    });
+  }, [selectedItems, t, updateCleanRun]);
+
+  const closeClean = useCallback(() => {
+    const run = cleanRunRef.current;
+    if (run && (run.status === 'running' || run.status === 'canceling')) return;
+    updateCleanRun(null);
+    setCleanRequest(null);
+  }, [updateCleanRun]);
+
+  const startClean = useCallback(
+    async (dryRun: boolean) => {
+      const request = cleanRequest;
+      const currentRun = cleanRunRef.current;
+      if (!request) return;
+      if (currentRun && (currentRun.status === 'running' || currentRun.status === 'canceling')) return;
+
+      let args: string[];
+      if (request.kind === 'plan' && request.planId) {
+        args = ['clean', '--plan', request.planId, '--yes', '--progress'];
+      } else {
+        const flag = cleanModeFlag(request.mode);
+        args = ['clean', ...request.items.map((item) => item.id), '--yes', ...(flag ? [flag] : []), '--progress'];
+      }
+      if (dryRun) args.push('--dry-run');
+
+      const runId = newRunId();
+      updateCleanRun({
+        runId,
+        dryRun,
+        status: 'running',
+        done: 0,
+        total: request.count,
+        freedBytes: 0,
+        totalBytes: null,
+        current: null,
+      });
+      setError(null);
+
+      const finish = async (result: CleanResult) => {
+        updateCleanRun({
+          ...(cleanRunRef.current ?? {
+            runId,
+            dryRun,
+            status: 'done' as const,
+            done: 0,
+            total: request.count,
+            freedBytes: 0,
+            totalBytes: null,
+            current: null,
+          }),
+          runId,
+          dryRun,
+          status: 'done',
+          result,
+          canceled: result.cancelled === true,
+          done: result.cleaned ?? cleanRunRef.current?.done ?? 0,
+          freedBytes: result.freed_bytes ?? cleanRunRef.current?.freedBytes ?? 0,
+        });
+        if (!dryRun) {
+          setLastClean(result);
+          const cleanedIds = new Set((result.results ?? []).map((r) => r.id));
+          if (cleanedIds.size > 0) {
+            setSelection((current) => {
+              const next = new Set(current);
+              for (const id of cleanedIds) next.delete(id);
+              return next;
+            });
+          }
+          await reloadCachedReport();
+          await scanRef.current();
+        }
+      };
+
+      try {
+        const out = await api.run(args, {
+          runId,
+          onStderrLine: (line) => {
+            const progress = parseCleanProgressLine(line);
+            if (!progress) return;
+            const current = cleanRunRef.current;
+            if (!current || current.runId !== runId) return;
+            updateCleanRun({
+              ...current,
+              done: progress.done,
+              total: progress.total > 0 ? progress.total : current.total,
+              freedBytes: progress.freed_bytes,
+              totalBytes: progress.total_bytes ?? current.totalBytes,
+              current: progress.current ?? null,
+            });
+          },
+          onExit: () => {
+            // Completion is handled by the invoke result; the event only confirms the child ended.
+          },
+        });
+        const result = parseCleanResult(out.parsed ?? JSON.parse(out.stdout));
+        await finish(result);
+      } catch (e) {
+        const failure = toPooError(e);
+        if (failure.output) {
+          let parsed: CleanResult | null = null;
+          try {
+            parsed = parseCleanResult(JSON.parse(failure.output));
+          } catch {
+            parsed = null;
+          }
+          if (parsed && (parsed.results || typeof parsed.cleaned === 'number')) {
+            await finish(parsed);
+            return;
+          }
+        }
+        const current = cleanRunRef.current;
+        if (current && current.runId === runId) {
+          updateCleanRun({ ...current, status: 'failed', message: errorText(failure) });
+        }
+        await reloadCachedReport();
+      }
+    },
+    [cleanRequest, reloadCachedReport, updateCleanRun],
+  );
+
+  const cancelClean = useCallback(async () => {
+    const run = cleanRunRef.current;
+    if (!run || run.status !== 'running') return;
+    updateCleanRun({ ...run, status: 'canceling' });
+    try {
+      await api.cancel(run.runId);
+    } catch (e) {
+      const current = cleanRunRef.current;
+      if (current && current.runId === run.runId) {
+        updateCleanRun({ ...current, status: 'running' });
+      }
+      setError(errorText(e));
+    }
+  }, [updateCleanRun]);
+
+  const revealPath = useCallback(async (path: string) => {
+    try {
+      await api.openPath(path);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }, []);
+
+  const flash = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2500);
+  }, []);
+
+  const value = useMemo<PooContextValue>(
+    () => ({
+      status,
+      report,
+      reportLoaded,
+      scanning,
+      scanProgress,
+      scanError,
+      error,
+      dismissErrors,
+      scan,
+      reloadCachedReport,
+      refreshStatus,
+      view,
+      setView,
+      openBucket,
+      filter,
+      setFilter,
+      resetFilter,
+      inspectedId,
+      setInspectedId,
+      selection,
+      toggleSelect,
+      selectItems,
+      clearSelection,
+      selectedItems,
+      cleanRequest,
+      openPlanClean,
+      openSelectionClean,
+      closeClean,
+      cleanRun,
+      startClean,
+      cancelClean,
+      lastClean,
+      revealPath,
+      toast,
+      flash,
+    }),
+    [
+      status,
+      report,
+      reportLoaded,
+      scanning,
+      scanProgress,
+      scanError,
+      error,
+      dismissErrors,
+      scan,
+      reloadCachedReport,
+      refreshStatus,
+      view,
+      openBucket,
+      filter,
+      setFilter,
+      resetFilter,
+      inspectedId,
+      selection,
+      toggleSelect,
+      selectItems,
+      clearSelection,
+      selectedItems,
+      cleanRequest,
+      openPlanClean,
+      openSelectionClean,
+      closeClean,
+      cleanRun,
+      startClean,
+      cancelClean,
+      lastClean,
+      revealPath,
+      toast,
+      flash,
+    ],
+  );
+
+  return <PooContext.Provider value={value}>{children}</PooContext.Provider>;
+}
+
+export function usePoo(): PooContextValue {
+  const value = useContext(PooContext);
+  if (!value) throw new Error('usePoo must be used inside PooProvider');
+  return value;
+}

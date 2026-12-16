@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capability for the Poo main window: core event and window APIs needed by the React shell. Every poo operation goes through the allowlisted Rust commands, never through shell or filesystem plugins.",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:default",
+    "core:window:default",
+    "core:tray:default"
+  ]
+}
