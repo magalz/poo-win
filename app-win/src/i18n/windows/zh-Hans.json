@@ -487,5 +487,11 @@
   "guardTrayFallback": "Poo：{title} - {body}",
   "guardTrayShow": "显示 Poo",
   "guardTrayScan": "立即扫描",
-  "guardTrayQuit": "退出"
+  "guardTrayQuit": "退出",
+  "terminalCliNote": "将内置 CLI 添加到用户 PATH，使 poo 可在新终端中使用。",
+  "terminalCliInstall": "安装命令行工具",
+  "terminalCliInstalled": "已安装。请打开新终端并输入 poo。",
+  "terminalCliSeparate": "poo 已安装在 {path}。Poo 保持原样。",
+  "terminalCliUnavailable": "此版本未内置 CLI。",
+  "terminalCliTitle": "终端命令行工具"
 }

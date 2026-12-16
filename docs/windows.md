@@ -22,7 +22,10 @@ If another `poo.exe` comes first on `PATH`, the installer prints a note saying s
 **Desktop app:** download the NSIS installer (`Poo_<version>_x64-setup.exe`) from the
 releases page. It installs for the current user under `%LOCALAPPDATA%\Programs\Poo`, includes
 its own `poo.exe` sidecar, creates Start Menu and desktop shortcuts and an uninstaller, and
-does not join the machine-wide `PATH`. The app never deletes anything itself: every action
+does not join the machine-wide `PATH`. To use the bundled CLI in a new terminal, open
+**Settings → General → Command-line tool in Terminal** and choose **Install command-line tool**;
+this adds `%LOCALAPPDATA%\Programs\Poo\bin` to the user `PATH` and leaves a standalone
+`poo.exe` already on `PATH` untouched. The app never deletes anything itself: every action
 goes through its bundled CLI so the safety floor, guards and history stay in one place.
 The app is single-instance: launching it again focuses the existing window and tray icon.
 

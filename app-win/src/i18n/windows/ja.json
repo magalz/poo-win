@@ -487,5 +487,11 @@
   "guardTrayFallback": "Poo: {title} - {body}",
   "guardTrayShow": "Poo を表示",
   "guardTrayScan": "今すぐスキャン",
-  "guardTrayQuit": "終了"
+  "guardTrayQuit": "終了",
+  "terminalCliNote": "同梱の CLI をユーザー PATH に追加し、新しいターミナルで poo を使えるようにします。",
+  "terminalCliInstall": "コマンドラインツールをインストール",
+  "terminalCliInstalled": "インストール済み。新しいターミナルを開いて poo と入力してください。",
+  "terminalCliSeparate": "poo は {path} に既にインストールされています。Poo はそのままにしました。",
+  "terminalCliUnavailable": "このビルドには CLI が同梱されていません。",
+  "terminalCliTitle": "ターミナル用コマンドラインツール"
 }

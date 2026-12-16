@@ -171,6 +171,8 @@ pub fn run() {
             extra::poo_login_item_get,
             extra::poo_login_item_set,
             extra::poo_pick_folder,
+            extra::poo_terminal_cli_status,
+            extra::poo_terminal_cli_install,
             update::check_app_update,
             update::install_app_update,
             guard::poo_guard_status,

@@ -487,5 +487,11 @@
   "guardTrayFallback": "Poo: {title} - {body}",
   "guardTrayShow": "Poo 표시",
   "guardTrayScan": "지금 스캔",
-  "guardTrayQuit": "종료"
+  "guardTrayQuit": "종료",
+  "terminalCliNote": "번들된 CLI를 사용자 PATH에 추가하여 새 터미널에서 poo를 사용할 수 있게 합니다.",
+  "terminalCliInstall": "명령줄 도구 설치",
+  "terminalCliInstalled": "설치됨. 새 터미널을 열고 poo를 입력하세요.",
+  "terminalCliSeparate": "poo가 이미 {path}에 설치되어 있습니다. Poo는 그대로 두었습니다.",
+  "terminalCliUnavailable": "이 빌드에는 번들된 CLI가 없습니다.",
+  "terminalCliTitle": "터미널용 명령줄 도구"
 }

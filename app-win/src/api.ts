@@ -38,6 +38,11 @@ export interface UpdateProgress {
   done: boolean;
 }
 
+export interface TerminalCliStatus {
+  state: 'installed' | 'separate' | 'not_installed' | 'unavailable';
+  path: string | null;
+}
+
 export interface PooStatus {
   cliFound: boolean;
   cliPath: string | null;
@@ -185,6 +190,14 @@ async function invokeWithEvents(
 export const api = {
   async status(): Promise<PooStatus> {
     return invoke<PooStatus>('poo_status');
+  },
+
+  async terminalCliStatus(): Promise<TerminalCliStatus> {
+    return invoke<TerminalCliStatus>('poo_terminal_cli_status');
+  },
+
+  async installTerminalCli(): Promise<TerminalCliStatus> {
+    return invoke<TerminalCliStatus>('poo_terminal_cli_install');
   },
 
   /** Reads `<state dir>/report.json` read-only; null when no report exists yet. */

@@ -259,6 +259,21 @@ pub fn resolve_cli(inner: &Inner) -> Option<PathBuf> {
     crate::cli::find_cli(&search, &|p| is_usable_cli(p))
 }
 
+/// The CLI shipped inside the installed app. Unlike `resolve_cli`, this never falls back to a
+/// standalone install from PATH: the terminal-tool action exposes the app's own sidecar.
+pub fn bundled_cli(inner: &Inner) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = &inner.resource_dir {
+        candidates.push(dir.join("bin").join("poo.exe"));
+        candidates.push(dir.join("bin").join("poo"));
+    }
+    if let Some(dir) = &inner.exe_dir {
+        candidates.push(dir.join("bin").join("poo.exe"));
+        candidates.push(dir.join("bin").join("poo"));
+    }
+    candidates.into_iter().find(|p| is_usable_cli(p))
+}
+
 fn lock_active(inner: &Inner) -> std::sync::MutexGuard<'_, HashMap<String, ActiveRun>> {
     inner.active.lock().unwrap_or_else(|e| e.into_inner())
 }

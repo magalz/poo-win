@@ -559,6 +559,467 @@ pub async fn poo_pick_folder(title: Option<String>) -> Result<Option<String>, Po
         .map_err(|e| PooError::new("error", format!("Could not open the folder picker: {e}")))?
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCliStatus {
+    pub state: String,
+    pub path: Option<String>,
+}
+
+#[cfg(windows)]
+mod terminal_cli {
+    use super::{PooError, TerminalCliStatus};
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, LPARAM, WPARAM,
+    };
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_VALUE_TYPE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+
+    const ENV_KEY: &str = "Environment";
+    const PATH_VALUE: &str = "Path";
+    const POO_NAMES: [&str; 4] = ["poo.exe", "poo.cmd", "poo.bat", "poo"];
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn registry_error(action: &str, status: windows::Win32::Foundation::WIN32_ERROR) -> PooError {
+        PooError::new(
+            "error",
+            format!("Could not {action} the user PATH (Win32 error 0x{:08X}).", status.0),
+        )
+    }
+
+    fn read_path_value(
+        subkey: &str,
+        value: &str,
+    ) -> Result<Option<(String, REG_VALUE_TYPE)>, PooError> {
+        let subkey_w = wide(subkey);
+        let value_w = wide(value);
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                None,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(registry_error("read", status));
+        }
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut size = 0u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_w.as_ptr()),
+                None,
+                Some(&mut kind),
+                None,
+                Some(&mut size),
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return Err(registry_error("read", status));
+        }
+        let mut buffer = vec![0u8; size as usize];
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_w.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buffer.as_mut_ptr()),
+                Some(&mut size),
+            )
+        };
+        let closed = unsafe { RegCloseKey(hkey) };
+        if status != ERROR_SUCCESS {
+            return Err(registry_error("read", status));
+        }
+        if closed != ERROR_SUCCESS {
+            return Err(registry_error("close", closed));
+        }
+        if kind != windows::Win32::System::Registry::REG_SZ && kind != REG_EXPAND_SZ {
+            return Err(PooError::new(
+                "error",
+                "The user PATH has an unsupported registry value type.",
+            ));
+        }
+        let units: Vec<u16> = buffer
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        Ok(Some((String::from_utf16_lossy(&units[..end]), kind)))
+    }
+
+    fn write_path_value(
+        subkey: &str,
+        value: &str,
+        data: &str,
+        kind: REG_VALUE_TYPE,
+    ) -> Result<(), PooError> {
+        let subkey_w = wide(subkey);
+        let value_w = wide(value);
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                None,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(registry_error("write", status));
+        }
+        let data_w: Vec<u16> = data.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes: Vec<u8> = data_w.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let status = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR(value_w.as_ptr()),
+                None,
+                kind,
+                Some(&bytes),
+            )
+        };
+        let closed = unsafe { RegCloseKey(hkey) };
+        if status != ERROR_SUCCESS {
+            return Err(registry_error("write", status));
+        }
+        if closed != ERROR_SUCCESS {
+            return Err(registry_error("close", closed));
+        }
+        Ok(())
+    }
+
+    fn broadcast_environment_change() {
+        let environment = wide("Environment");
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(environment.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                1000,
+                None,
+            );
+        }
+    }
+
+    fn expand_environment(raw: &str) -> String {
+        let mut out = String::new();
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '%' {
+                out.push(ch);
+                continue;
+            }
+            let mut name = String::new();
+            let mut closed = false;
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if next == '%' {
+                    closed = true;
+                    break;
+                }
+                name.push(next);
+            }
+            if closed && !name.is_empty() {
+                match std::env::var(&name) {
+                    Ok(value) => out.push_str(&value),
+                    Err(_) => {
+                        out.push('%');
+                        out.push_str(&name);
+                        out.push('%');
+                    }
+                }
+            } else {
+                out.push('%');
+                out.push_str(&name);
+                if closed {
+                    out.push('%');
+                }
+            }
+        }
+        out
+    }
+
+    fn comparable(path: &str) -> String {
+        let trimmed = path.trim().trim_matches('"');
+        let native = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+        native
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    }
+
+    pub fn path_has_dir(raw_path: &str, dir: &Path) -> bool {
+        let target = comparable(&dir.display().to_string());
+        raw_path.split(';').any(|entry| comparable(&expand_environment(entry)) == target)
+    }
+
+    pub fn append_user_path(raw_path: &str, dir: &Path) -> String {
+        if path_has_dir(raw_path, dir) {
+            return raw_path.to_string();
+        }
+        let entry = dir.display().to_string();
+        let trimmed = raw_path.trim_end();
+        if trimmed.is_empty() {
+            entry
+        } else if trimmed.ends_with(';') {
+            format!("{trimmed}{entry}")
+        } else {
+            format!("{trimmed};{entry}")
+        }
+    }
+
+    fn find_poo(search_path: &OsStr, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+        for dir in std::env::split_paths(search_path) {
+            let dir_text = dir.to_string_lossy();
+            let dir_text = dir_text.trim().trim_matches('"');
+            if dir_text.is_empty() {
+                continue;
+            }
+            for name in POO_NAMES {
+                let candidate = Path::new(dir_text).join(name);
+                if exists(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn status_with(
+        bundled: Option<&Path>,
+        search_path: &OsStr,
+        exists: &dyn Fn(&Path) -> bool,
+    ) -> TerminalCliStatus {
+        let found = find_poo(search_path, exists);
+        match (found, bundled) {
+            (Some(found), Some(bundled))
+                if comparable(&found.display().to_string())
+                    == comparable(&bundled.display().to_string()) =>
+            {
+                TerminalCliStatus {
+                    state: "installed".into(),
+                    path: Some(bundled.display().to_string()),
+                }
+            }
+            (Some(found), _) => TerminalCliStatus {
+                state: "separate".into(),
+                path: Some(found.display().to_string()),
+            },
+            (None, Some(bundled)) => TerminalCliStatus {
+                state: "not_installed".into(),
+                path: Some(bundled.display().to_string()),
+            },
+            (None, None) => TerminalCliStatus {
+                state: "unavailable".into(),
+                path: None,
+            },
+        }
+    }
+
+    fn combined_search_path(process_path: &OsStr, user_path: &str) -> OsString {
+        let mut combined = process_path.to_os_string();
+        if !user_path.is_empty() {
+            if !combined.is_empty() {
+                combined.push(";");
+            }
+            combined.push(user_path);
+        }
+        combined
+    }
+
+    pub fn status(bundled: Option<&Path>) -> Result<TerminalCliStatus, PooError> {
+        let process_path = std::env::var_os("PATH").unwrap_or_default();
+        let raw_user_path = read_path_value(ENV_KEY, PATH_VALUE)?
+            .map(|(value, _)| value)
+            .unwrap_or_default();
+        let search = combined_search_path(&process_path, &expand_environment(&raw_user_path));
+        Ok(status_with(bundled, &search, &|p| p.is_file()))
+    }
+
+    pub fn install(bundled: Option<&Path>) -> Result<TerminalCliStatus, PooError> {
+        let Some(bundled) = bundled else {
+            return Err(PooError::new("error", "This build has no bundled CLI."));
+        };
+        let before = status(Some(bundled))?;
+        if before.state != "not_installed" {
+            return Ok(before);
+        }
+        let dir = bundled
+            .parent()
+            .ok_or_else(|| PooError::new("error", "The bundled CLI has no folder."))?;
+        let (raw, kind) = read_path_value(ENV_KEY, PATH_VALUE)?
+            .unwrap_or_else(|| (String::new(), REG_EXPAND_SZ));
+        let updated = append_user_path(&raw, dir);
+        if updated != raw {
+            write_path_value(ENV_KEY, PATH_VALUE, &updated, kind)?;
+            broadcast_environment_change();
+        }
+        status(Some(bundled))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::ffi::OsString;
+
+        fn c(path: &str) -> String {
+            comparable(path)
+        }
+
+        #[test]
+        fn status_classifies_the_bundled_cli_and_a_separate_install() {
+            let bundled = Path::new(r"C:\Users\me\AppData\Local\Programs\Poo\bin\poo.exe");
+            let path = OsString::from(r"C:\Windows;C:\Users\me\AppData\Local\Programs\Poo\bin");
+            let installed = status_with(Some(bundled), &path, &|p| {
+                c(&p.display().to_string()) == c(&bundled.display().to_string())
+            });
+            assert_eq!(installed.state, "installed");
+            assert_eq!(installed.path.as_deref(), Some(bundled.display().to_string().as_str()));
+
+            let separate = r"C:\Tools\poo-cli\bin\poo.exe";
+            let path = OsString::from(r"C:\Tools\poo-cli\bin;C:\Windows");
+            let state = status_with(Some(bundled), &path, &|p| {
+                c(&p.display().to_string()) == c(separate)
+            });
+            assert_eq!(state.state, "separate");
+            assert_eq!(state.path.as_deref(), Some(separate));
+
+            let none = status_with(Some(bundled), &OsString::from(r"C:\Windows"), &|_| false);
+            assert_eq!(none.state, "not_installed");
+            assert_eq!(none.path.as_deref(), Some(bundled.display().to_string().as_str()));
+        }
+
+        #[test]
+        fn missing_bundled_cli_is_unavailable() {
+            let state = status_with(None, &OsString::from(r"C:\Windows"), &|_| false);
+            assert_eq!(state.state, "unavailable");
+            assert_eq!(state.path, None);
+        }
+
+        #[test]
+        fn append_user_path_is_idempotent_and_preserves_existing_entries() {
+            let dir = Path::new(r"C:\Users\me\AppData\Local\Programs\Poo\bin");
+            let entry = dir.display().to_string();
+            assert_eq!(append_user_path("", dir), entry);
+            assert_eq!(
+                append_user_path(r"C:\Windows;C:\Tools", dir),
+                format!(r"C:\Windows;C:\Tools;{entry}")
+            );
+            assert_eq!(
+                append_user_path(r"C:\Windows\;", dir),
+                format!(r"C:\Windows\;{entry}")
+            );
+            let already = format!(r"C:\Windows;c:\users\me\appdata\local\programs\poo\bin\");
+            assert_eq!(append_user_path(&already, dir), already);
+            let quoted = format!(r#""C:\Windows";"C:\Users\me\AppData\Local\Programs\Poo\bin""#);
+            assert_eq!(append_user_path(&quoted, dir), quoted);
+        }
+
+        #[test]
+        fn registry_path_round_trips_in_a_throwaway_key() {
+            let reg = super::super::login_item::test_reg_exe();
+            let key = format!(r"Software\poo-test-terminal-cli-{}", std::process::id());
+            let full_key = format!(r"HKCU\{key}");
+            let _ = super::super::login_item::test_reg(&reg, &["delete", &full_key, "/f"]);
+            assert!(super::super::login_item::test_reg(&reg, &["add", &full_key, "/f"])
+                .unwrap()
+                .status
+                .success());
+            let initial = r"%USERPROFILE%\Tools;D:\Dev";
+            assert!(super::super::login_item::test_reg(
+                &reg,
+                &["add", &full_key, "/v", "Path", "/t", "REG_EXPAND_SZ", "/d", initial, "/f"]
+            )
+            .unwrap()
+            .status
+            .success());
+            let (value, kind) = read_path_value(&key, "Path").unwrap().unwrap();
+            assert_eq!(value, initial);
+            assert_eq!(kind, REG_EXPAND_SZ);
+
+            let dir = Path::new(r"C:\Users\me\AppData\Local\Programs\Poo\bin");
+            let updated = append_user_path(&value, dir);
+            write_path_value(&key, "Path", &updated, kind).unwrap();
+            let (round_trip, kind_after) = read_path_value(&key, "Path").unwrap().unwrap();
+            assert_eq!(round_trip, updated);
+            assert_eq!(kind_after, kind);
+            let _ = super::super::login_item::test_reg(&reg, &["delete", &full_key, "/f"]);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod terminal_cli {
+    use super::{PooError, TerminalCliStatus};
+    use std::path::Path;
+
+    pub fn status(_bundled: Option<&Path>) -> Result<TerminalCliStatus, PooError> {
+        Ok(TerminalCliStatus { state: "unavailable".into(), path: None })
+    }
+
+    pub fn install(_bundled: Option<&Path>) -> Result<TerminalCliStatus, PooError> {
+        Err(PooError::new("unsupported", "The terminal CLI installer is only implemented on Windows."))
+    }
+}
+
+#[tauri::command]
+pub async fn poo_terminal_cli_status(
+    state: State<'_, AppState>,
+) -> Result<TerminalCliStatus, PooError> {
+    let inner = state.shared();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bundled = crate::commands::bundled_cli(&inner);
+        terminal_cli::status(bundled.as_deref())
+    })
+    .await
+    .map_err(|e| PooError::new("error", format!("Could not read the terminal tool status: {e}")))?
+}
+
+#[tauri::command]
+pub async fn poo_terminal_cli_install(
+    state: State<'_, AppState>,
+) -> Result<TerminalCliStatus, PooError> {
+    let inner = state.shared();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bundled = crate::commands::bundled_cli(&inner);
+        terminal_cli::install(bundled.as_deref())
+    })
+    .await
+    .map_err(|e| PooError::new("error", format!("Could not install the terminal tool: {e}")))?
+}
+
 #[cfg(windows)]
 mod login_item {
     use super::LoginItemStatus;

@@ -487,5 +487,11 @@
   "guardTrayFallback": "Poo: {title} - {body}",
   "guardTrayShow": "Mostrar Poo",
   "guardTrayScan": "Analizar ahora",
-  "guardTrayQuit": "Salir"
+  "guardTrayQuit": "Salir",
+  "terminalCliNote": "Añade la CLI incluida a tu PATH de usuario para que poo funcione en terminales nuevas.",
+  "terminalCliInstall": "Instalar herramienta de línea de comandos",
+  "terminalCliInstalled": "Instalado. Abre una terminal nueva y escribe poo.",
+  "terminalCliSeparate": "poo ya está instalado en {path}. Poo lo dejó como está.",
+  "terminalCliUnavailable": "Esta compilación no incluye la CLI.",
+  "terminalCliTitle": "Herramienta de línea de comandos en la terminal"
 }

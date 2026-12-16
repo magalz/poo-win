@@ -34,6 +34,8 @@ vi.mock('../api', async (importOriginal) => {
       onReportChanged: vi.fn(),
       setNotificationStrings: vi.fn(),
       pickFolder: vi.fn(),
+      terminalCliStatus: vi.fn(),
+      installTerminalCli: vi.fn(),
       listProjects: vi.fn(),
       setProjectPolicy: vi.fn(),
       listWorktrees: vi.fn(),
@@ -190,6 +192,14 @@ beforeEach(() => {
   mockedApi.onReportChanged.mockResolvedValue(() => {});
   mockedApi.setNotificationStrings.mockResolvedValue(undefined);
   mockedApi.pickFolder.mockResolvedValue(null);
+  mockedApi.terminalCliStatus.mockResolvedValue({
+    state: 'not_installed',
+    path: 'C:\\Users\\dev\\AppData\\Local\\Programs\\Poo\\bin\\poo.exe',
+  });
+  mockedApi.installTerminalCli.mockResolvedValue({
+    state: 'installed',
+    path: 'C:\\Users\\dev\\AppData\\Local\\Programs\\Poo\\bin\\poo.exe',
+  });
   mockedApi.runScan.mockResolvedValue(out(fixture));
   mockedApi.runPlanPreview.mockResolvedValue(out({}));
   mockedApi.runClean.mockResolvedValue(out({}));
@@ -647,6 +657,25 @@ describe('Settings', () => {
     await user.click(await screen.findByRole('button', { name: 'Browse…' }));
     await waitFor(() => expect(mockedApi.pickFolder).toHaveBeenCalledWith('Add folder'));
     expect((screen.getByLabelText('Add folder') as HTMLInputElement).value).toBe('D:\\picked');
+  });
+
+  it('installs the bundled CLI in the terminal from settings', async () => {
+    const user = userEvent.setup();
+    await openView(user, 'Settings');
+    await user.click(await screen.findByRole('button', { name: 'Install command-line tool' }));
+    await waitFor(() => expect(mockedApi.installTerminalCli).toHaveBeenCalled());
+    expect(await screen.findByText('Installed. Open a new terminal and type poo.')).toBeTruthy();
+  });
+
+  it('leaves a separate poo install alone instead of offering the bundled one', async () => {
+    const user = userEvent.setup();
+    mockedApi.terminalCliStatus.mockResolvedValue({
+      state: 'separate',
+      path: 'C:\\Tools\\poo-cli\\bin\\poo.exe',
+    });
+    await openView(user, 'Settings');
+    expect(await screen.findByText(/already installed at C:\\Tools\\poo-cli\\bin\\poo\.exe/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Install command-line tool' })).toBeNull();
   });
 
   it('confirms cleaning settings and safety list changes', async () => {

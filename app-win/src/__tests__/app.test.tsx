@@ -33,6 +33,8 @@ vi.mock('../api', async (importOriginal) => {
       onUpdateProgress: vi.fn(),
       onReportChanged: vi.fn(),
       pickFolder: vi.fn(),
+      terminalCliStatus: vi.fn(),
+      installTerminalCli: vi.fn(),
       listProjects: vi.fn(),
       setProjectPolicy: vi.fn(),
       listWorktrees: vi.fn(),
@@ -120,6 +122,7 @@ beforeEach(() => {
   mockedApi.readConfig.mockResolvedValue(output(completedConfig));
   mockedApi.listRoots.mockResolvedValue(output({ roots: [], detected: false, worktree_homes: [] }));
   mockedApi.getLoginItem.mockResolvedValue({ enabled: false, command: null });
+  mockedApi.terminalCliStatus.mockResolvedValue({ state: 'unavailable', path: null });
   mockedApi.listSchedules.mockResolvedValue(output({ schedules: [], agent_installed: false, agent_loaded: false }));
   mockedApi.listSchedulePresets.mockResolvedValue(output({ presets: [] }));
   mockedApi.integrationStatus.mockResolvedValue(output({ targets: [] }));

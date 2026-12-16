@@ -487,5 +487,11 @@
   "guardTrayFallback": "Poo: {title} — {body}",
   "guardTrayShow": "Показать Poo",
   "guardTrayScan": "Сканировать сейчас",
-  "guardTrayQuit": "Выйти"
+  "guardTrayQuit": "Выйти",
+  "terminalCliNote": "Добавляет встроенный CLI в ваш пользовательский PATH, чтобы poo работал в новых терминалах.",
+  "terminalCliInstall": "Установить инструмент командной строки",
+  "terminalCliInstalled": "Установлено. Откройте новый терминал и введите poo.",
+  "terminalCliSeparate": "poo уже установлен в {path}. Poo ничего не изменил.",
+  "terminalCliUnavailable": "В этой сборке нет встроенного CLI.",
+  "terminalCliTitle": "Инструмент командной строки для терминала"
 }

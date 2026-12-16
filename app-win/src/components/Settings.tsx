@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api, errorText, newRunId } from '../api';
+import { api, errorText, newRunId, type TerminalCliStatus } from '../api';
 import {
   isValidSettingValue,
   outputJson,
@@ -172,6 +172,10 @@ function GeneralSettings({
   const [login, setLogin] = useState<LoginItemStatus | null>(null);
   const [loginLoading, setLoginLoading] = useState(true);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [terminalCli, setTerminalCli] = useState<TerminalCliStatus | null>(null);
+  const [terminalCliLoading, setTerminalCliLoading] = useState(true);
+  const [terminalCliError, setTerminalCliError] = useState<string | null>(null);
+  const [installingTerminalCli, setInstallingTerminalCli] = useState(false);
   const [update, setUpdate] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -201,7 +205,27 @@ function GeneralSettings({
       })
       .catch((e: unknown) => setLoginError(errorText(e)))
       .finally(() => setLoginLoading(false));
+    void api
+      .terminalCliStatus()
+      .then((value) => {
+        setTerminalCli(value);
+        setTerminalCliError(null);
+      })
+      .catch((e: unknown) => setTerminalCliError(errorText(e)))
+      .finally(() => setTerminalCliLoading(false));
   }, [loadRoots, loadConfig]);
+
+  const installTerminalCli = async () => {
+    setInstallingTerminalCli(true);
+    setTerminalCliError(null);
+    try {
+      setTerminalCli(await api.installTerminalCli());
+    } catch (e) {
+      setTerminalCliError(errorText(e));
+    } finally {
+      setInstallingTerminalCli(false);
+    }
+  };
 
   const pickFolder = async () => {
     try {
@@ -420,6 +444,43 @@ function GeneralSettings({
             {t('windows.runSetupAgain')}
           </button>
         </div>
+      </section>
+
+      <section className="card settings-section">
+        <h2 className="section-title">{t('windows.terminalCliTitle')}</h2>
+        {terminalCliLoading && <p className="loading-note">{t('windows.loading')}</p>}
+        {terminalCliError && (
+          <p className="row-sub" role="alert">
+            {terminalCliError}
+          </p>
+        )}
+        {terminalCli && terminalCli.state === 'installed' && (
+          <>
+            <p className="section-note">{t('windows.terminalCliInstalled')}</p>
+            {terminalCli.path && <p className="section-note path-text">{terminalCli.path}</p>}
+          </>
+        )}
+        {terminalCli && terminalCli.state === 'separate' && (
+          <p className="section-note">{t('windows.terminalCliSeparate', { path: terminalCli.path ?? 'poo' })}</p>
+        )}
+        {terminalCli && terminalCli.state === 'not_installed' && (
+          <>
+            <p className="section-note">{t('windows.terminalCliNote')}</p>
+            <div className="onboarding-path-row">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={installingTerminalCli}
+                onClick={() => void installTerminalCli()}
+              >
+                {installingTerminalCli ? t('windows.working') : t('windows.terminalCliInstall')}
+              </button>
+            </div>
+          </>
+        )}
+        {terminalCli && terminalCli.state === 'unavailable' && (
+          <p className="section-note">{t('windows.terminalCliUnavailable')}</p>
+        )}
       </section>
 
       <section className="card settings-section">
