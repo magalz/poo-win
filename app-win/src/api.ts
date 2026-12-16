@@ -429,6 +429,16 @@ export const api = {
     return listenFor<null>(EVENTS.reportChanged, () => handler());
   },
 
+  /** Sends the translated low-disk guard notification and tray templates to the backend. */
+  async setNotificationStrings(strings: Record<string, string>): Promise<void> {
+    if (!inTauri()) return;
+    try {
+      await invoke('poo_set_notification_strings', { strings });
+    } catch {
+      // Localization is best-effort; the backend falls back to English templates.
+    }
+  },
+
   /** Native Windows folder picker; null when the user cancels. */
   async pickFolder(title?: string): Promise<string | null> {
     if (!inTauri()) {

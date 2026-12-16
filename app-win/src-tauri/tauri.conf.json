@@ -68,6 +68,7 @@
   "plugins": {
     "updater": {
       "pubkey": "POO_UPDATER_PUBKEY_NOT_CONFIGURED",
+      "requireSignedVersion": true,
       "endpoints": [
         "https://github.com/morajabi/poo/releases/latest/download/latest-win.json"
       ],

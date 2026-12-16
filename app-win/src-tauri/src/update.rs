@@ -1,7 +1,7 @@
 //! Signed Tauri updater commands. Updates replace the app package (including the bundled
 //! `resources/bin/poo.exe` sidecar); the bundled CLI never self-updates.
 
-use crate::commands::AppState;
+use crate::commands::{self, AppState};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,7 +13,8 @@ use url::Url;
 pub const EVENT_UPDATE_PROGRESS: &str = "poo://update-progress";
 pub const PLACEHOLDER_PUBKEY: &str = "POO_UPDATER_PUBKEY_NOT_CONFIGURED";
 const UPDATE_URL_ENV: &str = "POO_APP_UPDATE_URL";
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +107,25 @@ pub fn validate_update_url(raw: &str) -> Result<Url, crate::cli::PooError> {
     Ok(url)
 }
 
+/// The `POO_APP_UPDATE_URL` override is only honoured by debug builds and never by release
+/// builds (including builds compiled with `POO_RELEASE_BUILD=1`).
+pub fn update_url_override_allowed(debug_build: bool, release_build_flag: Option<&str>) -> bool {
+    debug_build && release_build_flag != Some("1")
+}
+
+pub fn resolve_update_url_override(
+    raw: Option<String>,
+    allow: bool,
+) -> Result<Option<Url>, crate::cli::PooError> {
+    if !allow {
+        return Ok(None);
+    }
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => validate_update_url(&raw).map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn not_configured_error() -> crate::cli::PooError {
     crate::cli::PooError::new(
         "unavailable",
@@ -114,7 +134,7 @@ fn not_configured_error() -> crate::cli::PooError {
     .with_hint("Download the latest installer from the releases page.")
 }
 
-/// Refuses an install while a clean, scan or guard run is active, or when this build has no
+/// Refuses an install while a clean, scan, guard or update is active, or when this build has no
 /// updater key configured. The UI asks for explicit confirmation before calling.
 pub fn install_block_reason(busy: bool, configured: bool) -> Option<crate::cli::PooError> {
     if !configured {
@@ -123,7 +143,7 @@ pub fn install_block_reason(busy: bool, configured: bool) -> Option<crate::cli::
     if busy {
         return Some(crate::cli::PooError::new(
             "busy",
-            "A clean or scan is running. Wait for it to finish, then install the update.",
+            "A clean, scan, guard or update is running. Wait for it to finish, then install the update.",
         ));
     }
     None
@@ -142,13 +162,15 @@ pub fn updater_pubkey(app: &AppHandle) -> String {
 }
 
 fn configured_update_url() -> Result<Option<Url>, crate::cli::PooError> {
-    match std::env::var(UPDATE_URL_ENV) {
-        Ok(raw) if !raw.trim().is_empty() => validate_update_url(&raw).map(Some),
-        _ => Ok(None),
-    }
+    let allow =
+        update_url_override_allowed(cfg!(debug_assertions), option_env!("POO_RELEASE_BUILD"));
+    resolve_update_url_override(std::env::var(UPDATE_URL_ENV).ok(), allow)
 }
 
-fn build_updater(app: &AppHandle) -> Result<Updater, crate::cli::PooError> {
+fn build_updater(
+    app: &AppHandle,
+    timeout: Duration,
+) -> Result<Updater, crate::cli::PooError> {
     let pubkey = updater_pubkey(app);
     if !is_configured_pubkey(&pubkey) {
         return Err(not_configured_error());
@@ -156,7 +178,7 @@ fn build_updater(app: &AppHandle) -> Result<Updater, crate::cli::PooError> {
     let mut builder = app
         .updater_builder()
         .pubkey(pubkey)
-        .timeout(UPDATE_TIMEOUT)
+        .timeout(timeout)
         .restart_after_install(true);
     if let Some(url) = configured_update_url()? {
         builder = builder
@@ -169,7 +191,7 @@ fn build_updater(app: &AppHandle) -> Result<Updater, crate::cli::PooError> {
 }
 
 async fn check_outcome(app: &AppHandle) -> CheckOutcome {
-    let updater = match build_updater(app) {
+    let updater = match build_updater(app, UPDATE_CHECK_TIMEOUT) {
         Ok(updater) => updater,
         Err(e) if e.kind == "unavailable" => return CheckOutcome::NotConfigured,
         Err(e) => return CheckOutcome::Error(e.message),
@@ -194,7 +216,10 @@ pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateState, crate::c
 }
 
 /// Downloads, verifies and installs the pending signed update. The updater only proceeds when
-/// no clean, scan or guard run is active; after installation the NSIS updater restarts the app.
+/// no clean, scan or guard run is active; the update lock is held across the download and
+/// installation and busy activity is rechecked right before launching the installer. In this
+/// updater plugin the builder timeout bounds the check request; the download is bounded by
+/// `UPDATE_DOWNLOAD_TIMEOUT`. After installation the NSIS updater restarts the app.
 #[tauri::command]
 pub async fn install_app_update(
     app: AppHandle,
@@ -205,7 +230,8 @@ pub async fn install_app_update(
     if let Some(blocked) = install_block_reason(inner.is_busy(), configured) {
         return Err(blocked);
     }
-    let updater = build_updater(&app)?;
+    let _update_guard = commands::try_begin_update(&inner)?;
+    let updater = build_updater(&app, UPDATE_CHECK_TIMEOUT)?;
     let update: Update = updater
         .check()
         .await
@@ -216,8 +242,9 @@ pub async fn install_app_update(
     let chunk_app = app.clone();
     let finish_bytes = downloaded.clone();
     let finish_app = app.clone();
-    let result = update
-        .download_and_install(
+    let bytes = tokio::time::timeout(
+        UPDATE_DOWNLOAD_TIMEOUT,
+        update.download(
             move |chunk, total| {
                 let done = chunk_bytes.fetch_add(chunk as u64, Ordering::Relaxed) + chunk as u64;
                 let _ = chunk_app.emit(
@@ -232,14 +259,27 @@ pub async fn install_app_update(
                     UpdateProgress { downloaded: done, total: Some(done), done: true },
                 );
             },
+        ),
+    )
+    .await
+    .map_err(|_| {
+        crate::cli::PooError::new(
+            "timeout",
+            "The update download timed out. Check your connection and try again.",
         )
-        .await;
-    if let Err(e) = result {
-        return Err(crate::cli::PooError::new(
+    })?
+    .map_err(|e| {
+        crate::cli::PooError::new(
             "error",
-            format!("The update could not be installed: {e}"),
-        ));
+            format!("The update could not be downloaded: {e}"),
+        )
+    })?;
+    if let Some(blocked) = commands::install_recheck_reason(&inner) {
+        return Err(blocked);
     }
+    update.install(&bytes).map_err(|e| {
+        crate::cli::PooError::new("error", format!("The update could not be installed: {e}"))
+    })?;
     let _ = app.emit(
         EVENT_UPDATE_PROGRESS,
         UpdateProgress {
@@ -292,7 +332,9 @@ mod tests {
 
     #[test]
     fn install_is_refused_while_busy_or_unconfigured() {
-        assert_eq!(install_block_reason(true, true).unwrap().kind, "busy");
+        let busy = install_block_reason(true, true).unwrap();
+        assert_eq!(busy.kind, "busy");
+        assert!(busy.message.contains("clean, scan, guard or update"));
         assert!(install_block_reason(false, false).unwrap().message.contains("not configured"));
         assert_eq!(install_block_reason(true, false).unwrap().kind, "unavailable");
         assert!(install_block_reason(false, true).is_none());
@@ -313,6 +355,21 @@ mod tests {
         ] {
             assert!(validate_update_url(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn update_url_override_is_debug_only_and_ignored_in_release_builds() {
+        assert!(update_url_override_allowed(true, None));
+        assert!(update_url_override_allowed(true, Some("0")));
+        assert!(!update_url_override_allowed(true, Some("1")));
+        assert!(!update_url_override_allowed(false, None));
+        assert!(!update_url_override_allowed(false, Some("0")));
+        let url = "https://example.test/latest-win.json".to_string();
+        assert!(resolve_update_url_override(Some(url.clone()), true).unwrap().is_some());
+        assert!(resolve_update_url_override(Some(url.clone()), false).unwrap().is_none());
+        assert!(resolve_update_url_override(Some("http://insecure.test".into()), false).unwrap().is_none());
+        assert!(resolve_update_url_override(Some("http://insecure.test".into()), true).is_err());
+        assert!(resolve_update_url_override(None, true).unwrap().is_none());
     }
 
     #[test]

@@ -46,12 +46,27 @@ fn quit(app: &AppHandle) {
     });
 }
 
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Show Poo", true, None::<&str>)?;
-    let scan = MenuItem::with_id(app, "scan", "Scan Now", true, None::<&str>)?;
+fn tray_menu(
+    app: &AppHandle,
+    strings: &guard::GuardStrings,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let show = MenuItem::with_id(app, "show", strings.template(guard::STRING_TRAY_SHOW), true, None::<&str>)?;
+    let scan = MenuItem::with_id(app, "scan", strings.template(guard::STRING_TRAY_SCAN), true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &scan, &separator, &quit_item])?;
+    let quit_item = MenuItem::with_id(app, "quit", strings.template(guard::STRING_TRAY_QUIT), true, None::<&str>)?;
+    Menu::with_items(app, &[&show, &scan, &separator, &quit_item])
+}
+
+pub(crate) fn update_tray_menu(app: &AppHandle, strings: &guard::GuardStrings) -> tauri::Result<()> {
+    if let Some(tray) = app.tray_by_id("poo-tray") {
+        let menu = tray_menu(app, strings)?;
+        tray.set_menu(Some(menu))?;
+    }
+    Ok(())
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = tray_menu(app, &guard::GuardStrings::default())?;
 
     let builder = TrayIconBuilder::with_id("poo-tray")
         .tooltip("Poo")
@@ -159,6 +174,7 @@ pub fn run() {
             update::check_app_update,
             update::install_app_update,
             guard::poo_guard_status,
+            guard::poo_set_notification_strings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Poo");

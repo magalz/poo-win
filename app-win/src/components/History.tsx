@@ -14,7 +14,7 @@ import { ErrorBanner } from './ErrorBanner';
 
 export function History() {
   const { t } = useI18n();
-  const { status } = usePoo();
+  const { status, dataRevision } = usePoo();
   const [tab, setTab] = useState<'cleans' | 'rebuilt'>('cleans');
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [rebuilt, setRebuilt] = useState<RebuiltEntry[]>([]);
@@ -38,7 +38,7 @@ export function History() {
 
   useEffect(() => {
     void load(tab);
-  }, [tab, load]);
+  }, [tab, load, dataRevision]);
 
   const actorLabel = (actor: string | null) => {
     if (!actor) return t('windows.actorUnknown');

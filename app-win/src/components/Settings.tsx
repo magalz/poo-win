@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api, errorText, newRunId, type AppUpdateState, type UpdateProgress } from '../api';
+import { api, errorText, newRunId } from '../api';
 import {
   isValidSettingValue,
   outputJson,
@@ -150,7 +150,22 @@ function GeneralSettings({
   onTextSizeChange: (size: TextSize) => void;
 }) {
   const { t, locale, setLocale } = useI18n();
-  const { status, config, loadConfig, revealPath, startOnboarding, flash, scanning, cleanRun } = usePoo();
+  const {
+    status,
+    config,
+    loadConfig,
+    revealPath,
+    startOnboarding,
+    flash,
+    scanning,
+    cleanRun,
+    appUpdate,
+    checkingAppUpdate,
+    installingUpdate,
+    updateProgress,
+    checkAppUpdate,
+    installAppUpdate,
+  } = usePoo();
   const [roots, setRoots] = useState<RootsInfo | null>(null);
   const [rootsLoading, setRootsLoading] = useState(true);
   const [rootPath, setRootPath] = useState('');
@@ -159,10 +174,6 @@ function GeneralSettings({
   const [loginError, setLoginError] = useState<string | null>(null);
   const [update, setUpdate] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
-  const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
-  const [checkingApp, setCheckingApp] = useState(false);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { ask, dialog, busy } = useConfirmAction(setError);
   const updateBusy = scanning || cleanRun?.status === 'running' || cleanRun?.status === 'canceling';
@@ -191,26 +202,6 @@ function GeneralSettings({
       .catch((e: unknown) => setLoginError(errorText(e)))
       .finally(() => setLoginLoading(false));
   }, [loadRoots, loadConfig]);
-
-  useEffect(() => {
-    let cancelled = false;
-    let stop: (() => void) | undefined;
-    const subscription = api.onUpdateProgress?.((progress) => {
-      setUpdateProgress(progress);
-    });
-    subscription
-      ?.then((unlisten) => {
-        if (cancelled) unlisten();
-        else stop = unlisten;
-      })
-      .catch(() => {
-        // Progress events are best-effort; the install result still reports failures.
-      });
-    return () => {
-      cancelled = true;
-      stop?.();
-    };
-  }, []);
 
   const pickFolder = async () => {
     try {
@@ -294,25 +285,6 @@ function GeneralSettings({
     }
   };
 
-  const checkAppUpdate = async () => {
-    setCheckingApp(true);
-    setAppUpdate(null);
-    setUpdateProgress(null);
-    try {
-      setAppUpdate(await api.checkAppUpdate());
-    } catch (e) {
-      setAppUpdate({
-        status: 'error',
-        currentVersion: status?.appVersion ?? '',
-        version: null,
-        notes: null,
-        message: errorText(e),
-      });
-    } finally {
-      setCheckingApp(false);
-    }
-  };
-
   const installUpdate = () => {
     if (!appUpdate || appUpdate.status !== 'available' || !appUpdate.version) return;
     const version = appUpdate.version;
@@ -321,19 +293,7 @@ function GeneralSettings({
       body: <p>{t('windows.confirmInstallUpdateBody')}</p>,
       label: t('windows.installUpdate'),
       run: async () => {
-        setInstallingUpdate(true);
-        setUpdateProgress(null);
-        try {
-          await api.installAppUpdate();
-        } catch (e) {
-          setInstallingUpdate(false);
-          setAppUpdate({
-            ...appUpdate,
-            status: 'error',
-            message: errorText(e),
-          });
-          throw e;
-        }
+        await installAppUpdate();
       },
     });
   };
@@ -499,8 +459,8 @@ function GeneralSettings({
           />
         </label>
         <div className="section-toolbar">
-          <button type="button" className="secondary-button" disabled={checkingApp || installingUpdate} onClick={() => void checkAppUpdate()}>
-            {checkingApp ? t('windows.working') : t('windows.checkForUpdates')}
+          <button type="button" className="secondary-button" disabled={checkingAppUpdate || installingUpdate} onClick={() => void checkAppUpdate()}>
+            {checkingAppUpdate ? t('windows.working') : t('windows.checkForUpdates')}
           </button>
           {installingUpdate && <span className="row-sub" role="status">{updateProgressLabel()}</span>}
         </div>
@@ -1060,7 +1020,7 @@ function BackupSettingsPanel() {
 
 function SchedulesSettings() {
   const { t } = useI18n();
-  const { flash } = usePoo();
+  const { flash, dataRevision } = usePoo();
   const [list, setList] = useState<ScheduleList | null>(null);
   const [presets, setPresets] = useState<SchedulePreset[]>([]);
   const [log, setLog] = useState<string[] | null>(null);
@@ -1090,7 +1050,7 @@ function SchedulesSettings() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, dataRevision]);
 
   const guard = list?.schedules.find((e) => e.schedule.id === 'guard');
 

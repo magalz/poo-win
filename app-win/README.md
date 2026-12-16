@@ -168,9 +168,10 @@ style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://
 | `poo_check_updates()` | `poo update --check --json`, read-only version check (does not install). |
 | `poo_login_item_get()` / `poo_login_item_set(enabled)` | Reads or writes only the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Poo` value pointing at this app executable through `reg.exe` resolved absolutely from `GetSystemDirectoryW()` (`%SystemRoot%\System32\reg.exe`, never `PATH` or the current folder) with fixed arguments (no shell). The query parser handles both `REG_SZ` and `REG_EXPAND_SZ`; a missing key/value is a typed disabled status, while spawn, access-denied or malformed-output failures return an error that the UI shows (and the checkbox stays disabled). Removing runs a query first, is a no-op when already absent, deletes only when present and verifies removal without matching localized stderr text. The UI confirms before changing it. No path comes from the renderer. |
 | `poo_pick_folder(title?)` | Native Windows folder picker (`IFileOpenDialog`, `FOS_PICKFOLDERS`) through a typed Rust command; returns the selected absolute path or `null` on cancel. The title is a short control-free label capped at 80 characters. Used by dev-folder inputs and the backup restore destination. |
-| `check_app_update()` | Checks the signed Tauri updater endpoint (`latest-win.json`) without downloading. Returns a typed state: `available` (version, notes), `upToDate`, `notConfigured`, or `error`; never throws for network/missing-key conditions. Supports `POO_APP_UPDATE_URL` (https only) as a runtime override for tests; `POO_UPDATER_PUBKEY_NOT_CONFIGURED`/empty pubkey reports `notConfigured`. |
-| `install_app_update()` | Downloads, verifies and installs the pending signed update after the UI confirmation, emitting `poo://update-progress` `{downloaded, total, done}`. Refuses with `kind: "busy"` while a clean, scan or guard run is active, and with `kind: "unavailable"` when the build has no updater key. The Tauri NSIS installer handles the swap and restarts the app; `bin\poo.exe` is replaced with the app. |
+| `check_app_update()` | Checks the signed Tauri updater endpoint (`latest-win.json`) without downloading, with a 30-second request timeout. Returns a typed state: `available` (version, notes), `upToDate`, `notConfigured`, or `error`; never throws for network/missing-key conditions. Requires a signed version (`requireSignedVersion: true`); the update endpoint override `POO_APP_UPDATE_URL` (https only) is honoured by debug/test builds only and ignored by release builds (`POO_RELEASE_BUILD=1` or any non-debug build). `POO_UPDATER_PUBKEY_NOT_CONFIGURED`/empty pubkey reports `notConfigured`. |
+| `install_app_update()` | Takes an exclusive update lock atomically, refuses with `kind: "busy"` while a clean, scan, guard or another update is active, downloads and verifies the pending signed update, rechecks for active work right before launching the installer, emits `poo://update-progress` `{downloaded, total, done}`, and refuses with `kind: "unavailable"` when the build has no updater key. The check uses a 30-second timeout; the download is bounded by a 10-minute timeout. The Tauri NSIS installer handles the swap and restarts the app; `bin\poo.exe` is replaced with the app. While the lock is held, scans, confirmed cleans, schedule runs and the guard refuse/defer and tray Quit waits. |
 | `poo_guard_status()` | Read-only snapshot `{freeBytes, totalBytes, lowDisk, lastRunAt, lastFreedBytes, lastStatus}` published by the background low-disk guard. |
+| `poo_set_notification_strings(strings)` | Receives the translated guard notification/tray templates for the selected UI language (allowlisted keys, non-empty, at most 500 characters). The backend falls back to built-in English templates when the shell has not pushed strings yet. |
 
 There is still no generic `poo_run` or free-form argument command. The renderer can reach only
 the typed commands above; `config edit`, mods, bucket editing/removal, plan overrides, `ask`,
@@ -235,15 +236,24 @@ parses `menubar.notify`, `menubar.warn_below`, `app.notify_cleans` and the `guar
 - When the `guard` schedule is enabled with `when_free_below`, free space is below the parsed
   threshold (`5G`, `10%`, decimals and `B`/`I` suffixes supported), no clean/scan/guard run is
   active, and at least 15 minutes passed since the last guard run, it runs
-  `poo schedule run guard --json`. It emits `poo://report-changed` so the UI reloads the cached
-  report, updates the snapshot, and posts a notification when something was freed and
-  notifications are enabled.
+  `poo schedule run guard --json` as a registered active run with its own cancel file and
+  guard flag, then runs `poo scan --progress --json` so the cached `report.json` reflects what
+  was freed before it emits `poo://report-changed` and `poo://guard-status`. The UI reloads the
+  cached report and refreshes History and Schedules; the guard posts a notification when
+  something was freed and notifications are enabled.
 - Low-space crossing notifications follow the macOS `LowDiskGuard.swift` rule: `menubar.notify`
   posts one calm note per crossing below `menubar.warn_below`, re-armed after recovery above the
   threshold plus 2 GB.
-- Notifications use `tauri-plugin-notification` from Rust. If showing one fails, the tray
-  tooltip carries the message as a fallback. Threshold parsing, due/busy logic, crossing,
-  bodies, schedule/config parsing and a live `GetDiskFreeSpaceExW` read are unit-tested.
+- Notifications use `tauri-plugin-notification` from Rust with templates sent from the UI
+  locale (all 11 locales ship them in `src/i18n/windows/*.json`). If showing one fails, the
+  failure is logged and appended to `%LOCALAPPDATA%\poo\state\scheduler.log`, and the tray
+  tooltip keeps the message as a fallback until a later notification succeeds instead of being
+  overwritten by the next tooltip update. Threshold parsing, due/busy logic, crossing,
+  localized bodies, fallback tooltips, schedule/config parsing and a live
+  `GetDiskFreeSpaceExW` read are unit-tested.
+- The guard run and rescan run under a guard busy flag that excludes clean, schedule and update
+  starts; dropping the flag (including on panic in unwinding test builds) clears the active
+  state, and the guard run's cancel file is cleaned through its RAII guard.
 
 ## UI behaviour
 
@@ -333,8 +343,10 @@ parses `menubar.notify`, `menubar.warn_below`, `app.notify_cleans` and the `guar
   In **Updates**, **Check for updates** calls the signed Tauri updater check and shows
   available / up-to-date / not-configured / error states. When an update is available,
   **Install update** asks for confirmation, is disabled while a clean or scan is active
-  (the backend also refuses with `busy`), shows download progress from `poo://update-progress`,
-  and restarts into the installed version. **Check CLI updates** keeps the read-only
+  (the backend also refuses with `busy` while clean, scan, guard or update is active), shows
+  download progress from `poo://update-progress`, and restarts into the installed version.
+  Update state (`appUpdate`, `installingUpdate`, progress) lives in the store, so switching
+  views or Settings tabs does not lose an in-progress install. **Check CLI updates** keeps the read-only
   `poo update --check --json` check for the standalone CLI.
 - **Folder picker:** dev-folder inputs (Settings and onboarding) and the backup restore
   destination have a **Browse…** button backed by the native Windows folder dialog.
@@ -387,25 +399,41 @@ Regenerate after changing the Swift catalogs: `pnpm i18n:export`.
 - Not done in this slice: clean-VM install verification (ADR-009) and a custom
   WebView2-missing HTML message (the NSIS bootstrapper covers install-time).
 - **Updater:** `tauri.conf.json` sets `bundle.createUpdaterArtifacts: true` and
-  `plugins.updater.endpoints` to
+  `plugins.updater.requireSignedVersion: true` (rejects downgrades to older signed artifacts
+  paired with a forged manifest version) and `plugins.updater.endpoints` to
   `https://github.com/morajabi/poo/releases/latest/download/latest-win.json`. The committed
   `plugins.updater.pubkey` is the sentinel `POO_UPDATER_PUBKEY_NOT_CONFIGURED`; a release build
   overrides it (and the app version) with `--config src-tauri/updater.conf.json`, generated by
   the release job from `TAURI_UPDATER_PUBKEY`. Without that key the app reports
   "not configured" and never downloads anything. The Tauri signing key
   (`TAURI_SIGNING_PRIVATE_KEY`, optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) signs the
-  installer `.sig`; the workflow disables updater artifacts when the key, the public key or the
-  Authenticode certificate is missing, and the publish job then omits `latest-win.json`.
-  `POO_APP_UPDATE_URL` overrides the endpoint at runtime for tests (https only).
+  installer `.sig` after bundling finishes, with the release version bound into the signature's
+  trusted comment (`--app-version` is passed by `tauri build`); the workflow disables updater
+  artifacts when the key, the public key or the Authenticode certificate is missing, and the
+  publish job then omits `latest-win.json`. A signed installer built without updater keys is
+  still published under its normal name, with release notes saying automatic updates are not
+  configured for that release. `POO_APP_UPDATE_URL` overrides the endpoint only in debug/test
+  builds (https only); release builds ignore it.
 - **Release job `windows-app`** in `.github/workflows/release.yml`: builds and signs the CLI,
-  stages it as the sidecar, stamps the app version, runs `pnpm test`, builds the app without
-  bundling, Authenticode-signs `poo-app.exe`, bundles NSIS (signing the installer afterwards),
-  verifies both signatures, and uploads `app-windows` containing
+  stages it as the sidecar, stamps the app version, runs `pnpm test`, imports the Authenticode
+  certificate once into `Cert:\CurrentUser\My` (secrets are scoped to that step), generates
+  `updater.conf.json` with `windows.certificateThumbprint` and `windows.signCommand` pointing
+  at `app-win/scripts/sign-windows.ps1`, and runs a single
+  `pnpm tauri build --bundles nsis --ci --config src-tauri/updater.conf.json`. During that one
+  bundling pass Tauri patches and signs `poo-app.exe` through the custom sign command, signs
+  the NSIS plugins, uninstaller and installer through the same command, then generates the
+  updater `.sig` from the final signed installer. The verify step checks the installer
+  Authenticode signature and pinned thumbprint, checks the signing log shows `poo-app.exe`
+  signed before the installer, requires the `.sig` to be newer than the installer and verifies
+  the final bytes with `app-win/scripts/verify-updater-signature.mjs` including the signed
+  version; a cleanup step removes the temporary certificate. It uploads `app-windows` containing
   `Poo_<version>_x64-setup.exe` and, when updater signing is enabled, its `.sig`. The `publish`
-  job either generates `latest-win.json` (version, notes, `pub_date`, `platforms.windows-x86_64`
-  with `signature` and the versioned installer URL) for a signed build with updater artifacts,
-  or renames the installer to `Poo_<version>_x64-setup-unsigned.exe` and warns; `latest-win.json`
-  is never published for an unsigned installer. Secrets needed: `WINDOWS_CERT_PFX_BASE64`,
+  job re-verifies the downloaded installer's updater signature and generates `latest-win.json`
+  through `app-win/scripts/updater-manifest.py` (version, notes, `pub_date`,
+  `platforms.windows-x86_64` with `signature` and the versioned installer URL) for a signed
+  build with updater artifacts, or renames the installer to
+  `Poo_<version>_x64-setup-unsigned.exe` and warns; `latest-win.json` is never published for an
+  unsigned installer. Secrets needed: `WINDOWS_CERT_PFX_BASE64`,
   `WINDOWS_CERT_PASSWORD`, `TAURI_SIGNING_PRIVATE_KEY`,
   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (if the key is password-protected) and
   `TAURI_UPDATER_PUBKEY`. `scripts/check-release.py` validates the job/step invariants.
@@ -413,12 +441,13 @@ Regenerate after changing the Swift catalogs: `pnpm i18n:export`.
 ### Release CI
 
 The `windows-app` job owns the app build. It stamps the root CLI version, builds and signs the
-CLI with the same Authenticode secret flow as `windows-cli`, stages the sidecar, patches
-`app-win/src-tauri/Cargo.toml` and passes the version/pubkey through
-`app-win/src-tauri/updater.conf.json`, builds with `--no-bundle`, signs `poo-app.exe`, then
-builds the NSIS bundle (which embeds the signed exe) and signs the installer; the publish job
-handles `latest-win.json`, checksums and unsigned-preview renaming. A clean-VM install test is
-still manual.
+CLI with the imported Authenticode certificate (no PFX on argv), stages the sidecar, patches
+`app-win/src-tauri/Cargo.toml` and passes the version, pubkey, signed-version requirement and
+signing command through `app-win/src-tauri/updater.conf.json`, then runs one
+`tauri build --bundles nsis` pass so signing during bundling happens before the updater `.sig`
+is generated. The publish job verifies the final artifact/signature pair, handles
+`latest-win.json`, checksums and unsigned-preview renaming. A clean-VM install test is still
+manual.
 
 ## Verification (run in this worktree on Windows 11, 2026-12-16, after the review fixes)
 
@@ -458,13 +487,19 @@ WebView2 window in this session.
   ran here, Rust command construction/validation is unit-tested, and the frontend tests mock
   the Tauri adapter; the debug app binary was built, not launched in a window.
 - **Signed updater:** not live-tested against a real `latest-win.json`, signed installer or
-  install-and-restart cycle; the release workflow and signing steps were not run on CI here.
-  `check_app_update` maps states via unit-tested pure functions; the plugin check/install path
-  compiled only. `POO_APP_UPDATE_URL` override and `notConfigured` behavior follow the plugin
-  API.
+  install-and-restart cycle; the release workflow and real-certificate signing steps were not
+  run on CI here. A local debug `tauri build --debug --bundles nsis` with a harmless logging
+  `signCommand` and a throwaway Tauri signing key was used to confirm the order: `poo-app.exe`
+  is signed before the NSIS plugins/uninstaller/installer, the installer sign call sees no
+  `.sig` yet, the `.sig` is written afterwards, and the verifier accepts the final installer
+  with its signed version. `check_app_update` maps states via unit-tested pure functions; the
+  plugin check/install path compiled only. `POO_APP_UPDATE_URL` override policy,
+  `requireSignedVersion` config, signature verification and `notConfigured` behavior are
+  unit/script tested; live GitHub release publishing was not run.
 - **Low-disk guard:** the background loop, tray tooltip, WinRT notification display and
   notification-failure fallback were not observed live in a running WebView2/tray session; the
-  pure logic, `GetDiskFreeSpaceExW` read and CLI JSON parsing are unit-tested. The macOS-style
+  pure logic, localized templates, fallback tooltip selection, fake-CLI guard-run rescan,
+  `GetDiskFreeSpaceExW` read and CLI JSON parsing are unit-tested. The macOS-style
   `menubar.notify`/`menubar.warn_below` config keys are read from `poo config show` (there is
   no Windows UI toggle for those two keys yet).
 - **Schedules and login item:** the app tests and fake-CLI tests cover confirmation, refreshed
@@ -476,9 +511,10 @@ WebView2 window in this session.
   performed here.
 - **Folder picker:** `IFileOpenDialog` compiles and title validation is tested; the dialog was
   not interactively exercised in a running app.
-- **Translations:** the 9 new Windows locale bundles are complete (keys/placeholders validated
-  by tests) but were not reviewed by native speakers; entries overlapping the shared Swift
-  catalogs reuse those translations.
+- **Translations:** the Windows locale bundles, including the new guard notification/tray
+  templates and updated guard/scheduler/update-busy copy, are complete in all 11 locales
+  (keys/placeholders validated by tests) but were not reviewed by native speakers; entries
+  overlapping the shared Swift catalogs reuse those translations.
 - **Debug bundling:** `pnpm tauri build --debug` without updater keys needs
   `--config '{"bundle":{"createUpdaterArtifacts":false}}'` (or the release job's config
   override) because `createUpdaterArtifacts` is enabled in `tauri.conf.json`.

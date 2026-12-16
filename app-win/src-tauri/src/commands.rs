@@ -60,12 +60,16 @@ pub struct GuardSnapshot {
 pub struct Inner {
     /// Cancel-file path of each running clean, keyed by run id, with a generation token.
     active: Mutex<HashMap<String, ActiveRun>>,
+    /// Serializes transitions between update, scan, guard and clean admission.
+    admission: Mutex<()>,
     cancel_dir: PathBuf,
     next_token: AtomicU64,
     quitting: AtomicBool,
     scanning: Arc<AtomicBool>,
     guard_running: Arc<AtomicBool>,
+    updating: Arc<AtomicBool>,
     guard: Mutex<GuardSnapshot>,
+    notification_strings: Mutex<HashMap<String, String>>,
     resource_dir: Option<PathBuf>,
     exe_dir: Option<PathBuf>,
     cwd: Option<PathBuf>,
@@ -76,15 +80,20 @@ impl Inner {
         self.cancel_dir.join(format!("{run_id}.cancel"))
     }
 
-    pub fn guard_running_flag(&self) -> Arc<AtomicBool> {
-        self.guard_running.clone()
+    pub fn is_updating(&self) -> bool {
+        self.updating.load(Ordering::SeqCst)
     }
 
-    /// True while a clean, scan or guard run is active. Updates must not restart the app then.
-    pub fn is_busy(&self) -> bool {
+    /// True while a clean, scan or guard run is active, excluding the update lock itself.
+    pub fn is_busy_without_update(&self) -> bool {
         lock_active(self).len() > 0
             || self.scanning.load(Ordering::SeqCst)
             || self.guard_running.load(Ordering::SeqCst)
+    }
+
+    /// True while a clean, scan, guard or update is active.
+    pub fn is_busy(&self) -> bool {
+        self.is_busy_without_update() || self.is_updating()
     }
 
     pub fn guard_snapshot(&self) -> GuardSnapshot {
@@ -93,6 +102,71 @@ impl Inner {
 
     pub fn set_guard_snapshot(&self, snapshot: GuardSnapshot) {
         *self.guard.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    }
+
+    pub fn notification_strings(&self) -> HashMap<String, String> {
+        self.notification_strings.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_notification_strings(&self, strings: HashMap<String, String>) {
+        *self.notification_strings.lock().unwrap_or_else(|e| e.into_inner()) = strings;
+    }
+}
+
+fn lock_admission(inner: &Inner) -> std::sync::MutexGuard<'_, ()> {
+    inner.admission.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn update_busy_error() -> PooError {
+    PooError::new("busy", "An update is downloading or installing. Wait for it to finish.")
+}
+
+pub(crate) fn activity_busy_error() -> PooError {
+    PooError::new(
+        "busy",
+        "A clean, scan, guard or update is running. Wait for it to finish, then try again.",
+    )
+}
+
+pub(crate) fn guard_busy_error() -> PooError {
+    PooError::new(
+        "busy",
+        "The low-disk guard is running. Wait for it to finish, then try again.",
+    )
+}
+
+/// Holds the exclusive update lock across download and install. Dropping it (including on
+/// panic) releases the lock.
+pub struct UpdateGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        self.inner.updating.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Atomically rejects other activity and takes the update lock.
+pub fn try_begin_update(inner: &Arc<Inner>) -> Result<UpdateGuard, PooError> {
+    let _admission = lock_admission(inner);
+    if inner.is_updating() {
+        return Err(update_busy_error());
+    }
+    if inner.is_busy_without_update() {
+        return Err(activity_busy_error());
+    }
+    inner.updating.store(true, Ordering::SeqCst);
+    Ok(UpdateGuard { inner: inner.clone() })
+}
+
+/// Rechecks for other activity right before launching the installer, while the update lock is
+/// still held.
+pub fn install_recheck_reason(inner: &Inner) -> Option<PooError> {
+    if inner.is_busy_without_update() {
+        Some(activity_busy_error())
+    } else {
+        None
     }
 }
 
@@ -129,12 +203,15 @@ impl AppState {
         Self {
             inner: Arc::new(Inner {
                 active: Mutex::new(HashMap::new()),
+                admission: Mutex::new(()),
                 cancel_dir: std::env::temp_dir().join("poo-app-cancel"),
                 next_token: AtomicU64::new(0),
                 quitting: AtomicBool::new(false),
                 scanning: Arc::new(AtomicBool::new(false)),
                 guard_running: Arc::new(AtomicBool::new(false)),
+                updating: Arc::new(AtomicBool::new(false)),
                 guard: Mutex::new(GuardSnapshot::default()),
+                notification_strings: Mutex::new(HashMap::new()),
                 resource_dir,
                 exe_dir,
                 cwd,
@@ -211,9 +288,19 @@ impl Drop for CleanRunGuard {
     }
 }
 
-/// Registers a clean run under the lock, rejecting duplicate ids before touching any file.
-pub fn begin_clean_run(inner: &Arc<Inner>, run_id: &str) -> Result<CleanRunGuard, PooError> {
+fn begin_clean_run_inner(
+    inner: &Arc<Inner>,
+    run_id: &str,
+    allow_guard: bool,
+) -> Result<CleanRunGuard, PooError> {
     validate_run_id(run_id)?;
+    let _admission = lock_admission(inner);
+    if inner.is_updating() {
+        return Err(update_busy_error());
+    }
+    if !allow_guard && inner.guard_running.load(Ordering::SeqCst) {
+        return Err(guard_busy_error());
+    }
     let mut active = lock_active(inner);
     if active.contains_key(run_id) {
         return Err(PooError::new("usage", "A clean with this run id is already active."));
@@ -234,6 +321,36 @@ pub fn begin_clean_run(inner: &Arc<Inner>, run_id: &str) -> Result<CleanRunGuard
     let token = inner.next_token.fetch_add(1, Ordering::Relaxed);
     active.insert(run_id.to_string(), ActiveRun { path: path.clone(), token });
     Ok(CleanRunGuard { inner: inner.clone(), run_id: run_id.to_string(), token, path })
+}
+
+/// Registers a clean run under the lock, rejecting duplicate ids before touching any file.
+pub fn begin_clean_run(inner: &Arc<Inner>, run_id: &str) -> Result<CleanRunGuard, PooError> {
+    begin_clean_run_inner(inner, run_id, false)
+}
+
+fn begin_guard_clean_run(inner: &Arc<Inner>, run_id: &str) -> Result<CleanRunGuard, PooError> {
+    begin_clean_run_inner(inner, run_id, true)
+}
+
+/// Atomically takes the scanning flag, refusing while an update is active.
+pub fn begin_scan(inner: &Arc<Inner>) -> Result<BusyFlag, PooError> {
+    let _admission = lock_admission(inner);
+    if inner.is_updating() {
+        return Err(update_busy_error());
+    }
+    if inner.scanning.load(Ordering::SeqCst) {
+        return Err(PooError::new("usage", "A scan is already running."));
+    }
+    Ok(BusyFlag::acquire(&inner.scanning))
+}
+
+/// Atomically takes the guard flag when nothing else is running, including an update.
+pub fn try_begin_guard(inner: &Arc<Inner>) -> Option<BusyFlag> {
+    let _admission = lock_admission(inner);
+    if inner.is_busy() {
+        return None;
+    }
+    Some(BusyFlag::acquire(&inner.guard_running))
 }
 
 pub(crate) fn missing_cli() -> PooError {
@@ -347,7 +464,23 @@ async fn run_guarded_process(
     timeout: Duration,
     run_id: String,
 ) -> Result<PooOutput, PooError> {
-    let guard = begin_clean_run(&inner, &run_id)?;
+    run_guarded_process_with(app, inner, program, args, timeout, run_id, false).await
+}
+
+async fn run_guarded_process_with(
+    app: Option<AppHandle>,
+    inner: Arc<Inner>,
+    program: PathBuf,
+    args: Vec<String>,
+    timeout: Duration,
+    run_id: String,
+    allow_guard: bool,
+) -> Result<PooOutput, PooError> {
+    let guard = if allow_guard {
+        begin_guard_clean_run(&inner, &run_id)?
+    } else {
+        begin_clean_run(&inner, &run_id)?
+    };
     let mut env = base_env();
     env.push((
         "POO_CANCEL_FILE".to_string(),
@@ -382,6 +515,70 @@ pub(crate) async fn run_guarded_cli_inner(
     run_guarded_process(Some(app), inner, program, args, timeout, run_id).await
 }
 
+async fn run_scan_process(
+    app: Option<AppHandle>,
+    inner: Arc<Inner>,
+    program: PathBuf,
+    full: bool,
+    run_id: String,
+) -> Result<PooOutput, PooError> {
+    let args = scan_args(full);
+    let _busy = begin_scan(&inner)?;
+    let outcome =
+        execute_cli(app, program, args, base_env(), SCAN_TIMEOUT, run_id.clone(), None).await?;
+    output_from(run_id, outcome)
+}
+
+async fn run_scan_inner(
+    app: AppHandle,
+    inner: Arc<Inner>,
+    full: bool,
+    run_id: String,
+) -> Result<PooOutput, PooError> {
+    let Some(program) = resolve_cli(&inner) else {
+        return Err(missing_cli());
+    };
+    run_scan_process(Some(app), inner, program, full, run_id).await
+}
+
+/// Runs a guard clean and then rescans so the cached report reflects what was freed. The
+/// caller holds the guard flag across both steps.
+pub(crate) async fn run_guard_with_refresh_process(
+    app: Option<AppHandle>,
+    inner: Arc<Inner>,
+    program: PathBuf,
+    args: Vec<String>,
+    timeout: Duration,
+    run_id: String,
+) -> Result<(PooOutput, bool), PooError> {
+    let out = run_guarded_process_with(
+        app.clone(),
+        inner.clone(),
+        program.clone(),
+        args,
+        timeout,
+        run_id.clone(),
+        true,
+    )
+    .await?;
+    let scan_id = format!("{run_id}-rescan");
+    let rescanned = run_scan_process(app, inner, program, false, scan_id).await.is_ok();
+    Ok((out, rescanned))
+}
+
+pub(crate) async fn run_guard_with_refresh_cli(
+    app: AppHandle,
+    inner: Arc<Inner>,
+    args: Vec<String>,
+    timeout: Duration,
+) -> Result<(PooOutput, bool), PooError> {
+    let run_id = resolve_run_id(None)?;
+    let Some(program) = resolve_cli(&inner) else {
+        return Err(missing_cli());
+    };
+    run_guard_with_refresh_process(Some(app), inner, program, args, timeout, run_id).await
+}
+
 /// Runs `poo scan --progress --json` (with `--full` when asked) and streams progress events.
 /// No arbitrary roots or flags are accepted.
 #[tauri::command]
@@ -393,13 +590,7 @@ pub async fn run_scan(
 ) -> Result<PooOutput, PooError> {
     let run_id = resolve_run_id(run_id)?;
     let inner = state.inner.clone();
-    let Some(program) = resolve_cli(&inner) else {
-        return Err(missing_cli());
-    };
-    let args = scan_args(full.unwrap_or(false));
-    let _busy = BusyFlag::acquire(&inner.scanning);
-    let outcome = execute_cli(Some(app), program, args, base_env(), SCAN_TIMEOUT, run_id.clone(), None).await?;
-    output_from(run_id, outcome)
+    run_scan_inner(app, inner, full.unwrap_or(false), run_id).await
 }
 
 /// Runs `poo plan <plan> [mode flag] --json` for a known plan and typed mode.
@@ -498,7 +689,7 @@ pub fn active_run_count(inner: &Inner) -> usize {
 /// Waits until no clean run is active, or returns false when `max_wait` elapses.
 pub fn wait_for_no_active_runs(inner: &Inner, poll: Duration, max_wait: Option<Duration>) -> bool {
     let started = Instant::now();
-    while active_run_count(inner) > 0 {
+    while active_run_count(inner) > 0 || inner.is_updating() {
         if max_wait.is_some_and(|limit| started.elapsed() >= limit) {
             return false;
         }
@@ -747,12 +938,15 @@ mod tests {
         fn test(cancel_dir: PathBuf) -> Arc<Inner> {
             Arc::new(Inner {
                 active: Mutex::new(HashMap::new()),
+                admission: Mutex::new(()),
                 cancel_dir,
                 next_token: AtomicU64::new(0),
                 quitting: AtomicBool::new(false),
                 scanning: Arc::new(AtomicBool::new(false)),
                 guard_running: Arc::new(AtomicBool::new(false)),
+                updating: Arc::new(AtomicBool::new(false)),
                 guard: Mutex::new(GuardSnapshot::default()),
+                notification_strings: Mutex::new(HashMap::new()),
                 resource_dir: None,
                 exe_dir: None,
                 cwd: None,
@@ -995,6 +1189,169 @@ mod tests {
         let clean = begin_clean_run(&inner, "busy-run").unwrap();
         assert!(inner.is_busy());
         drop(clean);
+        assert!(!inner.is_busy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_lock_excludes_clean_scan_guard_and_other_updates() {
+        let dir = temp_test_dir("update-lock");
+        let inner = Inner::test(dir.clone());
+        assert!(!inner.is_updating());
+        let update = try_begin_update(&inner).unwrap();
+        assert!(inner.is_updating());
+        assert!(inner.is_busy());
+        assert_eq!(try_begin_update(&inner).err().unwrap().kind, "busy");
+        assert_eq!(begin_scan(&inner).err().unwrap().kind, "busy");
+        assert_eq!(begin_clean_run(&inner, "while-update").err().unwrap().kind, "busy");
+        assert!(try_begin_guard(&inner).is_none());
+        assert!(install_recheck_reason(&inner).is_none());
+        drop(update);
+        assert!(!inner.is_updating());
+        assert!(!inner.is_busy());
+        assert!(install_recheck_reason(&inner).is_none());
+        let scan = begin_scan(&inner).unwrap();
+        drop(scan);
+        let clean = begin_clean_run(&inner, "after-update").unwrap();
+        drop(clean);
+        let guard = try_begin_guard(&inner).unwrap();
+        drop(guard);
+        assert_eq!(active_run_count(&inner), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_lock_is_refused_while_other_work_is_active() {
+        let dir = temp_test_dir("update-busy");
+        let inner = Inner::test(dir.clone());
+        {
+            let _scan = begin_scan(&inner).unwrap();
+            assert_eq!(try_begin_update(&inner).err().unwrap().kind, "busy");
+        }
+        {
+            let _guard = try_begin_guard(&inner).unwrap();
+            assert_eq!(try_begin_update(&inner).err().unwrap().kind, "busy");
+        }
+        {
+            let _clean = begin_clean_run(&inner, "busy-clean").unwrap();
+            assert_eq!(try_begin_update(&inner).err().unwrap().kind, "busy");
+        }
+        assert!(try_begin_update(&inner).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_recheck_detects_activity_started_during_download() {
+        let dir = temp_test_dir("update-recheck");
+        let inner = Inner::test(dir.clone());
+        let _update = try_begin_update(&inner).unwrap();
+        assert!(install_recheck_reason(&inner).is_none());
+        inner.scanning.store(true, Ordering::SeqCst);
+        let reason = install_recheck_reason(&inner).unwrap();
+        assert_eq!(reason.kind, "busy");
+        assert!(reason.message.contains("clean, scan, guard or update"));
+        inner.scanning.store(false, Ordering::SeqCst);
+        inner.guard_running.store(true, Ordering::SeqCst);
+        assert_eq!(install_recheck_reason(&inner).unwrap().kind, "busy");
+        inner.guard_running.store(false, Ordering::SeqCst);
+        inner.active.lock().unwrap().insert(
+            "late-clean".to_string(),
+            ActiveRun { path: inner.cancel_path("late-clean"), token: 99 },
+        );
+        assert_eq!(install_recheck_reason(&inner).unwrap().kind, "busy");
+        inner.active.lock().unwrap().remove("late-clean");
+        assert!(install_recheck_reason(&inner).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_guard_releases_on_panic() {
+        let dir = temp_test_dir("update-panic");
+        let inner = Inner::test(dir.clone());
+        let inner_p = inner.clone();
+        let joined = std::thread::spawn(move || {
+            let _update = try_begin_update(&inner_p).unwrap();
+            panic!("simulated panic while an update is active");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(!inner.is_updating());
+        assert!(!inner.is_busy());
+        assert!(try_begin_update(&inner).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_runs_are_rejected_while_the_guard_is_running_but_guard_runs_are_allowed() {
+        let dir = temp_test_dir("guard-clean");
+        let inner = Inner::test(dir.clone());
+        let guard_flag = try_begin_guard(&inner).unwrap();
+        let err = begin_clean_run(&inner, "user-clean").err().unwrap();
+        assert_eq!(err.kind, "busy");
+        assert!(err.message.contains("guard"));
+        let own = begin_guard_clean_run(&inner, "guard-clean").unwrap();
+        assert_eq!(active_run_count(&inner), 1);
+        drop(own);
+        drop(guard_flag);
+        assert!(begin_clean_run(&inner, "user-clean").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quit_waiter_waits_for_an_active_update_to_release() {
+        let dir = temp_test_dir("quit-update");
+        let inner = Inner::test(dir.clone());
+        let update = try_begin_update(&inner).unwrap();
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(update);
+        });
+        assert!(wait_for_no_active_runs(
+            &inner,
+            Duration::from_millis(5),
+            Some(Duration::from_secs(2))
+        ));
+        finisher.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_run_rescans_and_refreshes_the_report_after_cleaning() {
+        let dir = temp_test_dir("guard-refresh");
+        let inner = Inner::test(dir.join("cancel"));
+        let log = dir.join("calls.log");
+        let log_escaped = log.to_string_lossy().replace('\'', "''");
+        let fake = dir.join("poo-fake.cmd");
+        std::fs::write(
+            &fake,
+            format!(
+                "@echo off\r\necho %*>>\"{}\"\r\necho {{\"status\":\"ran\",\"freed_bytes\":10}}\r\n",
+                log_escaped
+            ),
+        )
+        .unwrap();
+        let inner_run = inner.clone();
+        let fake_run = fake.clone();
+        let handle = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(run_guard_with_refresh_process(
+                None,
+                inner_run,
+                fake_run,
+                vec!["schedule".into(), "run".into(), "guard".into(), "--json".into()],
+                Duration::from_secs(10),
+                "guard-refresh-run".into(),
+            ))
+        });
+        let (out, rescanned) = handle.join().unwrap().unwrap();
+        assert_eq!(out.parsed.as_ref().unwrap()["status"], "ran");
+        assert!(rescanned, "guard run must rescan after cleaning");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), 2, "calls: {lines:?}");
+        assert!(lines[0].contains("schedule run guard"), "{:?}", lines[0]);
+        assert!(lines[1].contains("scan --progress --json"), "{:?}", lines[1]);
+        assert_eq!(active_run_count(&inner), 0);
         assert!(!inner.is_busy());
         let _ = std::fs::remove_dir_all(&dir);
     }

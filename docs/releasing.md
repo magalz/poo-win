@@ -36,8 +36,10 @@ and `poo update`), `latest-win.json` (the Tauri updater manifest for the Windows
 `appcast.xml` (read by Sparkle) and `SHA256SUMS`. An unsigned Windows CLI is uploaded as
 `poo-x86_64-pc-windows-msvc-unsigned.zip` and deliberately left out of `latest.json`; an
 unsigned Windows app installer is uploaded as `Poo_<version>_x64-setup-unsigned.exe` and
-`latest-win.json` is omitted. The `windows-cli` and `windows-app` jobs print warnings when
-that happens.
+`latest-win.json` is omitted. A signed Windows app installer built without the Tauri updater
+keys stays `Poo_<version>_x64-setup.exe`, is not self-updating, and the release notes say
+automatic updates are not configured for that release; `latest-win.json` is omitted. The
+`windows-cli` and `windows-app` jobs print warnings when that happens.
 
 ## Secrets
 
@@ -55,11 +57,17 @@ release still publishes, with less in it.
 | `APPLE_APP_PASSWORD` | App-specific password from appleid.apple.com | |
 | `APPLE_API_KEY_P8` / `APPLE_API_KEY_ID` / `APPLE_API_ISSUER` | Instead of the three above: an App Store Connect API key (`.p8`, base64), its key id and issuer id | |
 | `HOMEBREW_TAP_DEPLOY_KEY` | Private SSH key whose public half is a write deploy key on `morajabi/homebrew-tap` (below) | The tap keeps pointing at the previous release |
-| `WINDOWS_CERT_PFX_BASE64` | Authenticode code-signing certificate and key, `.pfx`, base64 | Windows CLI is unsigned, uploaded as `*-unsigned.zip` and kept out of `latest.json` |
+| `WINDOWS_CERT_PFX_BASE64` | Authenticode code-signing certificate and key, `.pfx`, base64 | Windows CLI is unsigned, uploaded as `*-unsigned.zip` and kept out of `latest.json`; the Windows app installer is unsigned, renamed `*-unsigned.exe` and kept out of `latest-win.json` |
 | `WINDOWS_CERT_PASSWORD` | Password of that `.pfx` | |
-| `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater signing private key (contents of the key file from `pnpm tauri signer generate -w <path>`) | No `latest-win.json`; the Windows app installer is built without updater artifacts and unsigned preview handling applies |
+| `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater signing private key (contents of the key file from `pnpm tauri signer generate -w <path>`) | No `latest-win.json`; the Windows app installer is built without updater artifacts (signed manual install if the certificate is present, otherwise unsigned preview) |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password of the Tauri signing key, if it was generated with one | |
 | `TAURI_UPDATER_PUBKEY` | Public half of the Tauri updater key (the `.pub` file printed/written next to the private key) | The `windows-app` job fails when `TAURI_SIGNING_PRIVATE_KEY` is set without it; no `latest-win.json` |
+
+The `windows-app` job passes these secrets only to the steps that need them: the certificate
+secrets to the step that imports the certificate once into the runner's `Cert:\CurrentUser\My`
+store (the PFX is removed in a `finally` block and the certificate is removed at job end), the
+Tauri signing key/password to the NSIS build step, and the updater public key to the configure
+and verify steps.
 
 ## Windows CLI signing and trust
 
@@ -92,22 +100,42 @@ release still publishes, with less in it.
 The `windows-app` job builds the Tauri 2 desktop app with the signed `poo.exe` staged as its
 sidecar (`app-win/src-tauri/resources/bin/poo.exe`). It runs the same Authenticode signer
 thumbprint resolution and `signtool` flow as `windows-cli` on the CLI, then stamps the app
-version, builds with `pnpm tauri build --no-bundle`, signs `poo-app.exe`, and finally runs the
-NSIS bundle step so the installer embeds the signed executable. After bundling it signs
-`Poo_<version>_x64-setup.exe` with `signtool` and verifies both signatures against the pinned
-thumbprint.
+version and writes `app-win/src-tauri/updater.conf.json`. When the certificate is present,
+that config sets `bundle.windows.certificateThumbprint`, `digestAlgorithm: "sha256"`,
+`timestampUrl`/`tsp` and a custom `bundle.windows.signCommand` pointing at
+`app-win/scripts/sign-windows.ps1`, which signs with `signtool /sha1` from the imported
+certificate store, verifies each signature against the pinned thumbprint and appends the path
+to the signing log. One `pnpm tauri build --bundles nsis --ci --config
+src-tauri/updater.conf.json` pass then does everything in order:
+
+1. Tauri patches and signs the main `poo-app.exe` through `signCommand`, signs the NSIS plugins
+   and resources (the already-signed sidecar is skipped), and creates the installer with the
+   signed uninstaller/executable.
+2. Tauri signs the NSIS installer with `signCommand`; the signing log records the app
+   executable before the installer, and no `.sig` exists while the installer is being signed.
+3. Only after bundling returns, the Tauri CLI generates `Poo_<version>_x64-setup.exe.sig` from
+   the final signed installer bytes, embedding the app version in the signed trusted comment.
+
+The verify step checks the installer's Authenticode signature and pinned thumbprint, checks
+the signing log order, requires the `.sig` to be newer than the installer, and verifies the
+final installer against the `.sig` and `TAURI_UPDATER_PUBKEY` with
+`app-win/scripts/verify-updater-signature.mjs --version <version>` (which also enforces the
+signed version). The publish job verifies the downloaded artifact again the same way before
+generating `latest-win.json`. Do not add a separate post-bundle `signtool` step or a second
+`tauri build`: either would invalidate the app signature and/or the updater `.sig`.
 
 `app-win/src-tauri/tauri.conf.json` is committed with the updater endpoint
 `https://github.com/morajabi/poo/releases/latest/download/latest-win.json`, a placeholder
 public key (`POO_UPDATER_PUBKEY_NOT_CONFIGURED`) and `bundle.createUpdaterArtifacts: true`.
 The job writes `app-win/src-tauri/updater.conf.json` (passed via `--config`) with the release
-version and either the real `TAURI_UPDATER_PUBKEY` with updater artifacts enabled, or
-`createUpdaterArtifacts: false` when the Tauri signing key, its public key or the Windows
-certificate is missing. If `TAURI_SIGNING_PRIVATE_KEY` is set without
-`TAURI_UPDATER_PUBKEY`, the job fails rather than silently shipping an unsigned updater.
+version, `plugins.updater.requireSignedVersion: true` and either the real
+`TAURI_UPDATER_PUBKEY` with updater artifacts enabled, or `createUpdaterArtifacts: false`
+when the Tauri signing key, its public key or the Windows certificate is missing. If
+`TAURI_SIGNING_PRIVATE_KEY` is set without `TAURI_UPDATER_PUBKEY`, the job fails rather than
+silently shipping an unsigned updater.
 
 When updater signing is enabled and the installer signature verifies, the `publish` job writes
-`latest-win.json`:
+`latest-win.json` through `app-win/scripts/updater-manifest.py`:
 
 ```json
 {
@@ -123,11 +151,16 @@ When updater signing is enabled and the installer signature verifies, the `publi
 }
 ```
 
-The app verifies the downloaded installer's Tauri signature against the compiled-in public
-key before running it and refuses to install while a clean, scan or guard run is active. The
-job output flags (`signed`, `updater`) gate the manifest: an unsigned installer is renamed
-`Poo_<version>_x64-setup-unsigned.exe` and never enters `latest-win.json`. The app build
-itself replaces the bundled sidecar; the standalone CLI still updates through `latest.json`.
+The app verifies the downloaded installer's Tauri signature and signed version against the
+compiled-in public key before running it. It takes an exclusive update lock, refuses while a
+clean, scan, guard or another update is active, and rechecks before launching the installer;
+scans, cleans, schedule runs and the guard refuse/defer while the lock is held, and tray Quit
+waits. The job output flags (`signed`, `updater`) gate the manifest: an unsigned installer is
+renamed `Poo_<version>_x64-setup-unsigned.exe` and never enters `latest-win.json`; a signed
+installer without updater keys is published without `latest-win.json` and noted as not
+self-updating. The app build itself replaces the bundled sidecar; the standalone CLI still
+updates through `latest.json`. `POO_APP_UPDATE_URL` is a debug/test-only endpoint override;
+release builds compiled with `POO_RELEASE_BUILD=1` ignore it.
 
 Generate the updater key pair once:
 
@@ -143,8 +176,10 @@ Keep `~/.tauri/poo.key` backed up: losing it means shipped apps can only update 
 a manually installed build signed with a new key.
 
 `scripts/check-release.py` (run in the Linux CI job) parses the workflows with PyYAML,
-checks these job/step invariants, and tests `release-manifest.py` and
-`stamp-version.sh` against throwaway inputs. The Windows CI job parses `install.ps1`.
+checks these job/step invariants (including that signing secrets are scoped to their steps
+and that no step signs after bundling), asserts the `requireSignedVersion` Tauri config and
+tests `release-manifest.py`, `stamp-version.sh`, `updater-manifest.py` and the updater
+signature verifier against throwaway inputs. The Windows CI job parses `install.ps1`.
 
 ## Sparkle key
 

@@ -32,6 +32,7 @@ vi.mock('../api', async (importOriginal) => {
       installAppUpdate: vi.fn(),
       onUpdateProgress: vi.fn(),
       onReportChanged: vi.fn(),
+      setNotificationStrings: vi.fn(),
       pickFolder: vi.fn(),
       listProjects: vi.fn(),
       setProjectPolicy: vi.fn(),
@@ -187,6 +188,7 @@ beforeEach(() => {
   mockedApi.onScanNow.mockResolvedValue(() => {});
   mockedApi.onUpdateProgress.mockResolvedValue(() => {});
   mockedApi.onReportChanged.mockResolvedValue(() => {});
+  mockedApi.setNotificationStrings.mockResolvedValue(undefined);
   mockedApi.pickFolder.mockResolvedValue(null);
   mockedApi.runScan.mockResolvedValue(out(fixture));
   mockedApi.runPlanPreview.mockResolvedValue(out({}));
@@ -515,6 +517,109 @@ describe('Settings', () => {
     expect(mockedApi.installAppUpdate).not.toHaveBeenCalled();
     await user.click(within(dialog).getByRole('button', { name: 'Install update' }));
     await waitFor(() => expect(mockedApi.installAppUpdate).toHaveBeenCalled());
+  });
+
+  it('keeps update progress and installing state across navigation and a progress event', async () => {
+    const user = userEvent.setup();
+    let progressHandler: ((progress: { downloaded: number; total: number | null; done: boolean }) => void) | undefined;
+    mockedApi.onUpdateProgress.mockImplementation((handler) => {
+      progressHandler = handler;
+      return Promise.resolve(() => {});
+    });
+    let resolveInstall: (() => void) | undefined;
+    mockedApi.installAppUpdate.mockImplementation(
+      () =>
+        new Promise<null>((resolve) => {
+          resolveInstall = () => resolve(null);
+        }),
+    );
+    await openView(user, 'Settings');
+    await user.click(await screen.findByRole('button', { name: 'Check for updates' }));
+    expect(await screen.findByText('Poo 0.2.0 is available (you have 0.1.0).')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Install update' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Install Poo 0.2.0?' });
+    await user.click(within(dialog).getByRole('button', { name: 'Install update' }));
+    await waitFor(() => expect(mockedApi.installAppUpdate).toHaveBeenCalled());
+    act(() => progressHandler?.({ downloaded: 50, total: 100, done: false }));
+    expect(await screen.findByText('Downloading update… 50%')).toBeTruthy();
+    const firstWorking = screen.getAllByRole('button', { name: 'Working…' }) as HTMLButtonElement[];
+    expect(firstWorking.length).toBeGreaterThan(0);
+    expect(firstWorking.every((button) => button.disabled)).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: 'Overview' }));
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(await screen.findByText('Downloading update… 50%')).toBeTruthy();
+    const working = screen.getAllByRole('button', { name: 'Working…' }) as HTMLButtonElement[];
+    expect(working.length).toBeGreaterThan(0);
+    expect(working.every((button) => button.disabled)).toBe(true);
+    await act(async () => {
+      resolveInstall?.();
+    });
+  });
+
+  it('disables installing an update while a scan is running and explains why', async () => {
+    const user = userEvent.setup();
+    let resolveScan: ((value: PooOutput) => void) | undefined;
+    mockedApi.runScan.mockImplementation(
+      () =>
+        new Promise<PooOutput>((resolve) => {
+          resolveScan = resolve;
+        }),
+    );
+    render(<App initialLocale="en" />);
+    await screen.findByText('58.08 GB free of 523.24 GB');
+    await user.click(screen.getByRole('button', { name: 'Scan' }));
+    await screen.findByRole('button', { name: 'Scanning…' });
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await user.click(await screen.findByRole('button', { name: 'Check for updates' }));
+    const install = (await screen.findByRole('button', { name: 'Install update' })) as HTMLButtonElement;
+    expect(install.disabled).toBe(true);
+    expect(
+      await screen.findByText('A clean, scan, guard or update is running. Wait for it to finish, then install the update.'),
+    ).toBeTruthy();
+    await act(async () => {
+      resolveScan?.(out(fixture));
+    });
+  });
+
+  it('sends localized guard notification and tray templates to the shell', async () => {
+    const user = userEvent.setup();
+    render(<App initialLocale="en" />);
+    await waitFor(() => expect(mockedApi.setNotificationStrings).toHaveBeenCalled());
+    const english = mockedApi.setNotificationStrings.mock.calls.at(-1)?.[0] as Record<string, string>;
+    expect(english.guardNotifyLowSpaceTitle).toBe('Space is getting low');
+    expect(english.guardTrayLow).toBe('Poo - {free} free (low on space)');
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await user.selectOptions(await screen.findByRole('combobox', { name: 'Language' }), 'pt-BR');
+    await waitFor(() => {
+      const latest = mockedApi.setNotificationStrings.mock.calls.at(-1)?.[0] as Record<string, string>;
+      expect(latest.guardNotifyLowSpaceTitle).toBe('O espaço está acabando');
+    });
+  });
+
+  it('reloads the cached report, history and schedules after a guard report change', async () => {
+    const user = userEvent.setup();
+    let reportHandler: (() => void) | undefined;
+    mockedApi.onReportChanged.mockImplementation((handler) => {
+      reportHandler = handler;
+      return Promise.resolve(() => {});
+    });
+    render(<App initialLocale="en" />);
+    await screen.findByText('58.08 GB free of 523.24 GB');
+    await user.click(screen.getByRole('button', { name: 'History' }));
+    await screen.findByText('1.2 GB');
+    const historyCalls = mockedApi.listHistory.mock.calls.length;
+    const reportCalls = mockedApi.readReport.mock.calls.length;
+    act(() => reportHandler?.());
+    await waitFor(() => expect(mockedApi.listHistory.mock.calls.length).toBeGreaterThan(historyCalls));
+    expect(mockedApi.readReport.mock.calls.length).toBeGreaterThan(reportCalls);
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await user.click(await screen.findByRole('tab', { name: 'Schedules' }));
+    await waitFor(() => expect(mockedApi.listSchedules).toHaveBeenCalled());
+    const scheduleCalls = mockedApi.listSchedules.mock.calls.length;
+    act(() => reportHandler?.());
+    await waitFor(() => expect(mockedApi.listSchedules.mock.calls.length).toBeGreaterThan(scheduleCalls));
   });
 
   it('surfaces not-configured builds clearly and keeps the read-only CLI check', async () => {

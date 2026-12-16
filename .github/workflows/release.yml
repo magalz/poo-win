@@ -352,11 +352,13 @@ jobs:
           if-no-files-found: error
 
   # Windows desktop app (Tauri 2 + React) and its bundled sidecar. The CLI is built from the
-  # same stamped commit, signed, and staged as resources/bin/poo.exe. The NSIS installer is
-  # Authenticode-signed and the Tauri updater signature is produced when the updater keys and
-  # the Windows certificate are all configured; otherwise the app is built without updater
-  # artifacts and marked unsigned by the publish job, so latest-win.json never points at an
-  # unverifiable release.
+  # same stamped commit, signed, and staged as resources/bin/poo.exe. One `tauri build
+  # --bundles nsis` pass signs the patched app executable, the NSIS plugins, the uninstaller
+  # and the installer through bundle.windows.signCommand during bundling; the Tauri CLI only
+  # generates the updater .sig after bundling returns, so it covers the final signed installer.
+  # Updater artifacts and latest-win.json require both the signing certificate and the Tauri
+  # updater keys; a signed installer without updater keys is still published as a manual
+  # install, marked as not self-updating in the release notes.
   windows-app:
     needs: version
     runs-on: windows-2025
@@ -367,11 +369,6 @@ jobs:
       installer: ${{ steps.status.outputs.installer }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -388,28 +385,39 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: 11.21.0
-      - name: resolve Windows signer thumbprint
+      - name: import Windows signing certificate
+        id: cert
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $hasCert = '0'
           if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
-            $pfx = Join-Path $env:RUNNER_TEMP 'thumbprint-app.pfx'
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $pfx = Join-Path $env:RUNNER_TEMP 'windows-cert-app.pfx'
             try {
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+              $flags = ([System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet)
               $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
                 $pfx,
                 $env:WINDOWS_CERT_PASSWORD,
-                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+                $flags)
               try {
+                $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
+                $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                try { $store.Add($cert) } finally { $store.Close() }
                 $thumb = $cert.Thumbprint
                 if (-not $thumb -or $thumb.Length -ne 40) { throw 'could not read the certificate thumbprint' }
                 "POO_WINDOWS_SIGNER_SHA1=$($thumb.ToUpperInvariant())" >> $env:GITHUB_ENV
                 Write-Host "Windows signer thumbprint: $thumb"
+                $hasCert = '1'
               } finally { $cert.Dispose() }
             } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
           } else {
             Write-Warning 'Windows signing secrets are not set: building an unsigned app preview.'
           }
+          "has_cert=$hasCert" >> $env:GITHUB_OUTPUT
       - name: stamp version
         shell: bash
         run: |
@@ -425,15 +433,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = 'target/x86_64-pc-windows-msvc/release/poo.exe'
-          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
-            $pfx = Join-Path $env:RUNNER_TEMP 'windows-cert-cli.pfx'
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          if ('${{ steps.cert.outputs.has_cert }}' -eq '1') {
             $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe |
               Where-Object { $_.FullName -match 'x64\\signtool\.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
             if (-not $signtool) { throw 'signtool.exe was not found in the Windows SDK' }
-            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $exe
+            & $signtool.FullName sign /fd SHA256 /sha1 $env:POO_WINDOWS_SIGNER_SHA1 /tr http://timestamp.digicert.com /td SHA256 $exe
             if ($LASTEXITCODE -ne 0) { throw 'signtool failed on poo.exe' }
-            Remove-Item $pfx -Force
             $sig = Get-AuthenticodeSignature -FilePath $exe
             if (-not $sig -or $sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {
               throw "signed poo.exe did not verify: $(if ($sig) { $sig.Status } else { 'missing signature' })"
@@ -464,31 +469,58 @@ jobs:
       - name: configure updater
         id: updater
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           $ErrorActionPreference = 'Stop'
           $hasSigning = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
           $hasPubkey = -not [string]::IsNullOrWhiteSpace($env:TAURI_UPDATER_PUBKEY)
-          $hasCert = (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) -and (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD))
+          $hasCert = '${{ steps.cert.outputs.has_cert }}' -eq '1'
           if ($hasSigning -and -not $hasPubkey) {
             throw 'TAURI_SIGNING_PRIVATE_KEY is set but TAURI_UPDATER_PUBKEY is missing: set both to publish signed updates.'
           }
           if ($hasSigning -and $hasPubkey -and -not $hasCert) {
             Write-Warning 'Authenticode certificate secrets are not set: building without Tauri updater artifacts.'
           }
-          $updater = '0'
-          $config = @{
-            version = $env:VERSION
-            bundle = @{ createUpdaterArtifacts = $false }
-            plugins = @{ updater = @{ pubkey = 'POO_UPDATER_PUBKEY_NOT_CONFIGURED' } }
+          if ($hasCert -and -not ($hasSigning -and $hasPubkey)) {
+            Write-Warning 'Tauri updater keys are not set: publishing a signed installer without automatic updates.'
           }
+          $updater = '0'
+          $windows = @{
+            digestAlgorithm = 'sha256'
+            timestampUrl = 'http://timestamp.digicert.com'
+            tsp = $true
+          }
+          if ($hasCert) {
+            $windows['certificateThumbprint'] = $env:POO_WINDOWS_SIGNER_SHA1
+            $windows['signCommand'] = @{
+              cmd = 'powershell'
+              args = @(
+                '-NoProfile',
+                '-ExecutionPolicy',
+                'Bypass',
+                '-File',
+                (Resolve-Path 'app-win/scripts/sign-windows.ps1').Path,
+                '%1'
+              )
+            }
+          }
+          $pubkey = 'POO_UPDATER_PUBKEY_NOT_CONFIGURED'
+          $createUpdater = $false
           if ($hasSigning -and $hasPubkey -and $hasCert) {
-            $config.bundle.createUpdaterArtifacts = $true
-            $config.plugins.updater.pubkey = $env:TAURI_UPDATER_PUBKEY.Trim()
+            $createUpdater = $true
+            $pubkey = $env:TAURI_UPDATER_PUBKEY.Trim()
             $updater = '1'
           } else {
             Write-Warning 'Tauri updater keys or Windows certificate secrets are missing: the installer is built without updater artifacts and latest-win.json is not published.'
           }
-          $json = $config | ConvertTo-Json -Depth 6
+          $config = @{
+            version = $env:VERSION
+            bundle = @{ createUpdaterArtifacts = $createUpdater; windows = $windows }
+            plugins = @{ updater = @{ pubkey = $pubkey; requireSignedVersion = $true } }
+          }
+          $json = $config | ConvertTo-Json -Depth 8
           Set-Content -Path 'app-win/src-tauri/updater.conf.json' -Value $json -Encoding utf8
           "enabled=$updater" >> $env:GITHUB_OUTPUT
       - name: install and test app dependencies
@@ -498,62 +530,28 @@ jobs:
           cd app-win
           pnpm install --frozen-lockfile
           pnpm test
-      - name: build the app without bundling
-        shell: bash
-        env:
-          CI: "true"
-        run: |
-          set -eu
-          cd app-win
-          pnpm tauri build --no-bundle --ci --config src-tauri/updater.conf.json
-      - name: sign the app executable
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = 'app-win/src-tauri/target/release/poo-app.exe'
-          if (-not (Test-Path $exe)) { throw 'app-win/src-tauri/target/release/poo-app.exe was not built' }
-          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
-            $pfx = Join-Path $env:RUNNER_TEMP 'windows-cert-app.pfx'
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
-            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe |
-              Where-Object { $_.FullName -match 'x64\\signtool\.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
-            if (-not $signtool) { throw 'signtool.exe was not found in the Windows SDK' }
-            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $exe
-            if ($LASTEXITCODE -ne 0) { throw 'signtool failed on poo-app.exe' }
-            Remove-Item $pfx -Force
-            $sig = Get-AuthenticodeSignature -FilePath $exe
-            if (-not $sig -or $sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {
-              throw "signed poo-app.exe did not verify: $(if ($sig) { $sig.Status } else { 'missing signature' })"
-            }
-            if ($sig.SignerCertificate.Thumbprint -ine $env:POO_WINDOWS_SIGNER_SHA1) {
-              throw 'signed poo-app.exe does not match the pinned signer thumbprint'
-            }
-          } else {
-            Write-Warning 'Windows signing secrets are not set: the app executable is unsigned.'
-          }
       - name: build the NSIS installer
         shell: bash
         env:
           CI: "true"
+          POO_SIGN_LOG: ${{ runner.temp }}\poo-sign.log
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -eu
           cd app-win
           pnpm tauri build --bundles nsis --ci --config src-tauri/updater.conf.json
-      - name: sign the installer
+      - name: verify app artifacts
         shell: pwsh
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = "app-win/src-tauri/target/release/bundle/nsis/Poo_$env:VERSION`_x64-setup.exe"
           if (-not (Test-Path $installer)) { throw "installer was not built: $installer" }
-          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
-            $pfx = Join-Path $env:RUNNER_TEMP 'windows-cert-installer.pfx'
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
-            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe |
-              Where-Object { $_.FullName -match 'x64\\signtool\.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
-            if (-not $signtool) { throw 'signtool.exe was not found in the Windows SDK' }
-            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $installer
-            if ($LASTEXITCODE -ne 0) { throw 'signtool failed on the installer' }
-            Remove-Item $pfx -Force
+          $sigFile = "$installer.sig"
+          $hasCert = '${{ steps.cert.outputs.has_cert }}' -eq '1'
+          if ($hasCert) {
             $sig = Get-AuthenticodeSignature -FilePath $installer
             if (-not $sig -or $sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {
               throw "signed installer did not verify: $(if ($sig) { $sig.Status } else { 'missing signature' })"
@@ -561,8 +559,36 @@ jobs:
             if ($sig.SignerCertificate.Thumbprint -ine $env:POO_WINDOWS_SIGNER_SHA1) {
               throw 'signed installer does not match the pinned signer thumbprint'
             }
+            $signLog = Join-Path $env:RUNNER_TEMP 'poo-sign.log'
+            if (-not (Test-Path $signLog)) { throw 'the bundle signing log is missing' }
+            $signedPaths = @(Get-Content $signLog)
+            $appIndex = -1
+            for ($i = 0; $i -lt $signedPaths.Count; $i++) {
+              if ($signedPaths[$i] -match '\\poo-app\.exe$') { $appIndex = $i }
+            }
+            if ($appIndex -lt 0) { throw 'poo-app.exe was not signed during bundling' }
+            $installerIndex = -1
+            for ($i = 0; $i -lt $signedPaths.Count; $i++) {
+              if ($signedPaths[$i] -match '\\Poo_.*_x64-setup\.exe$') { $installerIndex = $i }
+            }
+            if ($installerIndex -le $appIndex) { throw 'the installer was not signed after the app executable' }
           } else {
             Write-Warning 'Windows signing secrets are not set: the installer is unsigned.'
+          }
+          if ('${{ steps.updater.outputs.enabled }}' -eq '1') {
+            if (-not $hasCert) { throw 'updater artifacts require a signed installer' }
+            if (-not (Test-Path $sigFile)) {
+              throw 'updater artifacts are enabled but the installer .sig file is missing'
+            }
+            $installerItem = Get-Item $installer
+            $sigItem = Get-Item $sigFile
+            if ($sigItem.LastWriteTimeUtc -lt $installerItem.LastWriteTimeUtc) {
+              throw 'updater signature is older than the installer'
+            }
+            $pubkey = $env:TAURI_UPDATER_PUBKEY.Trim()
+            if (-not $pubkey) { throw 'TAURI_UPDATER_PUBKEY is missing for updater verification' }
+            node app-win/scripts/verify-updater-signature.mjs $installer $sigFile $pubkey --version $env:VERSION
+            if ($LASTEXITCODE -ne 0) { throw 'updater signature verification failed' }
           }
       - name: package the app artifacts
         id: status
@@ -571,13 +597,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $installer = "app-win/src-tauri/target/release/bundle/nsis/Poo_$env:VERSION`_x64-setup.exe"
           $sigFile = "$installer.sig"
-          $appExe = 'app-win/src-tauri/target/release/poo-app.exe'
+          $hasCert = '${{ steps.cert.outputs.has_cert }}' -eq '1'
           $signed = '0'
-          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+          if ($hasCert) {
             $isig = Get-AuthenticodeSignature -FilePath $installer
-            $asig = Get-AuthenticodeSignature -FilePath $appExe
-            if (-not $isig -or $isig.Status -ne 'Valid' -or -not $asig -or $asig.Status -ne 'Valid') {
-              throw 'signed app artifacts did not verify (the bundle step may have relinked the executable)'
+            if (-not $isig -or $isig.Status -ne 'Valid' -or -not $isig.SignerCertificate) {
+              throw 'signed installer did not verify'
+            }
+            if ($isig.SignerCertificate.Thumbprint -ine $env:POO_WINDOWS_SIGNER_SHA1) {
+              throw 'signed installer does not match the pinned signer thumbprint'
             }
             $signed = '1'
           }
@@ -596,13 +624,19 @@ jobs:
           "updater=$updater" >> $env:GITHUB_OUTPUT
           "installer=Poo_$env:VERSION`_x64-setup.exe" >> $env:GITHUB_OUTPUT
           $note = if ($signed -eq '1') { 'signed' } else { 'unsigned preview' }
-          $unote = if ($updater -eq '1') { 'updater signed' } else { 'no updater manifest' }
-          Write-Host "### Poo for Windows installer: $note, $unote" >> $env:GITHUB_STEP_SUMMARY
+          $unote = if ($updater -eq '1') { 'updater signed' } elseif ($signed -eq '1') { 'signed, no updater manifest' } else { 'no updater manifest' }
+          Write-Host "### Poo for Windows installer: $note, $unote" >> $GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
           name: app-windows
           path: out-app/*
           if-no-files-found: error
+      - name: remove signing certificate
+        if: always() && steps.cert.outputs.has_cert == '1'
+        shell: pwsh
+        run: |
+          certutil -user -delstore My $env:POO_WINDOWS_SIGNER_SHA1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Warning 'could not remove the temporary signing certificate' }
 
   publish:
     needs: [version, cli, app, windows-cli, windows-app]
@@ -624,6 +658,23 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - name: verify Windows app updater signature
+        if: needs.windows-app.outputs.updater == '1'
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: |
+          set -eu
+          if [ -z "${TAURI_UPDATER_PUBKEY:-}" ]; then
+            echo "::error::TAURI_UPDATER_PUBKEY is required to verify the Windows updater signature"
+            exit 1
+          fi
+          installer="artifacts/${WINDOWS_APP_INSTALLER:-Poo_${VERSION}_x64-setup.exe}"
+          [ -f "$installer" ] || { echo "::error::missing Windows app installer $installer"; exit 1; }
+          [ -f "$installer.sig" ] || { echo "::error::missing Windows app updater signature $installer.sig"; exit 1; }
+          node app-win/scripts/verify-updater-signature.mjs "$installer" "$installer.sig" "$TAURI_UPDATER_PUBKEY" --version "$VERSION"
       - name: manifest and checksums
         run: |
           set -eu
@@ -645,7 +696,12 @@ jobs:
             exit 1
           fi
           if [ "$WINDOWS_APP_SIGNED" = "1" ]; then
-            app_note="**Poo for Windows** (x64): \`${app_installer}\`, per-user install. Signed."
+            if [ "$WINDOWS_APP_UPDATER" = "1" ]; then
+              app_note="**Poo for Windows** (x64): \`${app_installer}\`, per-user install. Signed, updates itself."
+            else
+              app_note="**Poo for Windows** (x64): \`${app_installer}\`, per-user install. Signed. Automatic updates are not configured for this release; install new versions manually."
+              echo "::warning::Tauri updater keys are missing: publishing a signed Windows app installer without latest-win.json"
+            fi
           else
             unsigned_installer="${app_installer%.exe}-unsigned.exe"
             mv "artifacts/$app_installer" "artifacts/$unsigned_installer"
@@ -674,24 +730,7 @@ jobs:
             [ "$WINDOWS_APP_SIGNED" = "1" ] || { echo "::error::unsigned Windows app installer would enter latest-win.json"; exit 1; }
             app_sig="artifacts/${WINDOWS_APP_INSTALLER}.sig"
             [ -f "$app_sig" ] || { echo "::error::updater signing is enabled but ${WINDOWS_APP_INSTALLER}.sig is missing"; exit 1; }
-            python3 -c '
-          import datetime, json, sys
-          version, url, sig_path, notes_path, out = sys.argv[1:6]
-          signature = open(sig_path, encoding="utf-8").read().strip()
-          if not signature:
-              raise SystemExit("empty updater signature")
-          notes = open(notes_path, encoding="utf-8").read().strip()
-          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          doc = {
-              "version": version,
-              "notes": notes,
-              "pub_date": pub_date,
-              "platforms": {"windows-x86_64": {"signature": signature, "url": url}},
-          }
-          with open(out, "w", encoding="utf-8") as fh:
-              json.dump(doc, fh, indent=2)
-              fh.write("\n")
-          ' "$VERSION" "${base}/${WINDOWS_APP_INSTALLER}" "$app_sig" notes.md artifacts/latest-win.json
+            python3 app-win/scripts/updater-manifest.py "$VERSION" "${base}/${WINDOWS_APP_INSTALLER}" "$app_sig" notes.md artifacts/latest-win.json
           else
             echo "::warning::latest-win.json is not published (Windows app is unsigned or Tauri updater keys are missing)"
           fi

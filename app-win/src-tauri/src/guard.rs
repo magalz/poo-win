@@ -4,11 +4,11 @@
 //! refreshes the cached report and posts a Windows notification. It mirrors `LowDiskGuard.swift`.
 
 use crate::cli::{config_show_args, schedule_ls_args, schedule_run_args, PooOutput};
-use crate::commands::{
-    self, AppState, BusyFlag, GuardSnapshot, EVENT_REPORT_CHANGED,
-};
-use crate::paths::{home_dir_from, report_path_from};
+use crate::commands::{self, AppState, GuardSnapshot, EVENT_REPORT_CHANGED};
+use crate::paths::{home_dir_from, report_path_from, state_dir_from};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -21,6 +21,145 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(60);
 const RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const REARM_SLACK_BYTES: u64 = 2_000_000_000;
 pub const LOW_SPACE_TITLE: &str = "Space is getting low";
+
+pub const STRING_LOW_SPACE_TITLE: &str = "guardNotifyLowSpaceTitle";
+pub const STRING_LOW_SPACE_BODY_WITH_SAFE: &str = "guardNotifyLowSpaceBodyWithSafe";
+pub const STRING_LOW_SPACE_BODY_NO_SAFE: &str = "guardNotifyLowSpaceBodyNoSafe";
+pub const STRING_FREED_TITLE: &str = "guardNotifyFreedTitle";
+pub const STRING_FREED_BODY: &str = "guardNotifyFreedBody";
+pub const STRING_FREED_ESCALATION: &str = "guardNotifyFreedEscalation";
+pub const STRING_TRAY_FREE: &str = "guardTrayFree";
+pub const STRING_TRAY_LOW: &str = "guardTrayLow";
+pub const STRING_TRAY_FALLBACK: &str = "guardTrayFallback";
+pub const STRING_TRAY_SHOW: &str = "guardTrayShow";
+pub const STRING_TRAY_SCAN: &str = "guardTrayScan";
+pub const STRING_TRAY_QUIT: &str = "guardTrayQuit";
+pub const NOTIFICATION_STRING_KEYS: &[&str] = &[
+    STRING_LOW_SPACE_TITLE,
+    STRING_LOW_SPACE_BODY_WITH_SAFE,
+    STRING_LOW_SPACE_BODY_NO_SAFE,
+    STRING_FREED_TITLE,
+    STRING_FREED_BODY,
+    STRING_FREED_ESCALATION,
+    STRING_TRAY_FREE,
+    STRING_TRAY_LOW,
+    STRING_TRAY_FALLBACK,
+    STRING_TRAY_SHOW,
+    STRING_TRAY_SCAN,
+    STRING_TRAY_QUIT,
+];
+const MAX_STRING_CHARS: usize = 500;
+
+fn default_template(key: &str) -> &'static str {
+    match key {
+        STRING_LOW_SPACE_TITLE => LOW_SPACE_TITLE,
+        STRING_LOW_SPACE_BODY_WITH_SAFE => {
+            "{free} free. {safe} of builds and caches nothing is using can go safely."
+        }
+        STRING_LOW_SPACE_BODY_NO_SAFE => {
+            "{free} free. Nothing Poo tracks is safe to clean right now."
+        }
+        STRING_FREED_TITLE => "Freed {freed}",
+        STRING_FREED_BODY => "{free} free now.",
+        STRING_FREED_ESCALATION => {
+            " Space was still low, so it also cleaned builds you use. They come back when you rebuild."
+        }
+        STRING_TRAY_FREE => "Poo - {free} free",
+        STRING_TRAY_LOW => "Poo - {free} free (low on space)",
+        STRING_TRAY_FALLBACK => "Poo: {title} - {body}",
+        STRING_TRAY_SHOW => "Show Poo",
+        STRING_TRAY_SCAN => "Scan Now",
+        STRING_TRAY_QUIT => "Quit",
+        _ => "",
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GuardStrings {
+    values: HashMap<String, String>,
+}
+
+impl GuardStrings {
+    pub fn new(values: HashMap<String, String>) -> Self {
+        Self { values }
+    }
+
+    pub fn template(&self, key: &str) -> String {
+        match self.values.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            Some(value) => value.to_string(),
+            None => default_template(key).to_string(),
+        }
+    }
+}
+
+pub fn render_template(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (name, value) in vars {
+        out = out.replace(&format!("{{{name}}}"), value);
+    }
+    out
+}
+
+pub fn low_space_title_with(strings: &GuardStrings) -> String {
+    strings.template(STRING_LOW_SPACE_TITLE)
+}
+
+pub fn freed_title_with(freed: u64, strings: &GuardStrings) -> String {
+    render_template(
+        &strings.template(STRING_FREED_TITLE),
+        &[("freed", &format_bytes(freed))],
+    )
+}
+
+pub fn freed_body_with(free: u64, message: &str, strings: &GuardStrings) -> String {
+    let mut body = render_template(
+        &strings.template(STRING_FREED_BODY),
+        &[("free", &format_bytes(free))],
+    );
+    if message.contains("items in use") {
+        body.push_str(&strings.template(STRING_FREED_ESCALATION));
+    }
+    body
+}
+
+pub fn low_space_body_with(free: u64, safe_bytes: u64, strings: &GuardStrings) -> String {
+    if safe_bytes > 0 {
+        render_template(
+            &strings.template(STRING_LOW_SPACE_BODY_WITH_SAFE),
+            &[("free", &format_bytes(free)), ("safe", &format_bytes(safe_bytes))],
+        )
+    } else {
+        render_template(
+            &strings.template(STRING_LOW_SPACE_BODY_NO_SAFE),
+            &[("free", &format_bytes(free))],
+        )
+    }
+}
+
+pub fn fallback_tooltip(title: &str, body: &str, strings: &GuardStrings) -> String {
+    render_template(
+        &strings.template(STRING_TRAY_FALLBACK),
+        &[("title", title), ("body", body)],
+    )
+}
+
+pub fn tray_tooltip(
+    free: u64,
+    total: u64,
+    low_disk: bool,
+    fallback: Option<&str>,
+    strings: &GuardStrings,
+) -> Option<String> {
+    if let Some(text) = fallback {
+        return Some(text.to_string());
+    }
+    if total == 0 {
+        return None;
+    }
+    let free_text = format_bytes(free);
+    let key = if low_disk { STRING_TRAY_LOW } else { STRING_TRAY_FREE };
+    Some(render_template(&strings.template(key), &[("free", &free_text)]))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardSchedule {
@@ -187,30 +326,19 @@ pub fn format_bytes(n: u64) -> String {
     format!("{rounded} {}", units[unit])
 }
 
+#[cfg(test)]
 pub fn freed_title(freed: u64) -> String {
-    format!("Freed {}", format_bytes(freed))
+    freed_title_with(freed, &GuardStrings::default())
 }
 
+#[cfg(test)]
 pub fn freed_body(free: u64, message: &str) -> String {
-    let mut body = format!("{} free now.", format_bytes(free));
-    if message.contains("items in use") {
-        body.push_str(
-            " Space was still low, so it also cleaned builds you use. They come back when you rebuild.",
-        );
-    }
-    body
+    freed_body_with(free, message, &GuardStrings::default())
 }
 
+#[cfg(test)]
 pub fn low_space_body(free: u64, safe_bytes: u64) -> String {
-    if safe_bytes > 0 {
-        format!(
-            "{} free. {} of builds and caches nothing is using can go safely.",
-            format_bytes(free),
-            format_bytes(safe_bytes)
-        )
-    } else {
-        format!("{} free. Nothing Poo tracks is safe to clean right now.", format_bytes(free))
-    }
+    low_space_body_with(free, safe_bytes, &GuardStrings::default())
 }
 
 pub fn parse_run_summary(parsed: &Value) -> Option<GuardRunSummary> {
@@ -262,6 +390,7 @@ pub fn free_space(_path: &std::path::Path) -> Option<(u64, u64)> {
 struct Tracker {
     last_run: Option<Instant>,
     low_notified: bool,
+    tray_fallback: Option<String>,
 }
 
 fn now_unix() -> i64 {
@@ -300,33 +429,69 @@ fn cached_safe_bytes() -> u64 {
         .unwrap_or(0)
 }
 
-fn notify(app: &AppHandle, title: &str, body: &str) {
-    if let Err(e) = app.notification().builder().title(title).body(body).show() {
-        if let Some(tray) = app.tray_by_id("poo-tray") {
-            let _ = tray.set_tooltip(Some(format!("Poo: {title} - {body}")));
-        }
-        let _ = app.emit(EVENT_GUARD_STATUS, ());
-        eprintln!("poo: notification could not be shown: {e}");
+fn append_scheduler_log(path: &std::path::Path, line: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
-fn set_tray_tooltip(app: &AppHandle, low_disk: bool) {
-    let snapshot = app.state::<AppState>().shared().guard_snapshot();
-    if snapshot.total_bytes == 0 {
-        return;
+fn log_notification_failure(title: &str, body: &str, error: &str) {
+    let state = state_dir_from(&|k| std::env::var_os(k));
+    let line = format!(
+        "{} app guard notification failed: {error} ({title}: {body})\n",
+        now_unix()
+    );
+    append_scheduler_log(&state.join("scheduler.log"), &line);
+    eprintln!("poo: notification could not be shown: {error}");
+}
+
+fn notify(
+    app: &AppHandle,
+    tracker: &mut Tracker,
+    title: &str,
+    body: &str,
+    strings: &GuardStrings,
+) -> bool {
+    match app.notification().builder().title(title).body(body).show() {
+        Ok(()) => {
+            tracker.tray_fallback = None;
+            true
+        }
+        Err(e) => {
+            tracker.tray_fallback = Some(fallback_tooltip(title, body, strings));
+            log_notification_failure(title, body, &e.to_string());
+            let _ = app.emit(EVENT_GUARD_STATUS, ());
+            false
+        }
     }
-    let text = if low_disk {
-        format!("Poo - {} free (low on space)", format_bytes(snapshot.free_bytes))
-    } else {
-        format!("Poo - {} free", format_bytes(snapshot.free_bytes))
-    };
-    if let Some(tray) = app.tray_by_id("poo-tray") {
-        let _ = tray.set_tooltip(Some(text));
+}
+
+fn set_tray_tooltip(
+    app: &AppHandle,
+    low_disk: bool,
+    fallback: Option<&str>,
+    strings: &GuardStrings,
+) {
+    let snapshot = app.state::<AppState>().shared().guard_snapshot();
+    if let Some(text) = tray_tooltip(
+        snapshot.free_bytes,
+        snapshot.total_bytes,
+        low_disk,
+        fallback,
+        strings,
+    ) {
+        if let Some(tray) = app.tray_by_id("poo-tray") {
+            let _ = tray.set_tooltip(Some(text));
+        }
     }
 }
 
 fn tick(app: &AppHandle, tracker: &mut Tracker) {
     let inner = app.state::<AppState>().shared();
+    let strings = GuardStrings::new(inner.notification_strings());
     let home = home_dir_from(&|k| std::env::var_os(k));
     let Some((free, total)) = free_space(&home) else {
         return;
@@ -348,7 +513,13 @@ fn tick(app: &AppHandle, tracker: &mut Tracker) {
         let decision = low_space_crossing(free, total, &settings.warn_below, tracker.low_notified);
         tracker.low_notified = decision.armed_low;
         if decision.notify {
-            notify(app, LOW_SPACE_TITLE, &low_space_body(free, cached_safe_bytes()));
+            notify(
+                app,
+                tracker,
+                &low_space_title_with(&strings),
+                &low_space_body_with(free, cached_safe_bytes(), &strings),
+                &strings,
+            );
         }
     }
 
@@ -365,6 +536,11 @@ fn tick(app: &AppHandle, tracker: &mut Tracker) {
         let Some(guard_schedule) = guard.as_ref() else {
             return;
         };
+        let Some(_guard_busy) = commands::try_begin_guard(&inner) else {
+            inner.set_guard_snapshot(snapshot);
+            set_tray_tooltip(app, low_disk, tracker.tray_fallback.as_deref(), &strings);
+            return;
+        };
         tracker.last_run = Some(now);
         snapshot.last_run_at = Some(now_unix());
         inner.set_guard_snapshot(snapshot.clone());
@@ -372,16 +548,13 @@ fn tick(app: &AppHandle, tracker: &mut Tracker) {
             Ok(args) => args,
             Err(_) => return,
         };
-        let flag = inner.guard_running_flag();
-        let _busy = BusyFlag::acquire(&flag);
-        match tauri::async_runtime::block_on(commands::run_guarded_cli_inner(
+        match tauri::async_runtime::block_on(commands::run_guard_with_refresh_cli(
             app.clone(),
             inner.clone(),
             args,
             RUN_TIMEOUT,
-            None,
         )) {
-            Ok(out) => {
+            Ok((out, rescanned)) => {
                 let summary = out.parsed.as_ref().and_then(parse_run_summary);
                 snapshot = inner.guard_snapshot();
                 snapshot.free_bytes = free_space(&home).map(|(f, _)| f).unwrap_or(free);
@@ -393,6 +566,9 @@ fn tick(app: &AppHandle, tracker: &mut Tracker) {
                 inner.set_guard_snapshot(snapshot);
                 let _ = app.emit(EVENT_REPORT_CHANGED, ());
                 let _ = app.emit(EVENT_GUARD_STATUS, ());
+                if !rescanned {
+                    eprintln!("poo: guard run could not refresh the cached report");
+                }
                 if let Some(s) = summary {
                     let notify_ok = s.status == "ran"
                         && s.freed_bytes > 0
@@ -400,7 +576,13 @@ fn tick(app: &AppHandle, tracker: &mut Tracker) {
                         && guard_schedule.notify;
                     if notify_ok {
                         let after = free_space(&home).map(|(f, _)| f).unwrap_or(s.free_after);
-                        notify(app, &freed_title(s.freed_bytes), &freed_body(after, &s.message));
+                        notify(
+                            app,
+                            tracker,
+                            &freed_title_with(s.freed_bytes, &strings),
+                            &freed_body_with(after, &s.message, &strings),
+                            &strings,
+                        );
                     }
                 }
             }
@@ -408,13 +590,14 @@ fn tick(app: &AppHandle, tracker: &mut Tracker) {
                 snapshot = inner.guard_snapshot();
                 snapshot.last_status = Some("error".to_string());
                 inner.set_guard_snapshot(snapshot);
-                let _ = e;
+                let _ = app.emit(EVENT_GUARD_STATUS, ());
+                eprintln!("poo: guard run failed: {}", e.message);
             }
         }
     } else {
         inner.set_guard_snapshot(snapshot);
     }
-    set_tray_tooltip(app, low_disk);
+    set_tray_tooltip(app, low_disk, tracker.tray_fallback.as_deref(), &strings);
 }
 
 /// Starts the background guard loop unless `POO_NO_GUARD` is set. The thread runs for the
@@ -424,7 +607,8 @@ pub fn spawn(app: AppHandle) {
         return;
     }
     let _ = std::thread::Builder::new().name("poo-low-disk-guard".into()).spawn(move || {
-        let mut tracker = Tracker { last_run: None, low_notified: false };
+        let mut tracker =
+            Tracker { last_run: None, low_notified: false, tray_fallback: None };
         loop {
             tick(&app, &mut tracker);
             std::thread::sleep(GUARD_TICK);
@@ -435,6 +619,39 @@ pub fn spawn(app: AppHandle) {
 #[tauri::command]
 pub fn poo_guard_status(state: State<'_, AppState>) -> GuardSnapshot {
     state.shared().guard_snapshot()
+}
+
+pub fn filter_notification_strings(
+    input: HashMap<String, String>,
+) -> Result<HashMap<String, String>, crate::cli::PooError> {
+    let mut filtered = HashMap::new();
+    for key in NOTIFICATION_STRING_KEYS {
+        let Some(raw) = input.get(*key) else {
+            continue;
+        };
+        let value = raw.trim();
+        if value.is_empty() || value.chars().count() > MAX_STRING_CHARS {
+            return Err(crate::cli::PooError::new(
+                "invalid",
+                "Notification strings must be non-empty and at most 500 characters.",
+            ));
+        }
+        filtered.insert((*key).to_string(), value.to_string());
+    }
+    Ok(filtered)
+}
+
+/// Receives the translated notification and tray templates for the selected UI language.
+#[tauri::command]
+pub fn poo_set_notification_strings(
+    app: AppHandle,
+    strings: HashMap<String, String>,
+    state: State<'_, AppState>,
+) -> Result<(), crate::cli::PooError> {
+    let filtered = filter_notification_strings(strings)?;
+    state.shared().set_notification_strings(filtered.clone());
+    let _ = crate::update_tray_menu(&app, &GuardStrings::new(filtered));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -576,6 +793,82 @@ mod tests {
         let report = json!({"plans": [{"id": "quick", "bytes": 1}, {"id": "stale", "bytes": 99}]});
         assert_eq!(safe_bytes_from_report(&report), 99);
         assert_eq!(safe_bytes_from_report(&json!({})), 0);
+    }
+
+    #[test]
+    fn localized_templates_format_without_changing_defaults() {
+        let defaults = GuardStrings::default();
+        assert_eq!(low_space_title_with(&defaults), LOW_SPACE_TITLE);
+        assert_eq!(freed_title_with(1_200_000_000, &defaults), "Freed 1.2 GB");
+        assert_eq!(
+            freed_body_with(20_000_000_000, "also cleaned items in use", &defaults),
+            "20 GB free now. Space was still low, so it also cleaned builds you use. They come back when you rebuild."
+        );
+        let mut values = HashMap::new();
+        values.insert(STRING_LOW_SPACE_TITLE.to_string(), "Speicher wird knapp".to_string());
+        values.insert(
+            STRING_LOW_SPACE_BODY_WITH_SAFE.to_string(),
+            "{free} frei. {safe} sicher.".to_string(),
+        );
+        values.insert(STRING_FREED_TITLE.to_string(), "{freed} freigegeben".to_string());
+        values.insert(STRING_TRAY_LOW.to_string(), "Poo - {free} frei (wenig Platz)".to_string());
+        let localized = GuardStrings::new(values);
+        assert_eq!(low_space_title_with(&localized), "Speicher wird knapp");
+        assert_eq!(low_space_body_with(4_000_000_000, 12_000_000_000, &localized), "4 GB frei. 12 GB sicher.");
+        assert_eq!(freed_title_with(500, &localized), "500 B freigegeben");
+        assert_eq!(
+            tray_tooltip(4_000_000_000, 100_000_000_000, true, None, &localized).unwrap(),
+            "Poo - 4 GB frei (wenig Platz)"
+        );
+        assert_eq!(
+            tray_tooltip(4_000_000_000, 100_000_000_000, true, Some("fallback"), &localized).unwrap(),
+            "fallback"
+        );
+        assert!(tray_tooltip(4_000_000_000, 0, false, None, &localized).is_none());
+        assert_eq!(render_template("a {x} {missing}", &[("x", "1")]), "a 1 {missing}");
+    }
+
+    #[test]
+    fn notification_fallback_tooltip_uses_localized_template() {
+        let defaults = GuardStrings::default();
+        assert_eq!(
+            fallback_tooltip("Freed 1 GB", "2 GB free now.", &defaults),
+            "Poo: Freed 1 GB - 2 GB free now."
+        );
+        let mut values = HashMap::new();
+        values.insert(STRING_TRAY_FALLBACK.to_string(), "Poo: {title} / {body}".to_string());
+        let localized = GuardStrings::new(values);
+        assert_eq!(
+            fallback_tooltip("A", "B", &localized),
+            "Poo: A / B"
+        );
+    }
+
+    #[test]
+    fn filters_notification_strings_and_rejects_empty_or_oversized_values() {
+        let mut input = HashMap::new();
+        input.insert(STRING_TRAY_FREE.to_string(), "  Poo - {free}  ".to_string());
+        input.insert("unknown".to_string(), "ignored".to_string());
+        let filtered = filter_notification_strings(input.clone()).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.get(STRING_TRAY_FREE).unwrap(), "Poo - {free}");
+        let mut empty = HashMap::new();
+        empty.insert(STRING_TRAY_FREE.to_string(), "   ".to_string());
+        assert_eq!(filter_notification_strings(empty).unwrap_err().kind, "invalid");
+        let mut long = HashMap::new();
+        long.insert(STRING_TRAY_FREE.to_string(), "x".repeat(501));
+        assert_eq!(filter_notification_strings(long).unwrap_err().kind, "invalid");
+    }
+
+    #[test]
+    fn notification_failures_are_appended_to_the_scheduler_log() {
+        let dir = std::env::temp_dir().join(format!("poo-guard-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("scheduler.log");
+        append_scheduler_log(&path, "line one\n");
+        append_scheduler_log(&path, "line two\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "line one\nline two\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

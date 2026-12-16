@@ -8,7 +8,15 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { api, errorText, newRunId, toPooError, type PooStatus } from './api';
+import {
+  api,
+  errorText,
+  newRunId,
+  toPooError,
+  type AppUpdateState,
+  type PooStatus,
+  type UpdateProgress,
+} from './api';
 import { outputJson, parseConfig, type AppConfig } from './data';
 import { useI18n } from './i18n/context';
 import {
@@ -116,11 +124,32 @@ export interface PooContextValue {
   finishOnboarding: () => Promise<void>;
   skipOnboarding: () => void;
   startOnboarding: () => void;
+  appUpdate: AppUpdateState | null;
+  checkingAppUpdate: boolean;
+  installingUpdate: boolean;
+  updateProgress: UpdateProgress | null;
+  checkAppUpdate: () => Promise<void>;
+  installAppUpdate: () => Promise<void>;
+  dataRevision: number;
 }
 
 const PooContext = createContext<PooContextValue | null>(null);
 const STALE_REPORT_SECONDS = 30 * 60;
 const ONBOARDING_KEY = 'poo.onboarding.skipped';
+const GUARD_NOTIFICATION_KEYS = [
+  'guardNotifyLowSpaceTitle',
+  'guardNotifyLowSpaceBodyWithSafe',
+  'guardNotifyLowSpaceBodyNoSafe',
+  'guardNotifyFreedTitle',
+  'guardNotifyFreedBody',
+  'guardNotifyFreedEscalation',
+  'guardTrayFree',
+  'guardTrayLow',
+  'guardTrayFallback',
+  'guardTrayShow',
+  'guardTrayScan',
+  'guardTrayQuit',
+] as const;
 
 function onboardingSkipped(): boolean {
   try {
@@ -139,7 +168,7 @@ function markOnboardingSkipped() {
 }
 
 export function PooProvider({ children }: { children: ReactNode }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [status, setStatus] = useState<PooStatus | null>(null);
   const [report, setReport] = useState<Report | null>(null);
   const [reportLoaded, setReportLoaded] = useState(false);
@@ -160,6 +189,11 @@ export function PooProvider({ children }: { children: ReactNode }) {
   const [toast, setToast] = useState<string | null>(null);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
+  const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [dataRevision, setDataRevision] = useState(0);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scanRef = useRef<(full?: boolean) => Promise<void>>(async () => {});
 
@@ -313,6 +347,7 @@ export function PooProvider({ children }: { children: ReactNode }) {
     let stopReport: (() => void) | undefined;
     const reportChanged = api.onReportChanged?.(() => {
       void reloadCachedReport();
+      setDataRevision((value) => value + 1);
     });
     reportChanged
       ?.then((stop) => {
@@ -329,6 +364,37 @@ export function PooProvider({ children }: { children: ReactNode }) {
       stopReport?.();
     };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let stop: (() => void) | undefined;
+    const subscription = api.onUpdateProgress?.((progress) => {
+      if (!cancelled) setUpdateProgress(progress);
+    });
+    subscription
+      ?.then((unlisten) => {
+        if (cancelled) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {
+        // Progress events are best-effort; the install result still reports failures.
+      });
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const strings: Record<string, string> = {};
+    for (const key of GUARD_NOTIFICATION_KEYS) {
+      strings[key] = t(`windows.${key}`);
+    }
+    const pending = api.setNotificationStrings?.(strings);
+    pending?.catch(() => {
+      // Localization is best-effort; the backend falls back to English templates.
+    });
+  }, [locale, t]);
 
   useEffect(
     () => () => {
@@ -739,6 +805,43 @@ export function PooProvider({ children }: { children: ReactNode }) {
     setShowOnboarding(true);
   }, []);
 
+  const checkAppUpdate = useCallback(async () => {
+    if (installingUpdate) return;
+    setCheckingAppUpdate(true);
+    setAppUpdate(null);
+    setUpdateProgress(null);
+    try {
+      setAppUpdate(await api.checkAppUpdate());
+    } catch (e) {
+      setAppUpdate({
+        status: 'error',
+        currentVersion: status?.appVersion ?? '',
+        version: null,
+        notes: null,
+        message: errorText(e),
+      });
+    } finally {
+      setCheckingAppUpdate(false);
+    }
+  }, [installingUpdate, status?.appVersion]);
+
+  const installAppUpdate = useCallback(async () => {
+    if (installingUpdate || !appUpdate || appUpdate.status !== 'available' || !appUpdate.version) {
+      return;
+    }
+    setInstallingUpdate(true);
+    setUpdateProgress(null);
+    try {
+      await api.installAppUpdate();
+    } catch (e) {
+      setInstallingUpdate(false);
+      setAppUpdate((current) =>
+        current ? { ...current, status: 'error', message: errorText(e) } : current,
+      );
+      throw e;
+    }
+  }, [installingUpdate, appUpdate]);
+
   const value = useMemo<PooContextValue>(
     () => ({
       status,
@@ -784,6 +887,13 @@ export function PooProvider({ children }: { children: ReactNode }) {
       finishOnboarding,
       skipOnboarding,
       startOnboarding,
+      appUpdate,
+      checkingAppUpdate,
+      installingUpdate,
+      updateProgress,
+      checkAppUpdate,
+      installAppUpdate,
+      dataRevision,
     }),
     [
       status,
@@ -827,6 +937,13 @@ export function PooProvider({ children }: { children: ReactNode }) {
       finishOnboarding,
       skipOnboarding,
       startOnboarding,
+      appUpdate,
+      checkingAppUpdate,
+      installingUpdate,
+      updateProgress,
+      checkAppUpdate,
+      installAppUpdate,
+      dataRevision,
     ],
   );
 
