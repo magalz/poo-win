@@ -11,19 +11,21 @@ import {
 import { api, errorText, newRunId, toPooError, type PooStatus } from './api';
 import { useI18n } from './i18n/context';
 import {
-  cleanModeFlag,
+  cleanIdsForMode,
   cleanModeFor,
   findItem,
   findPlan,
   isCleanable,
+  modesUpTo,
   parseCleanProgressLine,
   parseCleanResult,
+  parsePlanResult,
   parseReport,
   parseScanProgressLine,
+  planModes,
   type CleanMode,
   type CleanResult,
   type Item,
-  type PlanResult,
   type Report,
   type ScanProgress,
 } from './model';
@@ -40,7 +42,10 @@ export interface CleanRequest {
   count: number;
   items: Item[];
   mode: CleanMode;
+  modes: CleanMode[];
   previewLoading: boolean;
+  previewFailed: boolean;
+  previewError?: string | null;
 }
 
 export interface CleanRunState {
@@ -85,6 +90,7 @@ export interface PooContextValue {
   cleanRequest: CleanRequest | null;
   openPlanClean: (planId: string) => Promise<void>;
   openSelectionClean: () => void;
+  setCleanMode: (mode: CleanMode) => void;
   closeClean: () => void;
   cleanRun: CleanRunState | null;
   startClean: (dryRun: boolean) => Promise<void>;
@@ -115,6 +121,7 @@ export function PooProvider({ children }: { children: ReactNode }) {
   const [cleanRequest, setCleanRequest] = useState<CleanRequest | null>(null);
   const [cleanRun, setCleanRun] = useState<CleanRunState | null>(null);
   const cleanRunRef = useRef<CleanRunState | null>(null);
+  const previewSeq = useRef(0);
   const [lastClean, setLastClean] = useState<CleanResult | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -155,8 +162,9 @@ export function PooProvider({ children }: { children: ReactNode }) {
     setScanning(true);
     setScanProgress(null);
     setScanError(null);
-    const runOnce = async (args: string[]) => {
-      const out = await api.run(args, {
+    const runOnce = async (fullScan: boolean) => {
+      const out = await api.runScan({
+        full: fullScan,
         onStderrLine: (line) => {
           const progress = parseScanProgressLine(line);
           if (progress) setScanProgress(progress);
@@ -168,11 +176,11 @@ export function PooProvider({ children }: { children: ReactNode }) {
     };
     try {
       try {
-        await runOnce(full ? ['scan', '--progress', '--full'] : ['scan', '--progress']);
+        await runOnce(full);
       } catch (e) {
         const failure = toPooError(e);
         if (full && failure.kind === 'usage') {
-          await runOnce(['scan', '--progress']);
+          await runOnce(false);
         } else {
           throw failure;
         }
@@ -306,6 +314,8 @@ export function PooProvider({ children }: { children: ReactNode }) {
     async (planId: string) => {
       const plan = findPlan(report, planId);
       if (!plan) return;
+      const seq = ++previewSeq.current;
+      const mode: CleanMode = 'safe';
       updateCleanRun(null);
       setCleanRequest({
         kind: 'plan',
@@ -315,32 +325,44 @@ export function PooProvider({ children }: { children: ReactNode }) {
         bytes: plan.bytes,
         count: plan.count,
         items: [],
-        mode: 'safe',
+        mode,
+        modes: planModes(planId),
         previewLoading: true,
+        previewFailed: false,
+        previewError: null,
       });
       try {
-        const out = await api.run(['plan', planId]);
-        const result = (out.parsed ?? JSON.parse(out.stdout)) as PlanResult;
-        const items = Array.isArray(result.items) ? result.items : [];
+        const out = await api.runPlanPreview(planId, mode);
+        const result = parsePlanResult(out.parsed ?? JSON.parse(out.stdout));
+        if (seq !== previewSeq.current) return;
         setCleanRequest((current) =>
-          current && current.kind === 'plan' && current.planId === planId
+          current && current.kind === 'plan' && current.planId === planId && current.mode === mode
             ? {
                 ...current,
-                items,
-                bytes: typeof result.bytes === 'number' ? result.bytes : current.bytes,
-                count: typeof result.count === 'number' ? result.count : current.count,
-                mode: cleanModeFor(items),
+                items: result.items,
+                bytes: result.bytes,
+                count: result.count,
                 previewLoading: false,
+                previewFailed: false,
+                previewError: null,
               }
             : current,
         );
       } catch (e) {
+        if (seq !== previewSeq.current) return;
+        const message = errorText(e);
         setCleanRequest((current) =>
           current && current.kind === 'plan' && current.planId === planId
-            ? { ...current, previewLoading: false }
+            ? {
+                ...current,
+                items: [],
+                previewLoading: false,
+                previewFailed: true,
+                previewError: message,
+              }
             : current,
         );
-        setError(errorText(e));
+        setError(message);
       }
     },
     [report, t, updateCleanRun],
@@ -356,14 +378,80 @@ export function PooProvider({ children }: { children: ReactNode }) {
       bytes: selectedItems.reduce((sum, item) => sum + item.total_bytes, 0),
       count: selectedItems.length,
       items: selectedItems,
-      mode: cleanModeFor(selectedItems),
+      mode: 'safe',
+      modes: modesUpTo(cleanModeFor(selectedItems)),
       previewLoading: false,
+      previewFailed: false,
+      previewError: null,
     });
   }, [selectedItems, t, updateCleanRun]);
+
+  const fetchPlanPreview = useCallback(async (planId: string, mode: CleanMode, seq: number) => {
+    try {
+      const out = await api.runPlanPreview(planId, mode);
+      const result = parsePlanResult(out.parsed ?? JSON.parse(out.stdout));
+      if (seq !== previewSeq.current) return;
+      setCleanRequest((current) =>
+        current &&
+        current.kind === 'plan' &&
+        current.planId === planId &&
+        current.mode === mode &&
+        seq === previewSeq.current
+          ? {
+              ...current,
+              items: result.items,
+              bytes: result.bytes,
+              count: result.count,
+              previewLoading: false,
+              previewFailed: false,
+              previewError: null,
+            }
+          : current,
+      );
+    } catch (e) {
+      if (seq !== previewSeq.current) return;
+      const message = errorText(e);
+      setCleanRequest((current) =>
+        current && current.kind === 'plan' && current.planId === planId && seq === previewSeq.current
+          ? {
+              ...current,
+              items: [],
+              previewLoading: false,
+              previewFailed: true,
+              previewError: message,
+            }
+          : current,
+      );
+      setError(message);
+    }
+  }, []);
+
+  const setCleanMode = useCallback(
+    (mode: CleanMode) => {
+      const current = cleanRequest;
+      if (!current || !current.modes.includes(mode) || current.mode === mode) return;
+      if (current.kind === 'plan' && current.planId) {
+        const seq = ++previewSeq.current;
+        setCleanRequest({
+          ...current,
+          mode,
+          items: [],
+          previewLoading: true,
+          previewFailed: false,
+          previewError: null,
+        });
+        void fetchPlanPreview(current.planId, mode, seq);
+      } else {
+        setCleanRequest({ ...current, mode });
+      }
+    },
+    [cleanRequest, fetchPlanPreview],
+  );
 
   const closeClean = useCallback(() => {
     const run = cleanRunRef.current;
     if (run && (run.status === 'running' || run.status === 'canceling')) return;
+    previewSeq.current += 1;
     updateCleanRun(null);
     setCleanRequest(null);
   }, [updateCleanRun]);
@@ -373,16 +461,22 @@ export function PooProvider({ children }: { children: ReactNode }) {
       const request = cleanRequest;
       const currentRun = cleanRunRef.current;
       if (!request) return;
+      if (request.previewLoading || request.previewFailed) return;
       if (currentRun && (currentRun.status === 'running' || currentRun.status === 'canceling')) return;
 
-      let args: string[];
+      let plan: string | undefined;
+      let ids: string[] | undefined;
+      let total: number;
       if (request.kind === 'plan' && request.planId) {
-        args = ['clean', '--plan', request.planId, '--yes', '--progress'];
+        if (request.items.length === 0 || request.count <= 0) return;
+        plan = request.planId;
+        total = request.items.length;
       } else {
-        const flag = cleanModeFlag(request.mode);
-        args = ['clean', ...request.items.map((item) => item.id), '--yes', ...(flag ? [flag] : []), '--progress'];
+        const allowed = cleanIdsForMode(request.items, request.mode);
+        if (allowed.length === 0) return;
+        ids = allowed;
+        total = allowed.length;
       }
-      if (dryRun) args.push('--dry-run');
 
       const runId = newRunId();
       updateCleanRun({
@@ -390,7 +484,7 @@ export function PooProvider({ children }: { children: ReactNode }) {
         dryRun,
         status: 'running',
         done: 0,
-        total: request.count,
+        total,
         freedBytes: 0,
         totalBytes: null,
         current: null,
@@ -419,7 +513,9 @@ export function PooProvider({ children }: { children: ReactNode }) {
         });
         if (!dryRun) {
           setLastClean(result);
-          const cleanedIds = new Set((result.results ?? []).map((r) => r.id));
+          const cleanedIds = new Set(
+            (result.results ?? []).filter((r) => r.status === 'cleaned').map((r) => r.id),
+          );
           if (cleanedIds.size > 0) {
             setSelection((current) => {
               const next = new Set(current);
@@ -433,7 +529,12 @@ export function PooProvider({ children }: { children: ReactNode }) {
       };
 
       try {
-        const out = await api.run(args, {
+        const out = await api.runClean({
+          plan,
+          ids,
+          mode: request.mode,
+          dryRun,
+          trash: false,
           runId,
           onStderrLine: (line) => {
             const progress = parseCleanProgressLine(line);
@@ -464,7 +565,12 @@ export function PooProvider({ children }: { children: ReactNode }) {
           } catch {
             parsed = null;
           }
-          if (parsed && (parsed.results || typeof parsed.cleaned === 'number')) {
+          if (
+            parsed &&
+            (parsed.results !== undefined ||
+              typeof parsed.cleaned === 'number' ||
+              typeof parsed.freed_bytes === 'number')
+          ) {
             await finish(parsed);
             return;
           }
@@ -537,6 +643,7 @@ export function PooProvider({ children }: { children: ReactNode }) {
       cleanRequest,
       openPlanClean,
       openSelectionClean,
+      setCleanMode,
       closeClean,
       cleanRun,
       startClean,
@@ -572,6 +679,7 @@ export function PooProvider({ children }: { children: ReactNode }) {
       cleanRequest,
       openPlanClean,
       openSelectionClean,
+      setCleanMode,
       closeClean,
       cleanRun,
       startClean,

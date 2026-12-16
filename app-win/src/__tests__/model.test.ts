@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import fixture from '../fixtures/report.json';
 import {
+  allowedItemsForMode,
+  cleanIdsForMode,
   cleanModeFor,
   diskBreakdown,
   findItem,
@@ -14,8 +16,11 @@ import {
   notInUseBytes,
   notInUseItems,
   parseCleanProgressLine,
+  parseCleanResult,
+  parsePlanResult,
   parseReport,
   parseScanProgressLine,
+  planModes,
   reportBytesForStatus,
   tierStatus,
   visibleBuckets,
@@ -63,6 +68,44 @@ describe('parseReport', () => {
     expect(() => parseReport({ schema: 2 })).toThrow();
     expect(() => parseReport({ schema: 2, disk: { total: 1, free: 1, used: 0 }, items: {}, buckets: [], plans: [] })).toThrow();
     expect(() => parseReport({ schema: '2', disk: {}, items: [], buckets: [], plans: [] })).toThrow();
+  });
+
+  it('tolerates the overview shape from scan --json without progress', () => {
+    const overview = {
+      disk: { total: 1000, free: 400, used: 600 },
+      scanned_at: 123,
+      scan_age_seconds: 4,
+      total_bytes: 100,
+      report_only_bytes: 0,
+      growth: { day_bytes: 1 },
+      buckets: [{ id: 'build', name: 'Build output', bytes: 100, count: 1, hidden: false, tiers: { cold: 100 }, groups: [] }],
+      plans: [{ id: 'stale', name: 'Not in use', description: '', bytes: 100, count: 1 }],
+      top_items: [
+        {
+          id: 'build:target:atlas-api',
+          name: 'target',
+          path: 'C:\Users\dev\Projects\atlas-api\target',
+          bytes: 100,
+          total_bytes: 100,
+          tier: 'cold',
+          cost: 'rebuild',
+          bucket: 'build',
+          group: 'Rust',
+          reasons: ['built 2w ago'],
+          rule: 'rust-target',
+        },
+      ],
+      warnings: [],
+      roots: ['C:\Users\dev\Projects'],
+    };
+    const report = parseReport(overview);
+    expect(report.schema).toBe(0);
+    expect(report.items).toHaveLength(1);
+    expect(report.items[0].name).toBe('target');
+    expect(report.buckets[0].id).toBe('build');
+    expect(report.plans[0].id).toBe('stale');
+    expect(report.projects).toEqual([]);
+    expect(isCleanable(report.items[0])).toBe(false);
   });
 });
 
@@ -144,6 +187,24 @@ describe('report helpers', () => {
       cleanModeFor([findItem(report, 'other:ledger-data')!, findItem(report, 'build:target:ledger-api')!]),
     ).toBe('dangerous');
   });
+
+  it('filters selectable items by the chosen clean mode and lists the available modes', () => {
+    const warm = findItem(report, 'build:target:ledger-api')!;
+    const danger = findItem(report, 'other:ledger-data')!;
+    const safe = findItem(report, 'junk:logs')!;
+    expect(allowedItemsForMode([safe, warm, danger], 'safe').map((i) => i.id)).toEqual(['junk:logs']);
+    expect(allowedItemsForMode([safe, warm, danger], 'in-use').map((i) => i.id)).toEqual([
+      'junk:logs',
+      'build:target:ledger-api',
+    ]);
+    expect(cleanIdsForMode([safe, warm, danger], 'dangerous')).toEqual([
+      'junk:logs',
+      'build:target:ledger-api',
+      'other:ledger-data',
+    ]);
+    expect(planModes('quick')).toEqual(['safe']);
+    expect(planModes('deep')).toEqual(['safe', 'in-use']);
+  });
 });
 
 describe('diskBreakdown', () => {
@@ -212,6 +273,44 @@ describe('progress line parsing', () => {
     });
     expect(parseCleanProgressLine('{"event":"progress"}')).toBeNull();
     expect(parseCleanProgressLine('x')).toBeNull();
+  });
+});
+
+describe('clean and plan contract edge shapes', () => {
+  it('parses an empty clean result and keeps would-clean items out of failures', () => {
+    expect(parseCleanResult({ freed_bytes: 0, results: [] })).toEqual(
+      expect.objectContaining({ freed_bytes: 0, results: [], cancelled: false, dry_run: false }),
+    );
+    const dry = parseCleanResult({
+      dry_run: true,
+      freed_bytes: 100,
+      cleaned: 1,
+      skipped: 0,
+      failed: 0,
+      results: [{ id: 'a', path: 'C:\a', name: 'a', status: 'would-clean', bytes: 100 }],
+    });
+    expect(dry.dry_run).toBe(true);
+    expect(dry.results?.[0].status).toBe('would-clean');
+    expect(dry.failed).toBe(0);
+    expect(parseCleanResult(null)).toEqual({});
+  });
+
+  it('normalizes plan preview results with missing optional fields', () => {
+    const plan = parsePlanResult({
+      plan: 'stale',
+      name: 'Not in use',
+      description: 'd',
+      bytes: 10,
+      count: 1,
+      items: [{ id: 'a', path: 'C:\a', name: 'a', total_bytes: 10, tier: 'cold' }],
+    });
+    expect(plan.plan).toBe('stale');
+    expect(plan.items).toHaveLength(1);
+    expect(plan.items[0].name).toBe('a');
+    expect(() => parsePlanResult('nope')).toThrow();
+    const empty = parsePlanResult({ plan: 'stale', items: [] });
+    expect(empty.count).toBe(0);
+    expect(empty.items).toEqual([]);
   });
 });
 

@@ -7,7 +7,7 @@ mod paths;
 mod process;
 
 use commands::AppState;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -25,17 +25,20 @@ fn show_main(app: &AppHandle) {
 }
 
 /// Quits, but asks every running clean to stop cooperatively first so the current item
-/// finishes and history stays consistent. The CLI is never killed; if a run outlives the
-/// grace period it keeps running to completion on its own.
+/// finishes and history stays consistent. The CLI is never killed and its stdout/stderr pipes
+/// stay open: the hidden app waits for the active clean to end before exiting.
 fn quit(app: &AppHandle) {
     let inner = app.state::<AppState>().shared();
+    if !commands::begin_quit(&inner) {
+        return;
+    }
     commands::request_cancel_all(&inner);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
     let app = app.clone();
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while commands::active_run_count(&inner) > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        commands::wait_for_no_active_runs(&inner, Duration::from_millis(100), None);
         app.exit(0);
     });
 }
@@ -99,7 +102,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::poo_status,
-            commands::poo_run,
+            commands::run_scan,
+            commands::run_plan_preview,
+            commands::run_clean_confirmed,
             commands::poo_cancel,
             commands::poo_read_report,
             commands::poo_open_path,

@@ -254,7 +254,7 @@ export function Browse() {
                             <span className="row-sub">{rowSubtitle(item, t)}</span>
                           </button>
                           <TierBadge tier={item.tier} />
-                          <span className="row-age">{formatAge(item.last_used ?? null)}</span>
+                          <span className="row-age">{formatAge(item.last_used ?? null, Date.now(), t)}</span>
                           <span className="row-size">{formatBytes(item.total_bytes)}</span>
                         </li>
                       );

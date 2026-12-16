@@ -3,7 +3,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import fixture from '../fixtures/report.json';
 import { parseReport, notInUseItems, type CleanResult } from '../model';
-import type { PooOutput, RunOptions } from '../api';
+import type { PooOutput, RunCleanOptions, RunOptions } from '../api';
 
 vi.mock('../api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api')>();
@@ -12,7 +12,9 @@ vi.mock('../api', async (importOriginal) => {
     api: {
       status: vi.fn(),
       readReport: vi.fn(),
-      run: vi.fn(),
+      runScan: vi.fn(),
+      runPlanPreview: vi.fn(),
+      runClean: vi.fn(),
       cancel: vi.fn(),
       openPath: vi.fn(),
       onScanNow: vi.fn(),
@@ -31,21 +33,14 @@ function cloneFixture(): typeof fixture {
   return JSON.parse(JSON.stringify(fixture)) as typeof fixture;
 }
 
-function defaultRun(args: string[], opts?: RunOptions): Promise<PooOutput> {
-  if (args[0] === 'plan') {
-    const id = args[1];
-    const items = notInUseItems(report);
-    return Promise.resolve({
-      runId: opts?.runId ?? 'run',
-      code: 0,
-      stdout: JSON.stringify({ plan: id, name: 'Not in use', description: '', bytes: 11_720_000_000, count: 5, items }),
-      parsed: { plan: id, name: 'Not in use', description: '', bytes: 11_720_000_000, count: 5, items },
-    });
-  }
-  if (args[0] === 'scan') {
-    return Promise.resolve({ runId: opts?.runId ?? 'run', code: 0, stdout: JSON.stringify(fixture), parsed: fixture });
-  }
-  return Promise.resolve({ runId: opts?.runId ?? 'run', code: 0, stdout: '{}', parsed: {} });
+function planOutput(id: string): PooOutput {
+  const items = notInUseItems(report);
+  const parsed = { plan: id, name: 'Not in use', description: '', bytes: 11_720_000_000, count: 5, items };
+  return { runId: 'plan', code: 0, stdout: JSON.stringify(parsed), parsed };
+}
+
+function defaultPlanPreview(id: string): Promise<PooOutput> {
+  return Promise.resolve(planOutput(id));
 }
 
 beforeEach(() => {
@@ -63,7 +58,11 @@ beforeEach(() => {
   });
   mockedApi.readReport.mockResolvedValue(fixture);
   mockedApi.onScanNow.mockResolvedValue(() => {});
-  mockedApi.run.mockImplementation(defaultRun);
+  mockedApi.runScan.mockImplementation((opts?: RunOptions): Promise<PooOutput> =>
+    Promise.resolve({ runId: opts?.runId ?? 'run', code: 0, stdout: JSON.stringify(fixture), parsed: fixture }),
+  );
+  mockedApi.runPlanPreview.mockImplementation((id: string): Promise<PooOutput> => defaultPlanPreview(id));
+  mockedApi.runClean.mockResolvedValue({ runId: 'clean', code: 0, stdout: '{}', parsed: {} });
   mockedApi.cancel.mockResolvedValue(true);
   mockedApi.openPath.mockResolvedValue(undefined);
 });
@@ -128,23 +127,27 @@ describe('Overview', () => {
     await user.click(screen.getByRole('button', { name: /Clean Not in Use…/ }));
 
     const dialog = await screen.findByRole('dialog', { name: 'Clean Not in use?' });
-    expect(mockedApi.run.mock.calls.some(([args]) => args[0] === 'plan' && args[1] === 'stale')).toBe(true);
+    expect(mockedApi.runPlanPreview).toHaveBeenCalledWith('stale', 'safe');
     await within(dialog).findByText('Rust cache');
     expect(dialog.querySelectorAll('.preview-list li')).toHaveLength(5);
     expect(within(dialog).queryByText('iOS 18.2 runtime')).toBeNull();
 
     await user.click(within(dialog).getByRole('button', { name: 'Dry run' }));
     await waitFor(() => {
-      expect(mockedApi.run).toHaveBeenCalledWith(
-        ['clean', '--plan', 'stale', '--yes', '--progress', '--dry-run'],
-        expect.objectContaining({ runId: expect.any(String) }),
+      expect(mockedApi.runClean).toHaveBeenCalledWith(
+        expect.objectContaining({
+          plan: 'stale',
+          mode: 'safe',
+          dryRun: true,
+          runId: expect.any(String),
+        }),
       );
     });
   });
 
   it('shows a failed plan preview error in the banner', async () => {
     const user = userEvent.setup();
-    mockedApi.run.mockRejectedValue(new PooError({ kind: 'not_found', message: 'no plan `stale`', hint: 'run poo plan' }));
+    mockedApi.runPlanPreview.mockRejectedValue(new PooError({ kind: 'not_found', message: 'no plan `stale`', hint: 'run poo plan' }));
     render(<App initialLocale="en" />);
     await screen.findByRole('heading', { name: 'Overview' });
     await user.click(screen.getByRole('button', { name: /Clean Not in Use…/ }));
@@ -156,15 +159,12 @@ describe('Overview', () => {
   it('streams clean progress, requests cooperative cancel and shows the canceled result', async () => {
     const user = userEvent.setup();
     let resolveClean: ((value: PooOutput) => void) | null = null;
-    let cleanOpts: RunOptions | undefined;
-    mockedApi.run.mockImplementation((args, opts) => {
-      if (args[0] === 'clean') {
-        cleanOpts = opts;
-        return new Promise<PooOutput>((resolve) => {
-          resolveClean = resolve;
-        });
-      }
-      return defaultRun(args, opts);
+    let cleanOpts: RunCleanOptions | undefined;
+    mockedApi.runClean.mockImplementation((opts) => {
+      cleanOpts = opts;
+      return new Promise<PooOutput>((resolve) => {
+        resolveClean = resolve;
+      });
     });
 
     render(<App initialLocale="en" />);
@@ -176,8 +176,9 @@ describe('Overview', () => {
 
     await waitFor(() => expect(cleanOpts).toBeDefined());
     expect(cleanOpts?.runId).toEqual(expect.any(String));
-    const call = mockedApi.run.mock.calls.find(([args]) => args[0] === 'clean')!;
-    expect(call[0]).toEqual(['clean', '--plan', 'stale', '--yes', '--progress']);
+    expect(cleanOpts).toEqual(
+      expect.objectContaining({ plan: 'stale', mode: 'safe', dryRun: false }),
+    );
 
     act(() => {
       cleanOpts?.onStderrLine?.(
@@ -212,6 +213,6 @@ describe('Overview', () => {
     const close = within(dialog).getByRole('button', { name: 'Close' });
     await user.click(close);
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(mockedApi.run.mock.calls.some(([args]) => args[0] === 'scan')).toBe(true);
+    expect(mockedApi.runScan).toHaveBeenCalled();
   });
 });

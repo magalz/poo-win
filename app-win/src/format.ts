@@ -1,7 +1,11 @@
 // Display formatting shared by the views. Byte sizes use decimal units, like the Swift app's
 // ByteCountFormatter (.file) and the CLI.
 
+import { translate } from './i18n';
+
 const UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+export type Translator = (key: string, vars?: Record<string, string | number>) => string;
+const english: Translator = (key, vars) => translate('en', key, vars);
 
 /** "0 KB", "420 MB", "1.2 GB", "28.36 GB": decimal units with at most two decimals. */
 export function formatBytes(bytes: number | null | undefined): string {
@@ -20,17 +24,21 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${rounded} ${UNITS[unit]}`;
 }
 
-/** Abbreviated relative age: "just now", "29m ago", "2w ago", "3mo ago", or "–" when unknown. */
-export function formatAge(lastUsedSeconds: number | null | undefined, nowMs: number = Date.now()): string {
+/** Abbreviated relative age, localized through the `windows.age*` keys, or "–" when unknown. */
+export function formatAge(
+  lastUsedSeconds: number | null | undefined,
+  nowMs: number = Date.now(),
+  t: Translator = english,
+): string {
   if (lastUsedSeconds === null || lastUsedSeconds === undefined || !Number.isFinite(lastUsedSeconds)) return '–';
   const diff = Math.max(0, Math.floor(nowMs / 1000 - lastUsedSeconds));
-  if (diff < 60) return 'just now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86_400) return `${Math.floor(diff / 3600)}h ago`;
-  if (diff < 7 * 86_400) return `${Math.floor(diff / 86_400)}d ago`;
-  if (diff < 30 * 86_400) return `${Math.floor(diff / (7 * 86_400))}w ago`;
-  if (diff < 365 * 86_400) return `${Math.floor(diff / (30 * 86_400))}mo ago`;
-  return `${Math.floor(diff / (365 * 86_400))}y ago`;
+  if (diff < 60) return t('windows.ageJustNow');
+  if (diff < 3600) return t('windows.ageMinutesAgo', { count: Math.floor(diff / 60) });
+  if (diff < 86_400) return t('windows.ageHoursAgo', { count: Math.floor(diff / 3600) });
+  if (diff < 7 * 86_400) return t('windows.ageDaysAgo', { count: Math.floor(diff / 86_400) });
+  if (diff < 30 * 86_400) return t('windows.ageWeeksAgo', { count: Math.floor(diff / (7 * 86_400)) });
+  if (diff < 365 * 86_400) return t('windows.ageMonthsAgo', { count: Math.floor(diff / (30 * 86_400)) });
+  return t('windows.ageYearsAgo', { count: Math.floor(diff / (365 * 86_400)) });
 }
 
 /** Abbreviated duration for scan progress ("340ms", "2.1s", "1m 05s"). */

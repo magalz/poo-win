@@ -1,22 +1,28 @@
-//! Tauri commands. This is the app's whole native surface: run an allowlisted `poo` command,
-//! read the cached report, request cooperative cancel, report status and reveal a folder.
+//! Tauri commands. This is the app's whole native surface: typed scan, plan preview and
+//! confirmed clean commands, cached report reading, cooperative cancel, status and reveal.
 
 use crate::cli::{
-    build_args, find_cli, is_valid_run_id, CliSearch, PooError, PooOutput,
+    clean_args, plan_preview_args, scan_args, validate_run_id, CleanMode, PooError, PooOutput,
 };
 use crate::paths::{config_dir_from, home_dir_from, report_path_from, state_dir_from};
-use crate::process::{cli_version, run_process, RunSpec};
+use crate::process::{cli_version_with_timeout, run_process_with_timeout, RunOutcome, RunSpec};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 pub const EVENT_STDERR: &str = "poo://stderr";
 pub const EVENT_EXIT: &str = "poo://exit";
 
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(60);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CLEAN_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,12 +38,27 @@ struct ExitPayload {
     code: i32,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveRun {
+    path: PathBuf,
+    token: u64,
+}
+
 pub struct Inner {
-    /// Cancel-file path of each running cancelable command, keyed by run id.
-    active: Mutex<HashMap<String, PathBuf>>,
+    /// Cancel-file path of each running clean, keyed by run id, with a generation token.
+    active: Mutex<HashMap<String, ActiveRun>>,
+    cancel_dir: PathBuf,
+    next_token: AtomicU64,
+    quitting: AtomicBool,
     resource_dir: Option<PathBuf>,
     exe_dir: Option<PathBuf>,
     cwd: Option<PathBuf>,
+}
+
+impl Inner {
+    fn cancel_path(&self, run_id: &str) -> PathBuf {
+        self.cancel_dir.join(format!("{run_id}.cancel"))
+    }
 }
 
 pub struct AppState {
@@ -57,6 +78,9 @@ impl AppState {
         Self {
             inner: Arc::new(Inner {
                 active: Mutex::new(HashMap::new()),
+                cancel_dir: std::env::temp_dir().join("poo-app-cancel"),
+                next_token: AtomicU64::new(0),
+                quitting: AtomicBool::new(false),
                 resource_dir,
                 exe_dir,
                 cwd,
@@ -94,38 +118,68 @@ pub fn is_usable_cli(path: &std::path::Path) -> bool {
 /// finally `PATH`. Returns `None` when nothing is found; the caller turns that into a `missing`
 /// error rather than failing at startup.
 pub fn resolve_cli(inner: &Inner) -> Option<PathBuf> {
-    let search = CliSearch {
+    let search = crate::cli::CliSearch {
         poo_bin: env_nonempty("POO_BIN").map(PathBuf::from),
         resource_dir: inner.resource_dir.clone(),
         exe_dir: inner.exe_dir.clone(),
         cwd: inner.cwd.clone(),
         path_env: std::env::var_os("PATH"),
     };
-    find_cli(&search, &|p| is_usable_cli(p))
+    crate::cli::find_cli(&search, &|p| is_usable_cli(p))
 }
 
-fn cancel_path(run_id: &str) -> PathBuf {
-    std::env::temp_dir().join("poo-app-cancel").join(format!("{run_id}.cancel"))
+fn lock_active(inner: &Inner) -> std::sync::MutexGuard<'_, HashMap<String, ActiveRun>> {
+    inner.active.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn prepare_cancel_file(run_id: &str) -> Result<PathBuf, PooError> {
-    let path = cancel_path(run_id);
+/// Removes the active entry and cancel file it owns. The generation token keeps an older
+/// guard from touching a newer run with the same id.
+pub struct CleanRunGuard {
+    inner: Arc<Inner>,
+    run_id: String,
+    token: u64,
+    path: PathBuf,
+}
+
+impl CleanRunGuard {
+    pub fn cancel_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CleanRunGuard {
+    fn drop(&mut self) {
+        let mut active = lock_active(&self.inner);
+        if active.get(&self.run_id).is_some_and(|run| run.token == self.token) {
+            let _ = std::fs::remove_file(&self.path);
+            active.remove(&self.run_id);
+        }
+    }
+}
+
+/// Registers a clean run under the lock, rejecting duplicate ids before touching any file.
+pub fn begin_clean_run(inner: &Arc<Inner>, run_id: &str) -> Result<CleanRunGuard, PooError> {
+    validate_run_id(run_id)?;
+    let mut active = lock_active(inner);
+    if active.contains_key(run_id) {
+        return Err(PooError::new("usage", "A clean with this run id is already active."));
+    }
+    let path = inner.cancel_path(run_id);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             PooError::new("error", format!("Could not prepare cancellation: {e}"))
         })?;
     }
-    let _ = std::fs::remove_file(&path);
-    Ok(path)
-}
-
-fn cleanup_run(inner: &Inner, run_id: &str, cancel: Option<&PathBuf>) {
-    if let Some(cancel) = cancel {
-        if let Ok(mut active) = inner.active.lock() {
-            active.remove(run_id);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(PooError::new("error", format!("Could not prepare cancellation: {e}")));
         }
-        let _ = std::fs::remove_file(cancel);
     }
+    let token = inner.next_token.fetch_add(1, Ordering::Relaxed);
+    active.insert(run_id.to_string(), ActiveRun { path: path.clone(), token });
+    Ok(CleanRunGuard { inner: inner.clone(), run_id: run_id.to_string(), token, path })
 }
 
 fn missing_cli() -> PooError {
@@ -133,71 +187,46 @@ fn missing_cli() -> PooError {
         .with_hint("Reinstall Poo, or set POO_BIN to a poo.exe for development.")
 }
 
-/// Runs an allowlisted `poo` subcommand with `--json` (unless `json` is false or the caller
-/// passed `--text`), streams stderr lines as `poo://stderr` and the exit as `poo://exit`.
-/// Clean commands get a fresh app-managed `POO_CANCEL_FILE` so `poo_cancel` can ask the CLI to
-/// stop between items; the process is never killed.
-#[tauri::command]
-pub async fn poo_run(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    args: Vec<String>,
-    json: Option<bool>,
-    run_id: Option<String>,
-) -> Result<PooOutput, PooError> {
-    let want_json = json.unwrap_or(true);
-    let final_args = build_args(&args, want_json)?;
-    let parse_json = want_json && !final_args.iter().any(|a| a == "--text");
-
-    let run_id = match run_id {
-        Some(id) => {
-            if !is_valid_run_id(&id) {
-                return Err(PooError::new("usage", "Invalid run id."));
-            }
-            id
-        }
-        None => format!("run-{}-{}", std::process::id(), RUN_COUNTER.fetch_add(1, Ordering::Relaxed)),
-    };
-
-    let inner = state.inner.clone();
-    let Some(program) = resolve_cli(&inner) else {
-        return Err(missing_cli());
-    };
-
-    let cancelable = final_args.first().map(String::as_str) == Some("clean");
-    let cancel = if cancelable {
-        let path = prepare_cancel_file(&run_id)?;
-        let mut active = inner.active.lock().map_err(|_| {
-            PooError::new("error", "The app's run table is unavailable.")
-        })?;
-        if active.contains_key(&run_id) {
-            return Err(PooError::new("usage", "A run with this id is already active."));
-        }
-        active.insert(run_id.clone(), path.clone());
-        Some(path)
-    } else {
-        None
-    };
-
-    let mut env = vec![
+fn base_env() -> Vec<(String, String)> {
+    vec![
         ("POO_CLIENT".to_string(), "app".to_string()),
         ("POO_AGENT".to_string(), "0".to_string()),
-    ];
-    if let Some(path) = &cancel {
-        env.push(("POO_CANCEL_FILE".to_string(), path.to_string_lossy().into_owned()));
-    }
+    ]
+}
 
-    let spec = RunSpec { program, args: final_args, env };
+fn resolve_run_id(run_id: Option<String>) -> Result<String, PooError> {
+    match run_id {
+        Some(id) => {
+            validate_run_id(&id)?;
+            Ok(id)
+        }
+        None => Ok(format!(
+            "run-{}-{}",
+            std::process::id(),
+            RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        )),
+    }
+}
+
+async fn execute_cli(
+    app: AppHandle,
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    timeout: Duration,
+    run_id: String,
+    guard: Option<CleanRunGuard>,
+) -> Result<RunOutcome, PooError> {
+    let spec = RunSpec { program, args, env };
     let app_line = app.clone();
     let app_exit = app.clone();
     let rid_line = run_id.clone();
-    let rid_exit = run_id.clone();
-    let task_inner = inner.clone();
-    let task_rid = run_id.clone();
-
-    let joined = tauri::async_runtime::spawn_blocking(move || {
-        let result = run_process(
+    let rid_exit = run_id;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        run_process_with_timeout(
             &spec,
+            Some(timeout),
             move |line| {
                 let _ = app_line.emit(
                     EVENT_STDERR,
@@ -207,43 +236,104 @@ pub async fn poo_run(
             move |code| {
                 let _ = app_exit.emit(EVENT_EXIT, ExitPayload { run_id: rid_exit.clone(), code });
             },
-        );
-        cleanup_run(&task_inner, &task_rid, cancel.as_ref());
-        result
+        )
     })
     .await
-    .map_err(|e| PooError::new("error", format!("The poo command could not be completed: {e}")))?;
+    .map_err(|e| PooError::new("error", format!("The poo command could not be completed: {e}")))?
+}
 
-    let outcome = joined?;
+fn output_from(run_id: String, outcome: RunOutcome) -> Result<PooOutput, PooError> {
     if let Some(failure) = outcome.failure {
         return Err(failure.with_output(outcome.stdout));
     }
-    let parsed = if parse_json {
-        serde_json::from_str::<serde_json::Value>(outcome.stdout.trim()).ok()
-    } else {
-        None
-    };
+    let parsed = serde_json::from_str::<serde_json::Value>(outcome.stdout.trim()).ok();
     Ok(PooOutput { run_id, code: outcome.code, stdout: outcome.stdout, parsed })
 }
 
-/// Creates the cancel file of a running cancelable command. The CLI checks it between items,
-/// finishes the current item, marks the rest canceled and records the outcome in history.
-/// Returns false when no matching run is active.
+/// Runs `poo scan --progress --json` (with `--full` when asked) and streams progress events.
+/// No arbitrary roots or flags are accepted.
+#[tauri::command]
+pub async fn run_scan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    full: Option<bool>,
+    run_id: Option<String>,
+) -> Result<PooOutput, PooError> {
+    let run_id = resolve_run_id(run_id)?;
+    let inner = state.inner.clone();
+    let Some(program) = resolve_cli(&inner) else {
+        return Err(missing_cli());
+    };
+    let args = scan_args(full.unwrap_or(false));
+    let outcome = execute_cli(app, program, args, base_env(), SCAN_TIMEOUT, run_id.clone(), None).await?;
+    output_from(run_id, outcome)
+}
+
+/// Runs `poo plan <plan> [mode flag] --json` for a known plan and typed mode.
+#[tauri::command]
+pub async fn run_plan_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    plan: String,
+    mode: Option<CleanMode>,
+) -> Result<PooOutput, PooError> {
+    let args = plan_preview_args(&plan, mode.unwrap_or(CleanMode::Safe))?;
+    let run_id = resolve_run_id(None)?;
+    let inner = state.inner.clone();
+    let Some(program) = resolve_cli(&inner) else {
+        return Err(missing_cli());
+    };
+    let outcome = execute_cli(app, program, args, base_env(), PREVIEW_TIMEOUT, run_id.clone(), None).await?;
+    output_from(run_id, outcome)
+}
+
+/// Runs a confirmed clean. `--yes` is added only by the Rust builder for real cleans, and the
+/// mode flags only come from the typed `mode`. A cancel file is registered atomically under the
+/// run lock and cleaned up through an RAII guard on every exit path.
+#[tauri::command]
+pub async fn run_clean_confirmed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    plan: Option<String>,
+    ids: Option<Vec<String>>,
+    mode: CleanMode,
+    dry_run: bool,
+    trash: Option<bool>,
+    run_id: Option<String>,
+) -> Result<PooOutput, PooError> {
+    let ids = ids.unwrap_or_default();
+    let args = clean_args(plan.as_deref(), &ids, mode, dry_run, trash.unwrap_or(false))?;
+    let run_id = resolve_run_id(run_id)?;
+    let inner = state.inner.clone();
+    let Some(program) = resolve_cli(&inner) else {
+        return Err(missing_cli());
+    };
+    let guard = begin_clean_run(&inner, &run_id)?;
+    let mut env = base_env();
+    env.push((
+        "POO_CANCEL_FILE".to_string(),
+        guard.cancel_path().to_string_lossy().into_owned(),
+    ));
+    let outcome =
+        execute_cli(app, program, args, env, CLEAN_TIMEOUT, run_id.clone(), Some(guard)).await?;
+    output_from(run_id, outcome)
+}
+
+/// Creates the cancel file of a running clean. The CLI checks it between items, finishes the
+/// current item, marks the rest canceled and records the outcome in history. Returns false when
+/// no matching run is active.
 #[tauri::command]
 pub fn poo_cancel(run_id: String, state: State<'_, AppState>) -> Result<bool, PooError> {
-    if !is_valid_run_id(&run_id) {
-        return Err(PooError::new("usage", "Invalid run id."));
-    }
-    let path = {
-        let active = state.inner.active.lock().map_err(|_| {
-            PooError::new("error", "The app's run table is unavailable.")
-        })?;
-        match active.get(&run_id) {
-            Some(path) => path.clone(),
-            None => return Ok(false),
-        }
+    cancel_run(&state.inner, &run_id)
+}
+
+pub fn cancel_run(inner: &Inner, run_id: &str) -> Result<bool, PooError> {
+    validate_run_id(run_id)?;
+    let active = lock_active(inner);
+    let Some(run) = active.get(run_id) else {
+        return Ok(false);
     };
-    write_cancel_file(&path)
+    write_cancel_file(&run.path)
         .map_err(|e| PooError::new("error", format!("Could not write the cancel file: {e}")))?;
     Ok(true)
 }
@@ -260,23 +350,36 @@ pub fn write_cancel_file(path: &std::path::Path) -> std::io::Result<()> {
 /// Requests cooperative cancellation for every active run. Used by the tray's Quit item so a
 /// clean finishes its current item instead of being killed with the app.
 pub fn request_cancel_all(inner: &Inner) -> usize {
-    let paths: Vec<PathBuf> = inner
-        .active
-        .lock()
-        .map(|active| active.values().cloned().collect())
-        .unwrap_or_default();
+    let active = lock_active(inner);
     let mut written = 0;
-    for path in paths {
-        if write_cancel_file(&path).is_ok() {
+    for run in active.values() {
+        if write_cancel_file(&run.path).is_ok() {
             written += 1;
         }
     }
     written
 }
 
+/// Marks the quit flow as started, so repeated tray clicks do not spawn duplicate waiters.
+pub fn begin_quit(inner: &Inner) -> bool {
+    !inner.quitting.swap(true, Ordering::SeqCst)
+}
+
 /// Whether any cancelable run is still active (used while quitting).
 pub fn active_run_count(inner: &Inner) -> usize {
-    inner.active.lock().map(|active| active.len()).unwrap_or(0)
+    lock_active(inner).len()
+}
+
+/// Waits until no clean run is active, or returns false when `max_wait` elapses.
+pub fn wait_for_no_active_runs(inner: &Inner, poll: Duration, max_wait: Option<Duration>) -> bool {
+    let started = Instant::now();
+    while active_run_count(inner) > 0 {
+        if max_wait.is_some_and(|limit| started.elapsed() >= limit) {
+            return false;
+        }
+        std::thread::sleep(poll);
+    }
+    true
 }
 
 /// Reads the cached `report.json` the CLI wrote, read-only. Returns null when there is no
@@ -310,14 +413,16 @@ pub struct PooStatus {
 }
 
 /// App and CLI versions plus the resolved directories. Never fails when the CLI is missing:
-/// the UI shows what was found and explains how to fix it.
+/// the UI shows what was found and explains how to fix it. The version probe has a timeout so
+/// a hung CLI cannot block the first frame.
 #[tauri::command]
 pub async fn poo_status(state: State<'_, AppState>) -> Result<PooStatus, PooError> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let get = |k: &str| std::env::var_os(k);
         let cli = resolve_cli(&inner);
-        let cli_version = cli.as_deref().and_then(cli_version);
+        let cli_version =
+            cli.as_deref().and_then(|p| cli_version_with_timeout(p, VERSION_TIMEOUT));
         let state_dir = state_dir_from(&get);
         let report_path = state_dir.join("report.json");
         PooStatus {
@@ -336,80 +441,195 @@ pub async fn poo_status(state: State<'_, AppState>) -> Result<PooStatus, PooErro
     .map_err(|e| PooError::new("error", format!("Status could not be read: {e}")))
 }
 
-/// Validates an item path before revealing it in Explorer. Virtual items (`scheme://...`) and
-/// relative paths are refused; the app only ever opens the local filesystem.
-pub fn validate_open_path(path: &str) -> Result<PathBuf, PooError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('\0') {
-        return Err(PooError::new("invalid", "That item has no folder to show."));
-    }
-    let p = PathBuf::from(trimmed);
-    if !p.is_absolute() {
-        return Err(PooError::new("invalid", "That item has no folder to show."));
-    }
-    Ok(p)
+fn invalid_open_path() -> PooError {
+    PooError::new("invalid", "That item has no folder to show.")
 }
 
-/// Strips the verbatim prefix Windows APIs add (`\\?\C:\...`), which Explorer does not accept.
-pub fn strip_verbatim(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        path.to_string()
+/// Validates a local drive absolute path and returns its normalized form: `C:\...`, with a
+/// local `\\?\C:\...` prefix stripped, forward slashes normalized and trailing separators
+/// removed. UNC paths, device paths, other schemes, quotes, control characters, `..`
+/// components and characters outside the local filesystem are refused.
+pub fn validate_open_path(path: &str) -> Result<PathBuf, PooError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.chars().any(|c| c.is_control() || c == '"')
+    {
+        return Err(invalid_open_path());
     }
+    let rest = if let Some(r) = trimmed.strip_prefix(r"\\?\") {
+        if r.len() >= 4 && r[..4].eq_ignore_ascii_case("UNC\\") {
+            return Err(invalid_open_path());
+        }
+        r
+    } else {
+        trimmed
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return Err(invalid_open_path());
+    }
+    let drive = (bytes[0] as char).to_ascii_uppercase();
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest[3..].split(['\\', '/']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(invalid_open_path());
+        }
+        if part.chars().any(|c| {
+            c.is_control() || matches!(c, '"' | '*' | '?' | '<' | '>' | '|' | ':')
+        }) {
+            return Err(invalid_open_path());
+        }
+        parts.push(part);
+    }
+    let mut out = format!("{drive}:\\");
+    out.push_str(&parts.join("\\"));
+    Ok(PathBuf::from(out))
 }
 
 #[cfg(windows)]
-fn reveal_in_explorer(target: &std::path::Path, is_dir: bool) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    let stripped = strip_verbatim(&target.to_string_lossy());
-    let arg = if is_dir {
-        format!("\"{stripped}\"")
-    } else {
-        format!("/select,\"{stripped}\"")
-    };
-    std::process::Command::new("explorer.exe").raw_arg(arg).spawn().map(|_| ())
+mod shell {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[repr(C)]
+    struct ItemIdList {
+        _private: [u8; 0],
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const ItemIdList,
+            cidl: u32,
+            apidl: *const *const ItemIdList,
+            flags: u32,
+        ) -> i32;
+        fn ILCreateFromPathW(path: *const u16) -> *mut ItemIdList;
+        fn ILFree(pidl: *mut ItemIdList);
+        fn ILFindLastID(pidl: *const ItemIdList) -> *const ItemIdList;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const RPC_E_CHANGED_MODE: i32 = -2147417850;
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn open_in_explorer(target: &Path, is_dir: bool) -> Result<(), String> {
+        let init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        let initialized = init >= 0;
+        if init < 0 && init != RPC_E_CHANGED_MODE {
+            return Err(format!("COM initialization failed (0x{:08X})", init as u32));
+        }
+        let result = (|| -> Result<(), String> {
+            let full_w = wide(target);
+            let full = unsafe { ILCreateFromPathW(full_w.as_ptr()) };
+            if full.is_null() {
+                return Err("the path could not be resolved".to_string());
+            }
+            let outcome = unsafe {
+                if is_dir {
+                    let hr = SHOpenFolderAndSelectItems(full, 0, std::ptr::null(), 0);
+                    if hr >= 0 {
+                        Ok(())
+                    } else {
+                        Err(format!("Explorer returned 0x{:08X}", hr as u32))
+                    }
+                } else {
+                    let Some(parent) = target.parent() else {
+                        ILFree(full);
+                        return Err("the item has no parent folder".to_string());
+                    };
+                    let parent_w = wide(parent);
+                    let parent_pidl = ILCreateFromPathW(parent_w.as_ptr());
+                    if parent_pidl.is_null() {
+                        ILFree(full);
+                        return Err("the folder could not be resolved".to_string());
+                    }
+                    let child = ILFindLastID(full);
+                    let children = [child];
+                    let hr = SHOpenFolderAndSelectItems(parent_pidl, 1, children.as_ptr(), 0);
+                    ILFree(parent_pidl);
+                    if hr >= 0 {
+                        Ok(())
+                    } else {
+                        Err(format!("Explorer returned 0x{:08X}", hr as u32))
+                    }
+                }
+            };
+            unsafe { ILFree(full) };
+            outcome
+        })();
+        if initialized {
+            unsafe { CoUninitialize() };
+        }
+        result
+    }
 }
 
 /// Opens Explorer at the item's folder, selecting the item when it is a file. The path must be
-/// absolute and still exist.
+/// a validated local drive path and still exist. Explorer is invoked through the Shell API, so
+/// no path text is ever placed in a command line.
 #[tauri::command]
-pub fn poo_open_path(path: String) -> Result<(), PooError> {
+pub async fn poo_open_path(path: String) -> Result<(), PooError> {
     let target = validate_open_path(&path)?;
-    let meta = std::fs::metadata(&target).map_err(|_| {
-        PooError::new("not_found", "That folder no longer exists.")
-    })?;
-    #[cfg(windows)]
-    {
-        reveal_in_explorer(&target, meta.is_dir()).map_err(|e| {
-            PooError::new("error", format!("Could not open Explorer: {e}"))
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = meta;
-        Err(PooError::new("unsupported", "Opening folders is only implemented on Windows."))
-    }
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), PooError> {
+        let meta = std::fs::metadata(&target)
+            .map_err(|_| PooError::new("not_found", "That folder no longer exists."))?;
+        #[cfg(windows)]
+        {
+            shell::open_in_explorer(&target, meta.is_dir())
+                .map_err(|e| PooError::new("error", format!("Could not open Explorer: {e}")))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = meta;
+            Err(PooError::new("unsupported", "Opening folders is only implemented on Windows."))
+        }
+    })
+    .await
+    .map_err(|e| PooError::new("error", format!("Could not open Explorer: {e}")))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn cancel_path_is_inside_the_app_temp_folder() {
-        let p = cancel_path("abc-123");
-        assert!(p.ends_with("poo-app-cancel/abc-123.cancel") || p.ends_with(r"poo-app-cancel\abc-123.cancel"));
-        assert!(p.starts_with(std::env::temp_dir()));
-    }
-
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("poo-app-test-{}-{}", std::process::id(), tag));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    impl Inner {
+        fn test(cancel_dir: PathBuf) -> Arc<Inner> {
+            Arc::new(Inner {
+                active: Mutex::new(HashMap::new()),
+                cancel_dir,
+                next_token: AtomicU64::new(0),
+                quitting: AtomicBool::new(false),
+                resource_dir: None,
+                exe_dir: None,
+                cwd: None,
+            })
+        }
     }
 
     #[test]
@@ -446,25 +666,203 @@ mod tests {
     }
 
     #[test]
-    fn invalid_open_paths_are_refused() {
-        for bad in ["", "   ", "app://simulator", "https://example.com", "relative\\path", "C:\\bad\0name"] {
+    fn open_paths_accept_local_drive_paths_and_local_verbatim_prefixes() {
+        assert_eq!(
+            validate_open_path(r"C:\Users\me\proj").unwrap(),
+            PathBuf::from(r"C:\Users\me\proj")
+        );
+        assert_eq!(
+            validate_open_path(r"\\?\C:\Users\me\proj").unwrap(),
+            PathBuf::from(r"C:\Users\me\proj")
+        );
+        assert_eq!(
+            validate_open_path(r"c:/Users/me/My Folder").unwrap(),
+            PathBuf::from(r"C:\Users\me\My Folder")
+        );
+        assert_eq!(validate_open_path(r"C:\Users\me\a&b(1)%20").unwrap(), PathBuf::from(r"C:\Users\me\a&b(1)%20"));
+        assert_eq!(validate_open_path(r"C:\Users\me\proj\").unwrap(), PathBuf::from(r"C:\Users\me\proj"));
+        assert_eq!(validate_open_path(r"C:\").unwrap(), PathBuf::from(r"C:\"));
+    }
+
+    #[test]
+    fn open_paths_reject_unc_device_relative_quotes_controls_and_traversal() {
+        let cases = [
+            "",
+            "   ",
+            "app://simulator",
+            "https://example.com",
+            "relative\\path",
+            "C:relative",
+            r"\rooted",
+            r"\\server\share\dir",
+            r"//server/share/dir",
+            r"\\?\UNC\server\share\dir",
+            r"\\?\Volume{1234}\dir",
+            r"\\.\PhysicalDrive0",
+            r"\\.\C:\Users",
+            r"C:\Users\me\proj\..\secret",
+            r"C:\Users\me\a\..\b",
+            "C:\\Users\\me\\a\"b",
+            "C:\\bad\0name",
+            "C:\\bad\nname",
+            "C:\\bad\tname",
+            "C:\\bad*name",
+            "C:\\bad?name",
+            "C:\\bad<name",
+            "C:\\bad|name",
+            "C:\\bad:stream",
+        ];
+        for bad in cases {
             let err = validate_open_path(bad).unwrap_err();
             assert_eq!(err.kind, "invalid", "path {bad:?}");
         }
+        assert_eq!(validate_open_path("app://simulator").unwrap_err().kind, "invalid");
     }
 
-    #[cfg(windows)]
     #[test]
-    fn strip_verbatim_handles_drive_and_unc_paths() {
-        assert_eq!(strip_verbatim(r"\\?\C:\Users\me\proj"), r"C:\Users\me\proj");
-        assert_eq!(strip_verbatim(r"\\?\UNC\server\share\dir"), r"\\server\share\dir");
-        assert_eq!(strip_verbatim(r"C:\Users\me\proj"), r"C:\Users\me\proj");
+    fn duplicate_clean_run_is_rejected_without_touching_the_cancel_marker() {
+        let dir = temp_test_dir("duplicate");
+        let inner = Inner::test(dir.clone());
+        let guard = begin_clean_run(&inner, "run-1").unwrap();
+        assert_eq!(active_run_count(&inner), 1);
+        assert!(!guard.cancel_path().exists());
+        assert!(cancel_run(&inner, "run-1").unwrap());
+        assert!(guard.cancel_path().exists());
+
+        let err = begin_clean_run(&inner, "run-1").err().unwrap();
+        assert_eq!(err.kind, "usage");
+        assert!(guard.cancel_path().exists(), "duplicate start must not delete the pending cancel marker");
+        assert_eq!(active_run_count(&inner), 1);
+
+        drop(guard);
+        assert_eq!(active_run_count(&inner), 0);
+        assert!(!inner.cancel_path("run-1").exists());
+        assert_eq!(cancel_run(&inner, "run-1").unwrap(), false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn absolute_windows_paths_are_accepted() {
-        assert_eq!(validate_open_path(r"C:\Users\me\proj").unwrap(), PathBuf::from(r"C:\Users\me\proj"));
-        assert_eq!(validate_open_path(r"\\?\C:\Users\me\proj").unwrap(), PathBuf::from(r"\\?\C:\Users\me\proj"));
+    fn old_guard_cleanup_does_not_remove_a_newer_runs_cancel_file() {
+        let dir = temp_test_dir("token");
+        let inner = Inner::test(dir.clone());
+        let old = begin_clean_run(&inner, "run-2").unwrap();
+        inner.active.lock().unwrap().remove("run-2");
+        let new = begin_clean_run(&inner, "run-2").unwrap();
+        assert!(cancel_run(&inner, "run-2").unwrap());
+        assert!(new.cancel_path().exists());
+        drop(old);
+        assert!(new.cancel_path().exists(), "old cleanup must leave the new run's marker alone");
+        assert_eq!(active_run_count(&inner), 1);
+        drop(new);
+        assert!(!inner.cancel_path("run-2").exists());
+        assert_eq!(active_run_count(&inner), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_duplicate_starts_create_exactly_one_active_run() {
+        let dir = temp_test_dir("concurrent");
+        let inner = Inner::test(dir.clone());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let inner = inner.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                begin_clean_run(&inner, "same-run")
+            }));
+        }
+        let mut ok = 0;
+        let mut errors = 0;
+        let mut guard = None;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(g) => {
+                    ok += 1;
+                    guard = Some(g);
+                }
+                Err(e) => {
+                    assert_eq!(e.kind, "usage");
+                    errors += 1;
+                }
+            }
+        }
+        assert_eq!(ok, 1);
+        assert_eq!(errors, 7);
+        assert_eq!(active_run_count(&inner), 1);
+        assert!(!inner.cancel_path("same-run").exists());
+        drop(guard);
+        assert_eq!(active_run_count(&inner), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panic_drops_the_guard_and_clears_the_active_run() {
+        let dir = temp_test_dir("panic");
+        let inner = Inner::test(dir.clone());
+        let inner_p = inner.clone();
+        let joined = std::thread::spawn(move || {
+            let _guard = begin_clean_run(&inner_p, "panic-run").unwrap();
+            panic!("simulated panic while a clean is active");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert_eq!(active_run_count(&inner), 0);
+        assert!(!inner.cancel_path("panic-run").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_cancel_and_cleanup_leave_no_orphan_marker() {
+        let dir = temp_test_dir("cancel-race");
+        let inner = Inner::test(dir.clone());
+        for i in 0..40 {
+            let id = format!("race-{i}");
+            let guard = begin_clean_run(&inner, &id).unwrap();
+            let cancel_inner = inner.clone();
+            let cancel_id = id.clone();
+            let canceller = std::thread::spawn(move || {
+                let _ = cancel_run(&cancel_inner, &cancel_id);
+            });
+            drop(guard);
+            canceller.join().unwrap();
+            assert!(!inner.cancel_path(&id).exists(), "orphan cancel marker for {id}");
+            assert_eq!(active_run_count(&inner), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quit_waiter_waits_for_the_active_run_to_finish() {
+        let dir = temp_test_dir("quit");
+        let inner = Inner::test(dir.clone());
+        let guard = begin_clean_run(&inner, "quit-run").unwrap();
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(guard);
+        });
+        assert!(wait_for_no_active_runs(&inner, Duration::from_millis(5), Some(Duration::from_secs(2))));
+        assert_eq!(active_run_count(&inner), 0);
+        finisher.join().unwrap();
+        assert!(wait_for_no_active_runs(&inner, Duration::from_millis(1), Some(Duration::from_millis(1))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn begin_quit_is_idempotent_and_cancel_all_writes_each_marker() {
+        let dir = temp_test_dir("quitflag");
+        let inner = Inner::test(dir.clone());
+        let a = begin_clean_run(&inner, "a").unwrap();
+        let b = begin_clean_run(&inner, "b").unwrap();
+        assert_eq!(request_cancel_all(&inner), 2);
+        assert!(a.cancel_path().exists());
+        assert!(b.cancel_path().exists());
+        assert!(begin_quit(&inner));
+        assert!(!begin_quit(&inner));
+        drop(a);
+        drop(b);
+        assert_eq!(active_run_count(&inner), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

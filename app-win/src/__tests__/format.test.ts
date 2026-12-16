@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { baseName, countLabel, formatAge, formatBytes, formatDuration, tildePath } from '../format';
+import { translate } from '../i18n';
 
 describe('formatBytes', () => {
   it('uses decimal units with at most two decimals', () => {
@@ -36,6 +37,15 @@ describe('formatAge', () => {
 
   it('treats future timestamps as just now', () => {
     expect(formatAge(now / 1000 + 500, now)).toBe('just now');
+  });
+
+  it('uses the active locale catalog when a translator is passed', () => {
+    const pt = (key: string, vars?: Record<string, string | number>) => translate('pt-BR', key, vars);
+    expect(formatAge(now / 1000 - 10, now, pt)).toBe('agora mesmo');
+    expect(formatAge(now / 1000 - 4 * 3600, now, pt)).toBe('há 4h');
+    expect(formatAge(now / 1000 - 400 * 86_400, now, pt)).toBe('há 1a');
+    const de = (key: string, vars?: Record<string, string | number>) => translate('de', key, vars);
+    expect(formatAge(now / 1000 - 29 * 60, now, de)).toBe('29m ago');
   });
 });
 

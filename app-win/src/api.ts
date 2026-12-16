@@ -3,6 +3,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { CleanMode } from './model';
 
 export const EVENTS = {
   stderr: 'poo://stderr',
@@ -52,9 +53,18 @@ export interface PooOutput {
 
 export interface RunOptions {
   runId?: string;
-  json?: boolean;
   onStderrLine?: (line: string) => void;
   onExit?: (code: number) => void;
+}
+
+export type RunScanOptions = RunOptions & { full?: boolean };
+
+export interface RunCleanOptions extends RunOptions {
+  plan?: string;
+  ids?: string[];
+  mode: CleanMode;
+  dryRun: boolean;
+  trash?: boolean;
 }
 
 export function toPooError(error: unknown): PooError {
@@ -92,6 +102,48 @@ async function listenFor<T>(event: string, handler: (payload: T) => void): Promi
   return listen<T>(event, (e) => handler(e.payload));
 }
 
+async function invokeWithEvents(
+  command: string,
+  payload: Record<string, unknown>,
+  opts: RunOptions,
+): Promise<PooOutput> {
+  if (!inTauri()) {
+    throw new PooError({ kind: 'missing', message: 'The Poo desktop shell is not available in a browser.' });
+  }
+  const runId = opts.runId ?? newRunId();
+  const unlisteners: UnlistenFn[] = [];
+  const release = () => {
+    for (const unlisten of unlisteners.splice(0)) {
+      try {
+        unlisten();
+      } catch {
+        // Listener already detached.
+      }
+    }
+  };
+  try {
+    if (opts.onStderrLine) {
+      unlisteners.push(
+        await listenFor<{ runId: string; line: string }>(EVENTS.stderr, (event) => {
+          if (event.runId === runId) opts.onStderrLine?.(event.line);
+        }),
+      );
+    }
+    if (opts.onExit) {
+      unlisteners.push(
+        await listenFor<{ runId: string; code: number }>(EVENTS.exit, (event) => {
+          if (event.runId === runId) opts.onExit?.(event.code);
+        }),
+      );
+    }
+    return await invoke<PooOutput>(command, { ...payload, runId });
+  } catch (error) {
+    throw toPooError(error);
+  } finally {
+    release();
+  }
+}
+
 export const api = {
   async status(): Promise<PooStatus> {
     return invoke<PooStatus>('poo_status');
@@ -103,50 +155,41 @@ export const api = {
   },
 
   /**
-   * Runs an allowlisted poo subcommand. Stderr lines arrive through `onStderrLine` (filtered by
-   * run id) and the process exit through `onExit`. Rejections are always `PooError`.
+   * Runs `poo scan --progress --json` (with `--full` when asked). The shell builds argv; the
+   * renderer cannot pass roots or arbitrary flags.
    */
-  async run(args: string[], opts: RunOptions = {}): Promise<PooOutput> {
+  async runScan(opts: RunScanOptions = {}): Promise<PooOutput> {
+    return invokeWithEvents('run_scan', { full: opts.full ?? false }, opts);
+  },
+
+  /** Previews a known plan id in the typed clean mode (`poo plan <id> [mode] --json`). */
+  async runPlanPreview(plan: string, mode: CleanMode = 'safe'): Promise<PooOutput> {
     if (!inTauri()) {
       throw new PooError({ kind: 'missing', message: 'The Poo desktop shell is not available in a browser.' });
     }
-    const runId = opts.runId ?? newRunId();
-    const unlisteners: UnlistenFn[] = [];
-    const release = () => {
-      for (const unlisten of unlisteners.splice(0)) {
-        try {
-          unlisten();
-        } catch {
-          // Listener already detached.
-        }
-      }
-    };
     try {
-      if (opts.onStderrLine) {
-        unlisteners.push(
-          await listenFor<{ runId: string; line: string }>(EVENTS.stderr, (payload) => {
-            if (payload.runId === runId) opts.onStderrLine?.(payload.line);
-          }),
-        );
-      }
-      if (opts.onExit) {
-        unlisteners.push(
-          await listenFor<{ runId: string; code: number }>(EVENTS.exit, (payload) => {
-            if (payload.runId === runId) opts.onExit?.(payload.code);
-          }),
-        );
-      }
-      const out = await invoke<PooOutput>('poo_run', {
-        args,
-        json: opts.json ?? true,
-        runId,
-      });
-      return out;
+      return await invoke<PooOutput>('run_plan_preview', { plan, mode });
     } catch (error) {
       throw toPooError(error);
-    } finally {
-      release();
     }
+  },
+
+  /**
+   * Runs a confirmed clean or dry run. The shell builds argv, adds `--yes` only for real cleans
+   * and maps the typed mode to its flag. Stderr lines arrive through `onStderrLine`.
+   */
+  async runClean(opts: RunCleanOptions): Promise<PooOutput> {
+    return invokeWithEvents(
+      'run_clean_confirmed',
+      {
+        plan: opts.plan ?? null,
+        ids: opts.ids ?? null,
+        mode: opts.mode,
+        dryRun: opts.dryRun,
+        trash: opts.trash ?? false,
+      },
+      opts,
+    );
   },
 
   /** Creates the cancel file of a running clean. Returns false when that run already finished. */

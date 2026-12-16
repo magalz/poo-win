@@ -1,25 +1,41 @@
-//! Allowlisted CLI command surface, binary discovery and the stderr protocol.
+//! Typed CLI command builders, binary discovery and the stderr protocol.
 //!
-//! Every filesystem mutation stays in `poo.exe`; the app validates the arguments, spawns the
-//! binary directly (never a shell) and turns its stderr JSON lines into structured failures.
+//! Every filesystem mutation stays in `poo.exe`; the app constructs argv itself from typed
+//! requests, spawns the binary directly (never a shell) and turns its stderr JSON lines into
+//! structured failures.
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-/// Subcommands the app may invoke. `update` is excluded on purpose (the bundled CLI refuses
-/// self-update; the signed app installer is the only update path), as are the interactive
-/// `ui`, the long-running `watch` and the stdio `mcp` server.
-pub const ALLOWED_SUBCOMMANDS: &[&str] = &[
-    "ask", "backups", "buckets", "catalog", "clean", "config", "doctor", "growth", "history",
-    "ls", "mods", "overview", "plan", "projects", "prompt", "roots", "rules", "scan", "schedule",
-    "setup", "show", "worktrees",
-];
+/// Plans the app may preview and clean.
+pub const KNOWN_PLANS: &[&str] = &["quick", "stale", "deep", "emergency"];
 
-const MAX_ARGS: usize = 128;
-const MAX_ARG_LEN: usize = 4096;
+const MAX_PLAN_LEN: usize = 64;
+const MAX_ID_LEN: usize = 256;
+const MAX_CLEAN_IDS: usize = 1000;
 const MAX_PLAIN_LINES: usize = 6;
 const MAX_RUN_ID_LEN: usize = 64;
+
+/// The clean mode selected by the user in the confirmation dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanMode {
+    Safe,
+    InUse,
+    Dangerous,
+}
+
+impl CleanMode {
+    pub fn flag(self) -> Option<&'static str> {
+        match self {
+            CleanMode::Safe => None,
+            CleanMode::InUse => Some("--include-in-use"),
+            CleanMode::Dangerous => Some("--dangerously-include-protected"),
+        }
+    }
+}
 
 /// A failure in the shape of the CLI's stderr `{"error": {...}}` object (and of the Swift app's
 /// `PooCLI.Failure`).
@@ -63,40 +79,112 @@ pub struct PooOutput {
     pub parsed: Option<serde_json::Value>,
 }
 
-/// Validates the caller-provided arguments. The first argument must be an allowlisted
-/// subcommand; every argument is bounded and free of control characters. The binary is spawned
-/// directly, so there is no shell interpolation to escape.
-pub fn validate_args(args: &[String]) -> Result<(), PooError> {
-    let Some(first) = args.first() else {
-        return Err(PooError::new("usage", "No poo command was given."));
-    };
-    if !ALLOWED_SUBCOMMANDS.contains(&first.as_str()) {
-        return Err(PooError::new("usage", format!("`poo {first}` is not available from the app.")));
+fn safe_token(token: &str, max_len: usize) -> bool {
+    !token.is_empty()
+        && token.len() <= max_len
+        && !token.starts_with('-')
+        && token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+}
+
+/// Validates a plan id against the known plans and the safe-token grammar.
+pub fn validate_plan(plan: &str) -> Result<(), PooError> {
+    if !safe_token(plan, MAX_PLAN_LEN) {
+        return Err(PooError::new("usage", "Invalid cleanup plan."));
     }
-    if args.len() > MAX_ARGS {
-        return Err(PooError::new("usage", "Too many arguments for a poo command."));
-    }
-    for arg in args {
-        if arg.len() > MAX_ARG_LEN {
-            return Err(PooError::new("usage", "A poo argument is too long."));
-        }
-        if arg.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
-            return Err(PooError::new("usage", "A poo argument contains a control character."));
-        }
+    if !KNOWN_PLANS.contains(&plan) {
+        return Err(PooError::new("usage", format!("`{plan}` is not a plan the app can clean.")));
     }
     Ok(())
 }
 
-/// Validates `args` and appends `--json` unless the caller asked for text output or already
-/// chose a format (`--json` / `--text`).
-pub fn build_args(args: &[String], json: bool) -> Result<Vec<String>, PooError> {
-    validate_args(args)?;
-    let mut out = args.to_vec();
-    let has_format = out.iter().any(|a| a == "--json" || a == "--text");
-    if json && !has_format {
-        out.push("--json".to_string());
+/// Validates an item id against the safe-token grammar and length bounds.
+pub fn validate_item_id(id: &str) -> Result<(), PooError> {
+    if !safe_token(id, MAX_ID_LEN) {
+        return Err(PooError::new("usage", "Invalid item id."));
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Validates a caller-supplied run id before it is used in events or cancel-file names.
+pub fn validate_run_id(run_id: &str) -> Result<(), PooError> {
+    if is_valid_run_id(run_id) {
+        Ok(())
+    } else {
+        Err(PooError::new("usage", "Invalid run id."))
+    }
+}
+
+/// `poo scan --progress --json [--full]`.
+pub fn scan_args(full: bool) -> Vec<String> {
+    let mut args = vec!["scan".to_string(), "--progress".to_string()];
+    if full {
+        args.push("--full".to_string());
+    }
+    args.push("--json".to_string());
+    args
+}
+
+/// `poo plan <plan> [mode flag] --json`.
+pub fn plan_preview_args(plan: &str, mode: CleanMode) -> Result<Vec<String>, PooError> {
+    validate_plan(plan)?;
+    let mut args = vec!["plan".to_string(), plan.to_string()];
+    if let Some(flag) = mode.flag() {
+        args.push(flag.to_string());
+    }
+    args.push("--json".to_string());
+    Ok(args)
+}
+
+/// Builds a `clean` invocation. `--yes` is added only for real cleans and mode flags only come
+/// from the typed mode; ids are validated safe tokens, never flags.
+pub fn clean_args(
+    plan: Option<&str>,
+    ids: &[String],
+    mode: CleanMode,
+    dry_run: bool,
+    trash: bool,
+) -> Result<Vec<String>, PooError> {
+    let mut args = vec!["clean".to_string()];
+    match (plan, ids.is_empty()) {
+        (Some(_), false) => {
+            return Err(PooError::new("usage", "Pass either a plan or item ids, not both."));
+        }
+        (None, true) => {
+            return Err(PooError::new("usage", "Pass a plan or item ids to clean."));
+        }
+        (Some(plan), true) => {
+            validate_plan(plan)?;
+            args.push("--plan".to_string());
+            args.push(plan.to_string());
+        }
+        (None, false) => {
+            if ids.len() > MAX_CLEAN_IDS {
+                return Err(PooError::new("usage", "Too many items for one clean."));
+            }
+            let mut seen = HashSet::new();
+            for id in ids {
+                validate_item_id(id)?;
+                if !seen.insert(id.as_str()) {
+                    return Err(PooError::new("usage", "Duplicate item id."));
+                }
+                args.push(id.clone());
+            }
+        }
+    }
+    if let Some(flag) = mode.flag() {
+        args.push(flag.to_string());
+    }
+    if trash {
+        args.push("--trash".to_string());
+    }
+    args.push("--progress".to_string());
+    args.push("--json".to_string());
+    if dry_run {
+        args.push("--dry-run".to_string());
+    } else {
+        args.push("--yes".to_string());
+    }
+    Ok(args)
 }
 
 /// Whether a run id is safe to use in a cancel-file name.
@@ -293,43 +381,134 @@ mod tests {
     }
 
     #[test]
-    fn accepts_allowlisted_subcommands_and_appends_json() {
-        assert_eq!(build_args(&args(&["scan", "--progress"]), true).unwrap(), args(&["scan", "--progress", "--json"]));
-        assert_eq!(build_args(&args(&["clean", "--plan", "stale", "--yes"]), true).unwrap(), args(&["clean", "--plan", "stale", "--yes", "--json"]));
+    fn scan_args_always_include_progress_and_json() {
+        assert_eq!(scan_args(false), args(&["scan", "--progress", "--json"]));
+        assert_eq!(scan_args(true), args(&["scan", "--progress", "--full", "--json"]));
     }
 
     #[test]
-    fn does_not_duplicate_an_explicit_format() {
-        assert_eq!(build_args(&args(&["ls", "--json"]), true).unwrap(), args(&["ls", "--json"]));
-        assert_eq!(build_args(&args(&["overview", "--text"]), true).unwrap(), args(&["overview", "--text"]));
-        assert_eq!(build_args(&args(&["overview"]), false).unwrap(), args(&["overview"]));
+    fn plan_preview_args_accept_known_plans_and_typed_modes() {
+        assert_eq!(plan_preview_args("stale", CleanMode::Safe).unwrap(), args(&["plan", "stale", "--json"]));
+        assert_eq!(
+            plan_preview_args("deep", CleanMode::InUse).unwrap(),
+            args(&["plan", "deep", "--include-in-use", "--json"])
+        );
+        assert_eq!(
+            plan_preview_args("stale", CleanMode::Dangerous).unwrap(),
+            args(&["plan", "stale", "--dangerously-include-protected", "--json"])
+        );
     }
 
     #[test]
-    fn rejects_unknown_or_dangerous_subcommands() {
-        for bad in ["update", "ui", "watch", "mcp", "hint", "free", "Cmd", ""] {
-            let err = validate_args(&args(&[bad])).unwrap_err();
-            assert_eq!(err.kind, "usage", "subcommand {bad:?}");
+    fn plan_preview_args_reject_unknown_or_unsafe_plans() {
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            "stale --root C:\\",
+            "--root",
+            "update",
+            "mod-plan",
+            "quick\n",
+            long.as_str(),
+            "Stale",
+            "../stale",
+            "stale;clean",
+        ] {
+            let err = plan_preview_args(bad, CleanMode::Safe).unwrap_err();
+            assert_eq!(err.kind, "usage", "plan {bad:?}");
         }
-        assert_eq!(validate_args(&[]).unwrap_err().kind, "usage");
     }
 
     #[test]
-    fn rejects_control_characters_and_oversized_arguments() {
-        assert_eq!(validate_args(&args(&["scan", "--root", "a\nb"])).unwrap_err().kind, "usage");
-        assert_eq!(validate_args(&args(&["show", "a\0b"])).unwrap_err().kind, "usage");
-        let long = "x".repeat(MAX_ARG_LEN + 1);
-        assert_eq!(validate_args(&args(&["show", &long])).unwrap_err().kind, "usage");
+    fn clean_args_plan_adds_yes_only_for_real_cleans() {
+        assert_eq!(
+            clean_args(Some("stale"), &[], CleanMode::Safe, false, false).unwrap(),
+            args(&["clean", "--plan", "stale", "--progress", "--json", "--yes"])
+        );
+        assert_eq!(
+            clean_args(Some("deep"), &[], CleanMode::InUse, true, false).unwrap(),
+            args(&["clean", "--plan", "deep", "--include-in-use", "--progress", "--json", "--dry-run"])
+        );
+        assert_eq!(
+            clean_args(Some("stale"), &[], CleanMode::Dangerous, false, true).unwrap(),
+            args(&[
+                "clean",
+                "--plan",
+                "stale",
+                "--dangerously-include-protected",
+                "--trash",
+                "--progress",
+                "--json",
+                "--yes"
+            ])
+        );
+    }
+
+    #[test]
+    fn clean_args_ids_are_validated_tokens_and_never_flags() {
+        let ids = args(&["build:target:atlas-api", "caches:cargo:registry"]);
+        assert_eq!(
+            clean_args(None, &ids, CleanMode::InUse, false, false).unwrap(),
+            args(&[
+                "clean",
+                "build:target:atlas-api",
+                "caches:cargo:registry",
+                "--include-in-use",
+                "--progress",
+                "--json",
+                "--yes"
+            ])
+        );
+        let long = "x".repeat(257);
+        for bad in [
+            "--yes",
+            "-x",
+            "--root",
+            "C:\\",
+            "a b",
+            "a\"b",
+            "a/b",
+            "a\nb",
+            "a\0b",
+            "",
+            long.as_str(),
+        ] {
+            let err = clean_args(None, &[bad.to_string()], CleanMode::Safe, false, false).unwrap_err();
+            assert_eq!(err.kind, "usage", "id {bad:?}");
+        }
+        let too_many: Vec<String> = (0..1001).map(|i| format!("item-{i}")).collect();
+        assert_eq!(
+            clean_args(None, &too_many, CleanMode::Safe, false, false).unwrap_err().kind,
+            "usage"
+        );
+        let dup = args(&["a", "a"]);
+        assert_eq!(clean_args(None, &dup, CleanMode::Safe, false, false).unwrap_err().kind, "usage");
+    }
+
+    #[test]
+    fn clean_args_require_exactly_one_target() {
+        assert_eq!(clean_args(None, &[], CleanMode::Safe, false, false).unwrap_err().kind, "usage");
+        let ids = args(&["a"]);
+        assert_eq!(
+            clean_args(Some("stale"), &ids, CleanMode::Safe, false, false).unwrap_err().kind,
+            "usage"
+        );
+        assert_eq!(
+            clean_args(Some("not-a-plan"), &[], CleanMode::Safe, false, false).unwrap_err().kind,
+            "usage"
+        );
     }
 
     #[test]
     fn run_ids_are_restricted_to_safe_file_name_characters() {
         assert!(is_valid_run_id("3f2a9c1e-8b7d-4c2a-9f11-2b3c4d5e6f70"));
         assert!(is_valid_run_id("run_1"));
+        assert!(validate_run_id("run_1").is_ok());
         assert!(!is_valid_run_id(""));
         assert!(!is_valid_run_id("../escape"));
         assert!(!is_valid_run_id("a b"));
         assert!(!is_valid_run_id(&"x".repeat(65)));
+        assert_eq!(validate_run_id("../escape").unwrap_err().kind, "usage");
     }
 
     #[test]

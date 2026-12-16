@@ -11,7 +11,6 @@ fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
     let sidecar: PathBuf = Path::new(&manifest_dir).join("resources").join("bin").join("poo.exe");
     println!("cargo:rerun-if-changed=resources/bin/poo.exe");
-    println!("cargo:rerun-if-env-changed=POO_SIDECAR_ALLOW_PLACEHOLDER");
 
     let usable = match std::fs::read(&sidecar) {
         Ok(bytes) => !bytes.is_empty() && !bytes.starts_with(PLACEHOLDER),
@@ -19,8 +18,7 @@ fn main() {
     };
     if !usable {
         let profile = std::env::var("PROFILE").unwrap_or_default();
-        let allow_placeholder =
-            profile == "debug" || std::env::var_os("POO_SIDECAR_ALLOW_PLACEHOLDER").is_some();
+        let allow_placeholder = profile == "debug";
         if !allow_placeholder {
             panic!(
                 "The bundled sidecar {} is missing or is a placeholder. Copy the release poo.exe \

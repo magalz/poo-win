@@ -41,7 +41,7 @@ export function Header() {
       parts.push(countLabel(t, report.items.length));
     }
     if (scanning) parts.push(t('windows.scanning'));
-    else parts.push(t('windows.updatedAgo', { age: formatAge(report.scanned_at, now) }));
+    else parts.push(t('windows.updatedAgo', { age: formatAge(report.scanned_at, now, t) }));
   } else if (scanning) {
     parts.push(t('windows.scanning'));
   }

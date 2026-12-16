@@ -1,48 +1,131 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n/context';
 import { countLabel, formatBytes } from '../format';
+import { allowedItemsForMode, type CleanMode } from '../model';
 import { usePoo } from '../store';
 import { TierBadge } from './TierBadge';
 
+const MODE_LABEL: Record<CleanMode, string> = {
+  safe: 'windows.cleanModeSafe',
+  'in-use': 'windows.cleanModeInUse',
+  dangerous: 'windows.cleanModeDangerous',
+};
+
+const MODE_HELP: Record<CleanMode, string> = {
+  safe: 'windows.cleanModeSafeHelp',
+  'in-use': 'windows.cleanModeInUseHelp',
+  dangerous: 'windows.cleanModeDangerousHelp',
+};
+
+const FOCUSABLE =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function CleanDialog() {
   const { t } = useI18n();
-  const { cleanRequest: request, cleanRun: run, closeClean, startClean, cancelClean } = usePoo();
+  const { cleanRequest: request, cleanRun: run, closeClean, startClean, cancelClean, setCleanMode } = usePoo();
   const confirmRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
+  const [dangerAck, setDangerAck] = useState(false);
+  const open = request !== null;
   const running = run !== null && (run.status === 'running' || run.status === 'canceling');
 
+  const requestMode = request?.mode;
+  const requestPlanId = request?.planId;
+  const requestKind = request?.kind;
+
   useEffect(() => {
-    if (!request) return;
+    setDangerAck(false);
+  }, [requestMode, requestPlanId, requestKind]);
+
+  useEffect(() => {
+    if (!open) return;
+    previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const node = dialogRef.current;
+    node?.focus();
+    return () => {
+      const previous = previousFocus.current;
+      previousFocus.current = null;
+      previous?.focus?.();
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !running) {
         event.preventDefault();
         closeClean();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const node = dialogRef.current;
+      if (!node) return;
+      const focusable = [...node.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+        (el) => el.tabIndex >= 0 && !el.hasAttribute('hidden'),
+      );
+      if (focusable.length === 0) {
+        event.preventDefault();
+        node.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!node.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [request, running, closeClean]);
+  }, [open, running, closeClean]);
 
   useEffect(() => {
-    if (!request) return;
-    if (run === null) {
-      const target = dialogRef.current?.querySelector<HTMLButtonElement>('[data-autofocus="true"]');
-      target?.focus();
-    }
-  }, [request, run]);
+    if (!open || run !== null) return;
+    const target = dialogRef.current?.querySelector<HTMLButtonElement>('[data-autofocus="true"]');
+    if (target && !target.disabled) target.focus();
+  }, [open, run, requestMode, request?.previewLoading, request?.previewFailed]);
 
   if (!request) return null;
 
   const title = request.kind === 'plan' ? t('windows.cleanDialogTitle', { name: request.name }) : t('windows.cleanSelectedTitle');
   const items = request.items;
+  const isSelection = request.kind === 'selection';
+  const allowedItems = isSelection ? allowedItemsForMode(items, request.mode) : items;
+  const allowedIds = new Set(allowedItems.map((item) => item.id));
+  const allowedBytes = allowedItems.reduce((sum, item) => sum + item.total_bytes, 0);
   const previewBusy = request.previewLoading;
-  const nothingToDo = !previewBusy && request.kind === 'plan' && request.count === 0;
+  const previewFailed = request.previewFailed;
+  const nothingToDo =
+    !previewBusy &&
+    !previewFailed &&
+    (isSelection ? allowedItems.length === 0 : request.count <= 0 || items.length === 0);
+  const canAct =
+    !previewBusy &&
+    !previewFailed &&
+    allowedItems.length > 0 &&
+    (isSelection || request.count > 0);
+  const dangerLocked = request.mode === 'dangerous' && !dangerAck;
+  const cleanDisabled = !canAct || dangerLocked;
+  const dryRunDisabled = !canAct;
+
   const result = run?.result;
   const freed = result?.freed_bytes ?? run?.freedBytes ?? 0;
-  const failedResults = (result?.results ?? []).filter((r) => r.status !== 'cleaned' && r.status !== 'skipped');
+  const failedResults = (result?.results ?? []).filter((r) => r.status === 'failed');
+  const failedCount = result?.failed ?? failedResults.length;
   const succeededCount = result?.cleaned ?? run?.done ?? 0;
+  const dryRunCount = result?.cleaned ?? result?.results?.length ?? request.count;
   const remainingItems = run?.canceled
-    ? request.items.filter((item) => !(result?.results ?? []).some((entry) => entry.id === item.id))
+    ? allowedItems.filter((item) => !(result?.results ?? []).some((entry) => entry.id === item.id))
     : [];
 
   return (
@@ -54,6 +137,7 @@ export function CleanDialog() {
         aria-modal="true"
         aria-labelledby="clean-dialog-title"
         aria-describedby="clean-dialog-body"
+        tabIndex={-1}
       >
         <div className="dialog-head">
           <h2 id="clean-dialog-title" className="dialog-title">
@@ -154,7 +238,7 @@ export function CleanDialog() {
                   ) : run.dryRun ? (
                     <p>
                       {t('windows.cleanDryRunResult', {
-                        count: result?.results?.length ?? request.count,
+                        count: dryRunCount,
                         bytes: formatBytes(freed),
                       })}
                     </p>
@@ -164,7 +248,7 @@ export function CleanDialog() {
                         bytes: formatBytes(freed),
                         cleaned: succeededCount,
                         skipped: result?.skipped ?? 0,
-                        failed: result?.failed ?? 0,
+                        failed: failedCount,
                       })}
                     </p>
                   )}
@@ -200,28 +284,107 @@ export function CleanDialog() {
                   })}
                 </p>
               )}
-              {request.mode !== 'safe' && <p className="dialog-warning">{t('windows.cleanDialogDeep')}</p>}
+              <p className="dialog-warning">{t('windows.permanentDelete')}</p>
+
+              {request.modes.length > 1 && (
+                <section className="dialog-modes" aria-label={t('windows.cleanModeLabel')}>
+                  <h3 className="dialog-preview-title">{t('windows.cleanModeLabel')}</h3>
+                  <div role="radiogroup" aria-label={t('windows.cleanModeLabel')} className="mode-options">
+                    {request.modes.map((mode) => (
+                      <label key={mode} className="mode-option">
+                        <input
+                          type="radio"
+                          name="clean-mode"
+                          value={mode}
+                          checked={request.mode === mode}
+                          onChange={() => setCleanMode(mode)}
+                        />
+                        <span>{t(MODE_LABEL[mode])}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="dialog-note">{t(MODE_HELP[request.mode])}</p>
+                  {request.mode === 'dangerous' && (
+                    <label className="danger-ack">
+                      <input
+                        type="checkbox"
+                        checked={dangerAck}
+                        onChange={(event) => setDangerAck(event.target.checked)}
+                      />
+                      <span>{t('windows.cleanDangerAck')}</span>
+                    </label>
+                  )}
+                </section>
+              )}
+              {request.modes.length === 1 && request.mode === 'safe' && (
+                <p className="dialog-note">{t(MODE_HELP.safe)}</p>
+              )}
 
               <section className="dialog-preview" aria-label={t('windows.itemsWillClean')}>
-                <h3 className="dialog-preview-title">
-                  {t('windows.itemsWillClean')}
-                  {items.length > 0 && <span className="dialog-preview-count">{countLabel(t, items.length)}</span>}
-                </h3>
+                <div className="dialog-preview-head">
+                  <h3 className="dialog-preview-title">
+                    {t('windows.itemsWillClean')}
+                    {items.length > 0 && <span className="dialog-preview-count">{countLabel(t, items.length)}</span>}
+                  </h3>
+                  {allowedItems.length > 0 && (
+                    <span className="dialog-allowed">
+                      {isSelection
+                        ? t('windows.cleanDialogAllowed', {
+                            allowed: allowedItems.length,
+                            total: items.length,
+                            bytes: formatBytes(allowedBytes),
+                          })
+                        : formatBytes(allowedBytes)}
+                    </span>
+                  )}
+                </div>
                 {previewBusy ? (
                   <p className="dialog-note">{t('windows.previewLoading')}</p>
+                ) : previewFailed ? (
+                  <p className="dialog-error">
+                    {request.previewError ?? t('windows.previewFailed')}
+                  </p>
                 ) : items.length === 0 ? (
                   <p className="dialog-note">{nothingToDo ? t('windows.nothingToClean') : t('windows.previewEmpty')}</p>
                 ) : (
                   <ul className="preview-list">
-                    {items.slice(0, 60).map((item) => (
-                      <li key={item.id}>
-                        <span className="preview-name" title={item.path}>
-                          {item.name}
-                        </span>
-                        <TierBadge tier={item.tier} />
-                        <span className="preview-size">{formatBytes(item.total_bytes)}</span>
-                      </li>
-                    ))}
+                    {items.slice(0, 60).map((item) => {
+                      const blocked = isSelection && !allowedIds.has(item.id);
+                      const risks = item.risks ?? [];
+                      const safeguards = item.safeguards ?? [];
+                      return (
+                        <li key={item.id} className={`preview-item${blocked ? ' blocked' : ''}`}>
+                          <div className="preview-item-head">
+                            <span className="preview-name" title={item.path}>
+                              {item.name}
+                            </span>
+                            <TierBadge tier={item.tier} />
+                            <span className="preview-size">{formatBytes(item.total_bytes)}</span>
+                          </div>
+                          {(risks.length > 0 || safeguards.length > 0 || blocked) && (
+                            <div className="preview-item-notes">
+                              {blocked && <p className="preview-skipped">{t('windows.cleanDialogSkipped')}</p>}
+                              {risks.length > 0 && (
+                                <ul className="preview-risk-list" aria-label={t('windows.cleanDialogRisks')}>
+                                  {risks.map((risk) => (
+                                    <li key={risk.tag} className="preview-risk" data-level={risk.level}>
+                                      {risk.message}
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                              {safeguards.length > 0 && (
+                                <ul className="preview-safeguard-list" aria-label={t('windows.cleanDialogSafeguards')}>
+                                  {safeguards.map((safeguard) => (
+                                    <li key={safeguard}>{safeguard}</li>
+                                  ))}
+                                </ul>
+                              )}
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
                 {items.length > 60 && <p className="dialog-note">{`… +${items.length - 60}`}</p>}
@@ -237,7 +400,7 @@ export function CleanDialog() {
                 type="button"
                 className="secondary-button"
                 onClick={() => void startClean(true)}
-                disabled={previewBusy || nothingToDo}
+                disabled={dryRunDisabled}
               >
                 {t('windows.dryRun')}
               </button>
@@ -246,7 +409,7 @@ export function CleanDialog() {
                 type="button"
                 className="primary-button"
                 onClick={() => void startClean(false)}
-                disabled={previewBusy || nothingToDo}
+                disabled={cleanDisabled}
                 data-autofocus="true"
               >
                 {t('windows.cleanConfirm')}

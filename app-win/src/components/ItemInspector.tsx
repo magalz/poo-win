@@ -72,7 +72,7 @@ export function ItemInspector({ item }: { item: Item }) {
         <dt>{t('Files')}</dt>
         <dd>{item.files.toLocaleString(locale)}</dd>
         <dt>{t('Used')}</dt>
-        <dd>{formatAge(item.last_used ?? null)}</dd>
+        <dd>{formatAge(item.last_used ?? null, Date.now(), t)}</dd>
         {item.project && (
           <>
             <dt>{t('Project')}</dt>

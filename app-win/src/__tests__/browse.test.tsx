@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import fixture from '../fixtures/report.json';
 import { browseItems, DEFAULT_BROWSE_FILTER } from '../browse';
 import { parseReport } from '../model';
-import type { PooOutput, RunOptions } from '../api';
+import type { PooOutput } from '../api';
 
 vi.mock('../api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api')>();
@@ -13,7 +13,9 @@ vi.mock('../api', async (importOriginal) => {
     api: {
       status: vi.fn(),
       readReport: vi.fn(),
-      run: vi.fn(),
+      runScan: vi.fn(),
+      runPlanPreview: vi.fn(),
+      runClean: vi.fn(),
       cancel: vi.fn(),
       openPath: vi.fn(),
       onScanNow: vi.fn(),
@@ -43,9 +45,11 @@ beforeEach(() => {
   });
   mockedApi.readReport.mockResolvedValue(fixture);
   mockedApi.onScanNow.mockResolvedValue(() => {});
-  mockedApi.run.mockImplementation((_args: string[], opts?: RunOptions): Promise<PooOutput> =>
+  mockedApi.runScan.mockImplementation((opts?: { runId?: string }): Promise<PooOutput> =>
     Promise.resolve({ runId: opts?.runId ?? 'run', code: 0, stdout: JSON.stringify(fixture), parsed: fixture }),
   );
+  mockedApi.runPlanPreview.mockResolvedValue({ runId: 'plan', code: 0, stdout: '{}', parsed: {} });
+  mockedApi.runClean.mockResolvedValue({ runId: 'clean', code: 0, stdout: '{}', parsed: {} });
   mockedApi.cancel.mockResolvedValue(true);
   mockedApi.openPath.mockResolvedValue(undefined);
 });

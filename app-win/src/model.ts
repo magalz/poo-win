@@ -320,17 +320,24 @@ function normalizePlan(raw: unknown): PlanSummary {
 /**
  * Parses a report from the CLI or the cached `report.json`. Additive fields are kept, optional
  * arrays default to empty and a non-report value throws rather than rendering an empty report.
+ * The overview shape (`poo scan --json` without `--progress`) has `top_items` instead of
+ * `items` and no `schema`; it is accepted as a partial report whose compact items are not
+ * cleanable, so a CLI that omits the full report still renders instead of failing.
  */
 export function parseReport(value: unknown): Report {
   if (!isRecord(value)) throw new Error('The cached report is not a JSON object.');
-  if (typeof value.schema !== 'number') throw new Error('The cached report has no schema version.');
+  if ('schema' in value && typeof value.schema !== 'number') {
+    throw new Error('The cached report has no schema version.');
+  }
   if (!isRecord(value.disk)) throw new Error('The cached report has no disk information.');
-  if (!Array.isArray(value.items)) throw new Error('The cached report has no item list.');
+  const hasItems = Array.isArray(value.items);
+  const hasOverviewItems = !hasItems && Array.isArray(value.top_items);
+  if (!hasItems && !hasOverviewItems) throw new Error('The cached report has no item list.');
   if (!Array.isArray(value.buckets)) throw new Error('The cached report has no buckets.');
   if (!Array.isArray(value.plans)) throw new Error('The cached report has no plans.');
   const disk = value.disk;
   return {
-    schema: value.schema,
+    schema: typeof value.schema === 'number' ? value.schema : 0,
     version: str(value.version),
     scanned_at: num(value.scanned_at),
     duration_ms: num(value.duration_ms),
@@ -344,7 +351,7 @@ export function parseReport(value: unknown): Report {
     buckets: arr<unknown>(value.buckets).map(normalizeBucket),
     plans: arr<unknown>(value.plans).map(normalizePlan),
     projects: arr<Project>(value.projects).filter(isRecord),
-    items: arr<unknown>(value.items).map(normalizeItem),
+    items: arr<unknown>(hasItems ? value.items : value.top_items).map(normalizeItem),
     warnings: arr<string>(value.warnings).filter((w) => typeof w === 'string'),
     detected: arr<string>(value.detected),
     rule_hits: isRecord(value.rule_hits) ? (value.rule_hits as Record<string, [number, number]>) : undefined,
@@ -452,6 +459,32 @@ export function cleanModeFlag(mode: CleanMode): string | null {
   if (mode === 'in-use') return '--include-in-use';
   if (mode === 'dangerous') return '--dangerously-include-protected';
   return null;
+}
+
+/** The clean modes a user may pick, from safe up to the highest mode the items need. */
+export function modesUpTo(mode: CleanMode): CleanMode[] {
+  const all: CleanMode[] = ['safe', 'in-use', 'dangerous'];
+  return all.filter((m) => CLEAN_MODE_RANK[m] <= CLEAN_MODE_RANK[mode]);
+}
+
+/** Plan ids the app may preview; deep and emergency can include items in use. */
+export function planModes(planId: string): CleanMode[] {
+  if (planId === 'deep' || planId === 'emergency') return modesUpTo('in-use');
+  return ['safe'];
+}
+
+/** Items whose risks are all accepted by `mode`; the rest stay skipped in this mode. */
+export function allowedItemsForMode(items: Item[], mode: CleanMode): Item[] {
+  return items.filter((item) =>
+    (item.risks ?? []).every((risk) => {
+      const needed = normalizeRiskLevel(risk.level);
+      return needed === null || CLEAN_MODE_RANK[needed] <= CLEAN_MODE_RANK[mode];
+    }),
+  );
+}
+
+export function cleanIdsForMode(items: Item[], mode: CleanMode): string[] {
+  return allowedItemsForMode(items, mode).map((item) => item.id);
 }
 
 export type DiskSegmentKind = 'notInUse' | 'inUse' | 'checkKept' | 'other' | 'free';
@@ -631,7 +664,48 @@ export function parseCleanProgressLine(line: string): CleanProgressEvent | null 
   }
 }
 
+function optNum(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** Tolerates the minimal `{ freed_bytes: 0, results: [] }` shape and missing optional fields. */
 export function parseCleanResult(value: unknown): CleanResult {
   if (!isRecord(value)) return {};
-  return value as CleanResult;
+  const rawResults = Array.isArray(value.results) ? value.results : [];
+  const results: CleanItemResult[] = rawResults.filter(isRecord).map((raw) => ({
+    id: str(raw.id),
+    path: str(raw.path),
+    name: str(raw.name),
+    status: str(raw.status),
+    bytes: num(raw.bytes),
+    reason: typeof raw.reason === 'string' ? raw.reason : null,
+    warnings: arr<string>(raw.warnings).filter((w) => typeof w === 'string'),
+    notes: arr<string>(raw.notes).filter((n) => typeof n === 'string'),
+  }));
+  return {
+    ...(value as unknown as CleanResult),
+    dry_run: value.dry_run === true,
+    freed_bytes: num(value.freed_bytes),
+    cleaned: optNum(value.cleaned),
+    skipped: optNum(value.skipped),
+    failed: optNum(value.failed),
+    results,
+    cancelled: value.cancelled === true,
+    snapshot_note: typeof value.snapshot_note === 'string' ? value.snapshot_note : null,
+  };
+}
+
+/** Normalizes a `poo plan <id> --json` preview result. */
+export function parsePlanResult(value: unknown): PlanResult {
+  if (!isRecord(value)) throw new Error('The plan preview is not a JSON object.');
+  const items = arr<unknown>(value.items).map(normalizeItem);
+  return {
+    plan: str(value.plan),
+    name: str(value.name),
+    description: str(value.description),
+    bytes: num(value.bytes, items.reduce((sum, item) => sum + item.total_bytes, 0)),
+    count: typeof value.count === 'number' && Number.isFinite(value.count) ? value.count : items.length,
+    target_bytes: typeof value.target_bytes === 'number' ? value.target_bytes : undefined,
+    items,
+  };
 }

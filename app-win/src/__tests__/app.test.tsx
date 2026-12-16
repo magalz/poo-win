@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import fixture from '../fixtures/report.json';
-import type { PooOutput, RunOptions } from '../api';
+import type { PooOutput, RunScanOptions } from '../api';
 
 vi.mock('../api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api')>();
@@ -11,7 +11,9 @@ vi.mock('../api', async (importOriginal) => {
     api: {
       status: vi.fn(),
       readReport: vi.fn(),
-      run: vi.fn(),
+      runScan: vi.fn(),
+      runPlanPreview: vi.fn(),
+      runClean: vi.fn(),
       cancel: vi.fn(),
       openPath: vi.fn(),
       onScanNow: vi.fn(),
@@ -48,9 +50,11 @@ beforeEach(() => {
   });
   mockedApi.readReport.mockResolvedValue(fixture);
   mockedApi.onScanNow.mockResolvedValue(() => {});
-  mockedApi.run.mockImplementation((_args: string[], opts?: RunOptions) =>
+  mockedApi.runScan.mockImplementation((opts?: RunScanOptions) =>
     Promise.resolve(scanOutput(fixture, opts?.runId ?? 'run')),
   );
+  mockedApi.runPlanPreview.mockResolvedValue({ runId: 'plan', code: 0, stdout: '{}', parsed: {} });
+  mockedApi.runClean.mockResolvedValue({ runId: 'clean', code: 0, stdout: '{}', parsed: {} });
   mockedApi.cancel.mockResolvedValue(true);
   mockedApi.openPath.mockResolvedValue(undefined);
 });
@@ -61,15 +65,15 @@ describe('app shell', () => {
     await screen.findByRole('heading', { name: 'Overview', level: 1 });
     expect(await screen.findByText('58.08 GB free of 523.24 GB')).toBeTruthy();
     expect(mockedApi.readReport).toHaveBeenCalledTimes(1);
-    expect(mockedApi.run).not.toHaveBeenCalled();
+    expect(mockedApi.runScan).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Overview' }).getAttribute('aria-current')).toBe('page');
   });
 
   it('refreshes from a scan and shows live progress from stderr lines', async () => {
     const user = userEvent.setup();
     let resolveScan: ((value: PooOutput) => void) | null = null;
-    let scanOpts: RunOptions | undefined;
-    mockedApi.run.mockImplementation((_args: string[], opts?: RunOptions) => {
+    let scanOpts: RunScanOptions | undefined;
+    mockedApi.runScan.mockImplementation((opts?: RunScanOptions) => {
       scanOpts = opts;
       return new Promise<PooOutput>((resolve) => {
         resolveScan = resolve;
@@ -82,7 +86,7 @@ describe('app shell', () => {
     expect(scanButton.disabled).toBe(false);
     await user.click(scanButton);
     await waitFor(() => expect(scanOpts).toBeDefined());
-    expect(mockedApi.run).toHaveBeenCalledWith(['scan', '--progress'], expect.objectContaining({ onStderrLine: expect.any(Function) }));
+    expect(mockedApi.runScan).toHaveBeenCalledWith(expect.objectContaining({ full: false, onStderrLine: expect.any(Function) }));
 
     expect(screen.getByRole('button', { name: 'Scanning…' })).toBeTruthy();
 
@@ -114,7 +118,7 @@ describe('app shell', () => {
 
   it('shows a failed scan with its hint and dismisses it', async () => {
     const user = userEvent.setup();
-    mockedApi.run.mockRejectedValue(
+    mockedApi.runScan.mockRejectedValue(
       new PooError({ kind: 'error', message: 'Scan could not read the disk', hint: 'Check your roots with poo roots' }),
     );
     render(<App initialLocale="en" />);
@@ -133,7 +137,7 @@ describe('app shell', () => {
   it('starts a scan automatically when there is no cached report', async () => {
     let resolveScan: ((value: PooOutput) => void) | null = null;
     mockedApi.readReport.mockResolvedValue(null);
-    mockedApi.run.mockImplementation(() => {
+    mockedApi.runScan.mockImplementation(() => {
       return new Promise<PooOutput>((resolve) => {
         resolveScan = resolve;
       });
@@ -141,7 +145,7 @@ describe('app shell', () => {
     render(<App initialLocale="en" />);
     expect(await screen.findByRole('heading', { name: 'No scan yet' })).toBeTruthy();
     expect(screen.getByText(/Poo looks through your dev folders/)).toBeTruthy();
-    expect(mockedApi.run).toHaveBeenCalledWith(['scan', '--progress'], expect.anything());
+    expect(mockedApi.runScan).toHaveBeenCalledWith(expect.objectContaining({ full: false }));
     const busy = screen.getAllByRole('button', { name: 'Scanning…' }) as HTMLButtonElement[];
     expect(busy.every((button) => button.disabled)).toBe(true);
 
@@ -169,7 +173,7 @@ describe('app shell', () => {
     expect(await screen.findByRole('heading', { name: 'The poo command-line tool was not found' })).toBeTruthy();
     expect(screen.getByText(/Reinstall Poo, or set POO_BIN/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Scan now' })).toBeNull();
-    expect(mockedApi.run).not.toHaveBeenCalled();
+    expect(mockedApi.runScan).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole('button', { name: /Settings/ }));
     expect(await screen.findByText('Not found')).toBeTruthy();

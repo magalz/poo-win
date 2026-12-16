@@ -2,8 +2,8 @@
 
 The Windows 11 desktop app: **Tauri 2 (Rust shell) + React + TypeScript + Vite + pnpm**, per
 ADR-010. It is a CLI-only client (ADR-008): the React UI never deletes anything itself, it spawns
-the allowlisted `poo.exe` through a narrow set of Tauri commands, streams stderr progress and
-reads the cached `report.json` read-only.
+the bundled `poo.exe` through typed Tauri commands that build argv in Rust, streams stderr
+progress and reads the cached `report.json` read-only.
 
 This is the Phase 4 base slice: shell window + tray, CLI runner with cooperative cancel, cached
 report loading, Overview and Browse, the i18n groundwork, tests and a per-user NSIS installer.
@@ -56,10 +56,11 @@ app-win/
     src/
       main.rs                      windows entry point (no console in release)
       lib.rs                       Tauri builder, tray, hide-on-close, quit flow
-      cli.rs                       command allowlist, arg validation, CLI discovery, error/stderr parsing
+      cli.rs                       typed argv builders, validation, CLI discovery, error/stderr parsing
       paths.rs                     state/config/home dir rules mirroring the CLI's Windows logic
       process.rs                   direct spawn, CREATE_NO_WINDOW, stderr line streaming, stdout capture
-      commands.rs                  poo_status, poo_run, poo_cancel, poo_read_report, poo_open_path
+      commands.rs                  poo_status, run_scan, run_plan_preview, run_clean_confirmed,
+                                   poo_cancel, poo_read_report, poo_open_path
 ```
 
 ## CLI binary resolution
@@ -75,7 +76,7 @@ is not the build-time placeholder marker):
 6. `PATH` entries: `poo.exe`, `poo`
 
 If nothing is found the app does not fail to start: `poo_status` returns `cliFound: false` and
-`poo_run` rejects with `{ kind: "missing", message, hint }`, which the UI shows instead of the
+`run_scan` rejects with `{ kind: "missing", message, hint }`, which the UI shows instead of the
 Overview.
 
 ### Sidecar in development and releases
@@ -84,7 +85,9 @@ Overview.
 build time that the resource exists. `build.rs` writes a tiny `POO_SIDECAR_PLACEHOLDER` marker to
 `src-tauri/resources/bin/poo.exe` **only for debug builds** when no real CLI is present, so
 `cargo build`, `cargo test` and `pnpm tauri dev` work without it. `resolve_cli` rejects the
-placeholder and falls through to `POO_BIN` / `target/debug/poo.exe` / `PATH`.
+placeholder and falls through to `POO_BIN` / `target/debug/poo.exe` / `PATH`. There is no build
+environment escape hatch: release builds always fail when the sidecar is missing or still the
+placeholder.
 
 Release builds (`cargo build --release` / `pnpm tauri build`) **fail in `build.rs`** if the sidecar
 is missing or still the placeholder. Before a release build:
@@ -113,22 +116,33 @@ The Tauri updater must replace the app and `bin\poo.exe` together; a standalone 
 ## Native command surface
 
 All commands are implemented in Rust; no shell, fs or dialog plugin is enabled. The capability
-`capabilities/default.json` grants only `core:event:default`, `core:window:default` and
-`core:tray:default` to the `main` window.
+`capabilities/default.json` grants only `core:event:allow-listen` and `core:event:allow-unlisten`
+to the `main` window. Tray and window behaviour is Rust-side; the renderer cannot call shell, fs,
+window, tray or menu APIs. The production CSP is `default-src 'self'; script-src 'self';
+style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost`
+(`devCsp` adds the Vite websocket origin for `pnpm tauri dev`).
 
 | Command | Behaviour |
 | --- | --- |
 | `poo_status()` | `cliFound`, `cliPath`, `cliVersion`, `appVersion`, config/state/report/home dirs, platform. Never fails when the CLI is missing. |
-| `poo_run(args, json?, runId?)` | Validates `args` against the allowlist, appends `--json` unless `json: false` or `--text` is given, spawns directly with `POO_CLIENT=app`, `POO_AGENT=0`, null stdin and `CREATE_NO_WINDOW`. Emits `poo://stderr` `{runId, line}` per stderr line and `poo://exit` `{runId, code}`. Resolves with `{runId, code, stdout, parsed}`; rejects with `PooError {kind, message?, hint?, output?}` mirroring `PooCLI.Failure` (stdout is attached as `output` so `partial` clean results survive). |
+| `run_scan(full?, runId?)` | Builds `poo scan --progress --json [--full]` in Rust. No roots or extra flags are accepted. Spawns directly with `POO_CLIENT=app`, `POO_AGENT=0`, null stdin and `CREATE_NO_WINDOW`. Emits `poo://stderr` `{runId, line}` and `poo://exit` `{runId, code}`; resolves with `{runId, code, stdout, parsed}`. |
+| `run_plan_preview(plan, mode?)` | Builds `poo plan <known-plan> [mode flag] --json`. Plan ids are restricted to `quick`, `stale`, `deep`, `emergency`; `mode` is the typed `safe | in-use | dangerous` enum. |
+| `run_clean_confirmed(plan?, ids?, mode, dryRun, trash?, runId?)` | Builds `poo clean --plan <known-plan> ...` or `poo clean <ids...> ...` plus `--progress --json`. `--yes` is added inside Rust only for real cleans (`dryRun: false`); `--dry-run` is added for previews. Mode flags come only from the typed `mode` (`--include-in-use` / `--dangerously-include-protected`); `--trash` only when requested. Item ids must match `^[A-Za-z0-9._:-]+$` (no leading `-`), be at most 256 characters, at most 1000 per clean and unique. Pass exactly one of `plan` or `ids`. Rejects with `PooError {kind, message?, hint?, output?}`; stdout is attached as `output` so `partial` clean results survive. |
 | `poo_cancel(runId)` | Writes the cancel file of a running `clean`; returns `false` if that run already finished. |
 | `poo_read_report()` | Reads `<state dir>/report.json` (or `null` when absent) read-only; never writes. |
-| `poo_open_path(path)` | Validates an absolute local path and reveals it in Explorer (`/select,` for a file); rejects `scheme://` virtual items and relative paths. |
+| `poo_open_path(path)` | Accepts only local drive absolute paths (`C:\...`); a local `\\?\C:\...` prefix is stripped, `/` is normalized, and trailing separators are removed. Rejects UNC/device paths (`\\server\...`, `\\?\UNC\...`, `\\.\...`), other schemes, quotes, control characters, `..` components, wildcards, `:` beyond the drive and invalid filename characters. Reveals through the Shell API (`SHOpenFolderAndSelectItems`), never by passing path text to Explorer's command line. |
 
-Allowed subcommands: `ask, backups, buckets, catalog, clean, config, doctor, growth, history, ls,
-mods, overview, plan, projects, prompt, roots, rules, scan, schedule, setup, show, worktrees`.
-`update` (the bundled CLI must not self-update; ADR-008), `ui`, `watch`, `mcp`, `hint` and `free`
-are refused. Arguments are bounded, free of control characters, and spawned without a shell, so
-there is no interpolation. Unknown/oversized arguments fail with `kind: "usage"`.
+There is no generic `poo_run` or free-form argument command. Only the typed scan, plan preview and
+confirmed clean builders exist; config/roots/schedule/rules/buckets/mods/backups/ask/setup/update
+and `--root`, `--cancel-file`, `--text` or caller-supplied `--json` are unreachable from the
+renderer. Every builder appends `--json` itself and spawns without a shell.
+
+### Timeouts
+
+`poo --version` is bounded to 5 seconds, plan previews to 60 seconds, scans to 30 minutes and
+cleans to 6 hours. A timed-out child is killed and the command rejects with `kind: "timeout"`; the
+UI shows the error instead of hanging. Normal cancellation remains cooperative through the cancel
+file, so a clean is never killed between items.
 
 ### Cooperative cancel
 
@@ -136,11 +150,20 @@ Every `clean` invocation gets a fresh app-managed file
 `%TEMP%\poo-app-cancel\<runId>.cancel`, passed via the `POO_CANCEL_FILE` environment variable (the
 CLI also accepts `--cancel-file`). `poo_cancel` creates that file; the CLI checks it between
 items, finishes the current item, returns `cancelled: true` with the completed results and exits.
-The app **never kills the process mid-item**. The cancel file and the active run entry are removed
-when the process exits. If the tray's **Quit** is clicked while a clean is running, the app writes
-the cancel file for every active run and waits up to 10 seconds for the CLI to finish before
-exiting the app; the CLI child itself is never terminated, so an item that takes longer keeps
-running to completion on its own.
+The app **never kills the process mid-item** (apart from the timeout above).
+
+Run bookkeeping is race-free: `begin_clean_run` checks the active map and inserts the run under one
+mutex before touching any file, rejects a duplicate active run id without side effects, and
+returns an RAII guard that removes the cancel file and active entry on normal completion, error,
+timeout or panic. Cleanup removes the cancel file while holding the lock and only when the
+generation token still matches, so an older guard can never delete a newer run's marker or a
+pending cancel request.
+
+If the tray's **Quit** is clicked while a clean is running, the app asks every active clean to
+cancel cooperatively, hides the main window and **stays alive until the active clean finishes**,
+then exits. It does not impose a quit timeout and never closes the CLI's stdout/stderr pipes while
+the child is still writing, so a long item cannot hit a broken pipe. OS shutdown/logoff is not
+handled specially; a clean killed that way may be interrupted between items.
 
 ## Tray, window and lifecycle
 
@@ -158,7 +181,7 @@ running to completion on its own.
 - **First frame:** the store calls `poo_status` and `poo_read_report`; a cached report renders
   immediately. If there is no cached report (or it is older than 30 minutes) and the CLI exists,
   a scan starts automatically. A fresh cached report is not re-scanned until asked.
-- **Scan:** `poo_run(["scan", "--progress"])`; `event: "progress"` stderr lines update the header
+- **Scan:** `api.runScan()` (`run_scan` builds `scan --progress --json`); `event: "progress"` stderr lines update the header
   status (`phase · files · items`, elapsed time, detail path); the parsed stdout report replaces
   the view. A full scan (`--full`) falls back to an incremental scan when an older CLI answers
   `usage`. Errors (with the CLI's hint) appear in a dismissible banner; the previous report stays.
@@ -174,10 +197,18 @@ running to completion on its own.
   risks, children) and a selection bar that opens the clean dialog for the selected items with
   the required risk flag (`--include-in-use` / `--dangerously-include-protected`).
 - **Clean dialog:** previews what the plan would clean (`poo plan <id>`), then **Dry run**
-  (`clean … --dry-run --progress`) or **Clean** (`clean --plan … --yes --progress`, or selected
-  ids plus `--yes`). While running it shows `clean-progress` lines and a **Stop after this item**
-  button that writes the cancel file. Results (done, cancelled, failed, dry-run) stay in the
-  dialog; after a real clean the cached report is reloaded and a scan refreshes the view.
+  (`dryRun: true`) or **Clean** (`dryRun: false`). It shows the permanent-deletion / Trash wording
+  up front, per-item risks and safeguards, and the items skipped in the current mode. Selection
+  cleans start in the safe mode with a visible mode picker up to the risks the selected items
+  need (safe / in use / protected); dangerous mode requires a separate acknowledgement checkbox
+  before Clean is enabled and never auto-escalates. Plan previews use the typed mode to fetch
+  the matching preview. While loading or after a failed preview, Clean and Dry run are disabled;
+  actions are only enabled when the preview succeeded and has items. While running it shows
+  `clean-progress` lines and a **Stop after this item** button that writes the cancel file.
+  Results (done, cancelled, failed, dry-run) stay in the dialog; dry-run `would-clean` entries are
+  successes, not failures, and an empty clean result `{freed_bytes:0, results:[]}` renders
+  cleanly. After a real clean the cached report is reloaded and a scan refreshes the view.
+  Dialogs trap focus, focus their container on open and restore focus when closed.
 - **Placeholders:** Projects, Worktrees, Big Downloads, Backups and Settings show a "coming in a
   later phase" card; Settings also lists the resolved CLI/version and config/state/report paths.
 - **Theme and accessibility:** system/light/dark theme via CSS variables, `prefers-color-scheme`
@@ -196,6 +227,8 @@ running to completion on its own.
 - Windows-only strings live in the `windows.*` namespace (`src/i18n/windows/en.json`,
   `pt-BR.json`); locales without a Windows bundle fall back to English. Add new UI text there in
   both languages (the source-key test fails on missing keys or mismatched placeholders).
+  Relative ages (`formatAge`) use the `windows.age*` keys with the active translator instead of
+  hardcoded English; the remaining locales still fall back to English for the Windows namespace.
 - `detectLocale()` maps `navigator.language` (e.g. `pt`, `pt-BR`, `zh-CN`, `zh-TW`) to a catalog,
   defaulting to English. The choice is persisted in `localStorage`.
 - The base screens use the shared catalog for tier/status/bucket/plan names, descriptions and
@@ -217,6 +250,12 @@ Regenerate after changing the Swift catalogs: `pnpm i18n:export`.
   is `%LOCALAPPDATA%\Poo`). This matches the bundled CLI's self-update guard (`\Programs\Poo\`)
   and the hook points the uninstaller at the same directory. The generated `installer.nsi` was
   inspected: resources copy `bin\poo.exe`, shortcuts and the uninstaller use `$INSTDIR`.
+  Known limitation: Tauri's NSIS template always shows the directory page, so a directory chosen
+  there is overridden by the hook. Tauri v2 exposes no option to disable that page without a
+  custom template; the installer ignores the choice and installs to `Programs\Poo`. The hook
+  removes the old default directory only when empty (`RMDir` without `/r`), never with files in
+  it. If the default ever moves to `%LOCALAPPDATA%\Poo`, the CLI self-update guard in
+  `src/update.rs` (outside `app-win`) must accept both paths.
 - Icons were generated from `docs/images/icon.png` (512×512) with Pillow: `icon.ico` (16–256),
   `32x32.png`, `128x128.png`, `128x128@2x.png` (256), `icon.png`, `tray.png` (32) — committed.
 - Not done in this slice: Authenticode signing, the Tauri updater plugin/endpoints, clean-VM
@@ -245,11 +284,11 @@ Regenerate after changing the Swift catalogs: `pnpm i18n:export`.
 | Command | Result |
 | --- | --- |
 | `cd app-win && pnpm install` | ok, lockfile generated (pnpm 11.21.0) |
-| `pnpm build` (`tsc --noEmit && vite build`) | ok; `dist/assets/index-*.js` 890.61 kB (281 kB gzip), CSS 24.10 kB |
-| `pnpm test` | 7 files, **66 tests passed** |
-| `cd src-tauri && cargo test` | **25 tests passed** (lib), 0 failed (also runs the `cmd.exe` process/env/exit test) |
-| `pnpm tauri build --debug --no-bundle` | ok; `src-tauri/target/debug/poo-app.exe` built |
-| `pnpm tauri build --debug` | ok; NSIS downloaded (`nsis-3.13`, `nsis_tauri_utils-0.6.1`) and `src-tauri/target/debug/bundle/nsis/Poo_0.1.0_x64-setup.exe` (2.81 MiB) produced |
+| `pnpm build` (`tsc --noEmit && vite build`) | ok; `dist/assets/index-*.js` 899.92 kB (284 kB gzip), CSS 25.30 kB |
+| `pnpm test` | 8 files, **78 tests passed** |
+| `cd src-tauri && cargo test` | **34 tests passed** (lib), 0 failed |
+| `pnpm tauri build --debug --no-bundle` | ok; `src-tauri/target/debug/poo-app.exe` built (rerun after hardening changes) |
+| `pnpm tauri build --debug` | ok; `src-tauri/target/debug/bundle/nsis/Poo_0.1.0_x64-setup.exe` (2.81 MiB) produced (rerun after hardening changes) |
 | Generated NSIS script inspection | `installer.nsi` includes `nsis/hooks.nsh`; `bin\poo.exe` copied; install mode `currentUser`; `allowDowngrades` checked by the template |
 
 The debug installer contains the placeholder sidecar (development build); a release build was
@@ -260,12 +299,15 @@ WebView2 window in this session.
 
 ## Notes and gaps
 
-- `poo_run` with `json: false` simply omits `--json`; commands whose text output is the point
-  should pass `--text` themselves.
-- `poo_open_path` uses `explorer.exe` with a raw `/select,"<path>"` argument on Windows only;
-  other platforms return `unsupported` (tests run on Windows).
+- `poo_open_path` uses the Windows Shell API only; other platforms return `unsupported` (tests
+  run on Windows). Validation and path normalization are covered by unit tests; opening a real
+  Explorer window is not asserted in tests.
 - `build.rs` placeholder is written into the ignored `src-tauri/resources/bin/poo.exe` during
-  debug builds; release builds fail loudly if it is still there.
+  debug builds; release builds fail loudly if it is still there. The former
+  `POO_SIDECAR_ALLOW_PLACEHOLDER` escape hatch is removed.
+- The renderer-side contract adapters tolerate the overview shape of `poo scan --json` without
+  `--progress` (compact `top_items`, no `schema`; items are not cleanable), the minimal clean
+  result `{freed_bytes:0, results:[]}`, and plan previews with missing optional fields.
 - The JS bundle includes all 11 locale catalogs eagerly (~50–80 kB each); code-splitting the
   non-default locales is a Phase 5/performance follow-up if startup size matters.
 - The base UI covers Overview, Browse and placeholders; Projects, Worktrees, Big Downloads,
