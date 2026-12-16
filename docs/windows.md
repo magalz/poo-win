@@ -12,8 +12,12 @@ irm https://poo.morajabi.com/install.ps1 | iex
 ```
 
 It installs to `%LOCALAPPDATA%\Programs\poo-cli\bin\poo.exe`, verifies the SHA-256 from
-`latest.json`, and adds that folder to your user `PATH`. Set `POO_INSTALL_DIR` to choose
-another folder.
+`latest.json`, requires a valid Authenticode signature from a trusted publisher, checks that
+the extracted and installed binary report exactly the manifest version, and adds that folder
+to your user `PATH`. Set `POO_INSTALL_DIR` to choose another folder; set
+`POO_WINDOWS_SIGNER_SHA1` to require a specific signer thumbprint. If the swap fails, the
+previous binary is restored; if even that fails, the error names the kept previous binary.
+If another `poo.exe` comes first on `PATH`, the installer prints a note saying so.
 
 **Desktop app:** download the NSIS installer (`Poo_<version>_x64-setup.exe`) from the
 releases page. It installs for the current user under `%LOCALAPPDATA%\Programs\Poo`, includes
@@ -22,7 +26,28 @@ does not join the machine-wide `PATH`. The app never deletes anything itself: ev
 goes through its bundled CLI so the safety floor, guards and history stay in one place.
 
 Releases without Authenticode keys are marked unsigned and are kept out of `latest.json`, so
-they are never offered as automatic updates.
+they are never offered as automatic updates. The installer refuses an unsigned download, so
+an unsigned preview zip must be unpacked and copied by hand.
+
+## Updates
+
+`poo update` (and the daily background check in a release build) downloads `latest.json`,
+checks the zip's SHA-256, then verifies the extracted `poo.exe` with WinVerifyTrust: a valid
+Authenticode signature from a trusted chain, and a signer thumbprint matching the one pinned
+into the binary at build time (`POO_WINDOWS_SIGNER_SHA1`, set by the release workflow from
+the signing certificate). A release build without a pinned thumbprint refuses to replace
+itself. Unsigned preview builds therefore do not self-update; download a signed release and
+install it manually.
+
+The binary swap happens next to the running `poo.exe` inside a uniquely named
+`.poo-update-<pid>-<millis>` folder: the old binary is moved aside, the new one takes its
+place, and a detached cleanup helper removes the old copy once the old process exits. If the
+new copy cannot be placed, the old binary is restored; if restoring also fails, the update
+folder is kept and the error names the previous binary so it can be moved back manually.
+Cleanup-helper arguments are validated to point at `.poo-update-*`/`old-poo.exe` directly under
+the running executable's folder; the folder is only removed after the old binary is gone.
+On later updates, stale update folders older than an hour are swept, except a folder without
+a working `poo.exe` or one that still holds both the new and old binaries.
 
 ## Where things live
 

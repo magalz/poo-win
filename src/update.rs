@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+#[path = "update_windows.rs"]
+mod update_windows;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: String,
@@ -212,37 +216,33 @@ fn install_windows(m: &Manifest, exe: &Path) -> Result<String> {
         bail!("checksum mismatch for {} (expected {}, got {})", key, want, got);
     }
     let dir = exe.parent().context("binary has no parent folder")?;
-    let staging = dir.join(format!(".poo-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
-    let res = (|| -> Result<()> {
-        std::fs::create_dir_all(&staging).context("could not write next to the poo binary")?;
-        let new_bin = staging.join("poo.exe");
-        extract_poo_exe(&data, &new_bin)?;
-        let old = staging.join("old-poo.exe");
-        std::fs::rename(exe, &old).context("could not move the running poo aside (permissions?)")?;
-        if let Err(e) = std::fs::rename(&new_bin, exe) {
-            let _ = std::fs::rename(&old, exe);
-            return Err(e).context("could not replace the poo binary");
-        }
-        spawn_cleanup(&old, &staging);
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
+    update_windows::sweep_stale_staging(exe, std::time::SystemTime::now());
+    let staging = update_windows::new_staging_dir(dir)?;
+    let new_bin = staging.join(update_windows::NEW_BINARY);
+    let old_bin = staging.join(update_windows::OLD_BINARY);
+    let staged = extract_poo_exe(&data, &new_bin).and_then(|()| update_windows::verify_signer(&new_bin));
+    if let Err(e) = staged {
+        let _ = update_windows::remove_staging_dir(&staging);
+        return Err(e);
     }
-    res?;
+    if let Err(swap) = update_windows::swap_binary(exe, &new_bin, &old_bin) {
+        if !swap.keep_staging {
+            let _ = update_windows::remove_staging_dir(&staging);
+        }
+        return Err(swap.error);
+    }
+    spawn_cleanup(&old_bin);
     let _ = write_stamp(&Stamp { checked_at: now(), latest: m.version.clone(), updated_from: Some(VERSION.into()) });
     Ok(m.version.clone())
 }
 
 #[cfg(windows)]
-fn spawn_cleanup(old: &Path, staging: &Path) {
+fn spawn_cleanup(old: &Path) {
     let Ok(current) = std::env::current_exe() else { return };
     let mut cmd = std::process::Command::new(current);
     cmd.arg("__update-cleanup")
         .arg(std::process::id().to_string())
         .arg(old)
-        .arg(staging)
         .env("POO_NO_UPDATE_CHECK", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -254,40 +254,11 @@ fn spawn_cleanup(old: &Path, staging: &Path) {
 /// Removes the previous binary and the update folder once the process that ran it is gone.
 #[cfg(windows)]
 pub fn cleanup_old_from_args() {
-    let args: Vec<String> = std::env::args().skip(2).collect();
-    if args.len() != 3 {
-        return;
-    }
-    let Ok(pid) = args[0].parse::<u32>() else { return };
-    wait_for_exit(pid, std::time::Duration::from_secs(60));
-    for _ in 0..20 {
-        if std::fs::remove_file(&args[1]).is_ok() || !Path::new(&args[1]).exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    let _ = std::fs::remove_dir_all(&args[2]);
+    update_windows::cleanup_old_from_args();
 }
 
 #[cfg(not(windows))]
 pub fn cleanup_old_from_args() {}
-
-#[cfg(windows)]
-fn wait_for_exit(pid: u32, limit: std::time::Duration) {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
-    let h = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-    if h.is_null() {
-        return;
-    }
-    let ms = limit.as_millis().min(u32::MAX as u128) as u32;
-    let r = unsafe { WaitForSingleObject(h, ms) };
-    unsafe { CloseHandle(h) };
-    if r != WAIT_OBJECT_0 {
-        std::thread::sleep(limit.min(std::time::Duration::from_secs(2)));
-    }
-}
 
 #[cfg(windows)]
 fn extract_poo_exe(data: &[u8], dest: &Path) -> Result<()> {

@@ -66,6 +66,8 @@ jobs:
   # Linux CLI builds. The macOS ones come from the app job, which signs and notarizes them.
   cli:
     needs: version
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     strategy:
       matrix:
         include:
@@ -82,13 +84,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: scripts/stamp-version.sh "${{ needs.version.outputs.version }}"
+      - name: stamp version
+        run: |
+          set -eu
+          scripts/stamp-version.sh "$VERSION"
+          grep -qx "version = \"$VERSION\"" Cargo.toml
       - run: cargo build --release --target ${{ matrix.target }}
       - name: package
         run: |
           set -eu
           bin="target/${{ matrix.target }}/release/poo"
-          "$bin" --version | grep -qx "poo ${{ needs.version.outputs.version }}"
+          v="$("$bin" --version)"
+          if [ "$v" != "poo $VERSION" ]; then
+            echo "::error::version mismatch: expected 'poo $VERSION', got '$v'"
+            exit 1
+          fi
           mkdir -p out/poo
           cp "$bin" README.md LICENSE out/poo/
           tar -C out -czf poo-${{ matrix.target }}.tar.gz poo
@@ -129,7 +139,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - run: scripts/stamp-version.sh "$VERSION"
+      - name: stamp version
+        run: |
+          set -eu
+          scripts/stamp-version.sh "$VERSION"
+          grep -qx "version = \"$VERSION\"" Cargo.toml
       - name: sparkle public key
         run: |
           set -eu
@@ -174,7 +188,11 @@ jobs:
             fi
             codesign --verify --strict "dist/cli/poo-$t"
           done
-          dist/cli/poo-aarch64-apple-darwin --version | grep -qx "poo $VERSION"
+          v="$(dist/cli/poo-aarch64-apple-darwin --version)"
+          if [ "$v" != "poo $VERSION" ]; then
+            echo "::error::version mismatch: expected 'poo $VERSION', got '$v'"
+            exit 1
+          fi
       - name: notarize and staple
         if: env.SIGN_IDENTITY != ''
         run: |
@@ -251,8 +269,38 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows-release
-      - run: scripts/stamp-version.sh "${{ needs.version.outputs.version }}"
-      - run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: resolve Windows signer thumbprint
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'thumbprint.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            try {
+              $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                $pfx,
+                $env:WINDOWS_CERT_PASSWORD,
+                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+              try {
+                $thumb = $cert.Thumbprint
+                if (-not $thumb -or $thumb.Length -ne 40) { throw 'could not read the certificate thumbprint' }
+                "POO_WINDOWS_SIGNER_SHA1=$($thumb.ToUpperInvariant())" >> $env:GITHUB_ENV
+                Write-Host "Windows signer thumbprint: $thumb"
+              } finally { $cert.Dispose() }
+            } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
+          } else {
+            Write-Warning 'Windows signing secrets are not set: building without a pinned signer thumbprint.'
+          }
+      - name: stamp version
+        shell: bash
+        run: |
+          set -eu
+          sed -i 's/\r$//' scripts/stamp-version.sh
+          bash scripts/stamp-version.sh "$VERSION"
+          grep -qx "version = \"$VERSION\"" Cargo.toml
+      - name: build
+        shell: bash
+        run: cargo build --release --target x86_64-pc-windows-msvc
       - name: sign the CLI
         id: sign
         shell: pwsh
@@ -269,6 +317,13 @@ jobs:
             & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $exe
             if ($LASTEXITCODE -ne 0) { throw 'signtool failed' }
             Remove-Item $pfx -Force
+            $sig = Get-AuthenticodeSignature -FilePath $exe
+            if (-not $sig -or $sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {
+              throw "signed poo.exe did not verify: $(if ($sig) { $sig.Status } else { 'missing signature' })"
+            }
+            if ($sig.SignerCertificate.Thumbprint -ine $env:POO_WINDOWS_SIGNER_SHA1) {
+              throw 'signed poo.exe does not match the pinned signer thumbprint'
+            }
             $signed = '1'
           } else {
             Write-Warning 'Windows signing secrets are not set: publishing an unsigned CLI artifact only.'
@@ -279,8 +334,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $bin = 'target/x86_64-pc-windows-msvc/release/poo.exe'
-          & $bin --version | Select-String -SimpleMatch "poo $env:VERSION" | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw 'version mismatch' }
+          $out = & $bin --version
+          $code = $LASTEXITCODE
+          $v = (($out | Out-String).Trim())
+          if ($code -ne 0) { throw "poo --version failed with exit code $code" }
+          if ($v -ne "poo $env:VERSION") {
+            throw "version mismatch: expected 'poo $env:VERSION', got '$v'"
+          }
           New-Item -ItemType Directory -Force -Path out/poo | Out-Null
           Copy-Item $bin out/poo/poo.exe
           Copy-Item README.md, LICENSE out/poo/
@@ -335,6 +395,11 @@ jobs:
           ${changes:-- Maintenance}
           NOTES
           python3 scripts/release-manifest.py "$VERSION" "$base" artifacts > artifacts/latest.json
+          if grep -q '"cli-x86_64-pc-windows-msvc"' artifacts/latest.json; then
+            [ "$WINDOWS_SIGNED" = "1" ] || { echo "::error::unsigned Windows CLI leaked into latest.json"; exit 1; }
+          else
+            [ "$WINDOWS_SIGNED" = "0" ] || { echo "::error::signed Windows CLI is missing from latest.json"; exit 1; }
+          fi
           (cd artifacts && sha256sum *.tar.gz *.zip latest.json $(ls appcast.xml 2>/dev/null) > SHA256SUMS)
           cat artifacts/latest.json artifacts/SHA256SUMS
           [ -f artifacts/appcast.xml ] || echo "::warning::no appcast.xml in this release (SPARKLE_PRIVATE_KEY missing)"

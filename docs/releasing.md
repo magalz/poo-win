@@ -23,7 +23,11 @@ highest `v<major>.<minor>.*` tag (the first release uses `Cargo.toml`'s patch), 
 pass a version. The
 version is stamped into the build (`scripts/stamp-version.sh`), never committed; the
 release tag `vX.Y.Z` on the commit records it. Bump `major.minor` in `Cargo.toml` to
-start a new series.
+start a new series. Each build job asserts that `Cargo.toml` carries the stamped version
+and that `poo --version` prints exactly `poo <version>`. The Windows job runs the stamp
+script with `bash` and checks `Cargo.toml` before compiling. A `v0.1.0` tag would be
+treated as a development build (`is_release_build` requires a version other than the
+unstamped `0.1.0`), so the first release of a series must use a different version.
 
 **Assets.** `poo-<target>.tar.gz` for macOS and Linux (arm64, x86_64), a universal
 `Poo.app.zip`, `poo-x86_64-pc-windows-msvc.zip` (signed Windows CLI), the Tauri NSIS
@@ -50,6 +54,36 @@ release still publishes, with less in it.
 | `HOMEBREW_TAP_DEPLOY_KEY` | Private SSH key whose public half is a write deploy key on `morajabi/homebrew-tap` (below) | The tap keeps pointing at the previous release |
 | `WINDOWS_CERT_PFX_BASE64` | Authenticode code-signing certificate and key, `.pfx`, base64 | Windows CLI is unsigned, uploaded as `*-unsigned.zip` and kept out of `latest.json` |
 | `WINDOWS_CERT_PASSWORD` | Password of that `.pfx` | |
+
+## Windows CLI signing and trust
+
+`docs/windows.md` covers the user-facing behaviour. For release maintenance:
+
+- The `windows-cli` job extracts the certificate thumbprint from `WINDOWS_CERT_PFX_BASE64`
+  before building and exports it as `POO_WINDOWS_SIGNER_SHA1`. The root `build.rs` compiles
+  that thumbprint into the binary (`cargo:rustc-env`). The job then builds, signs `poo.exe`
+  with `signtool` (SHA-256, timestamped), and checks `Get-AuthenticodeSignature` returns
+  `Valid` with the same thumbprint before packaging.
+- `poo update` verifies the manifest's SHA-256 for the zip, then verifies the extracted
+  `poo.exe` with WinVerifyTrust (trusted chain and valid signature) and requires the signer's
+  SHA-1 thumbprint to equal the compiled-in `POO_WINDOWS_SIGNER_SHA1`. A release build
+  compiled without a pinned thumbprint refuses to replace itself instead of accepting any
+  trusted signer. A build made from an unsigned preview zip therefore cannot self-update;
+  install a signed release manually.
+- `install.ps1` verifies the SHA-256, requires a valid Authenticode signature
+  (`Get-AuthenticodeSignature` status `Valid`), optionally pins a publisher with the
+  `POO_WINDOWS_SIGNER_SHA1` environment variable, and checks the extracted and installed
+  `poo.exe` report exactly the manifest version. A failed swap restores the previous binary
+  and leaves any unrecovered previous binary in place with its path in the error.
+- The updater does not perform online revocation checks (`WTD_REVOKE_NONE`); trust rests on
+  the pinned publisher thumbprint, the certificate chain and the GitHub-hosted hash.
+- The publish job moves an unsigned Windows zip to `*-unsigned.zip` and fails if the
+  manifest contains a Windows entry while `windows-cli` reported `signed=0` (or lacks one
+  when it reported `signed=1`).
+
+`scripts/check-release.py` (run in the Linux CI job) parses the workflows with PyYAML,
+checks these job/step invariants, and tests `release-manifest.py` and
+`stamp-version.sh` against throwaway inputs. The Windows CI job parses `install.ps1`.
 
 ## Sparkle key
 
