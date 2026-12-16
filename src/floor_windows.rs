@@ -491,7 +491,10 @@ pub fn floor_check_env(
     }
     let p = validate_path(item)?;
     if let Some(root) = &only_under {
-        if !strict_within(&p, root) {
+        let comparable = std::fs::canonicalize(&p)
+            .map(|c| normalize_path(&c))
+            .unwrap_or_else(|_| p.clone());
+        if !strict_within(&comparable, root) {
             return Err(format!("outside POO_CLEAN_ONLY_UNDER ({})", root.display()));
         }
     }
