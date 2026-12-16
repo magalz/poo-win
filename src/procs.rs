@@ -915,11 +915,14 @@ mod windows_impl {
     use std::ffi::c_void;
     use std::mem::size_of;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+        OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_VM_READ,
     };
 
     const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
@@ -1026,6 +1029,17 @@ mod windows_impl {
 
     fn open_process(pid: u32, access: u32) -> Option<OwnedHandle> {
         OwnedHandle::new(unsafe { OpenProcess(access, 0, pid) })
+    }
+
+    pub(super) fn process_alive(pid: u32) -> bool {
+        let Some(h) = open_process(pid, SYNCHRONIZE) else {
+            return (unsafe { GetLastError() }) != ERROR_INVALID_PARAMETER;
+        };
+        match unsafe { WaitForSingleObject(h.0, 0) } {
+            WAIT_OBJECT_0 => false,
+            WAIT_TIMEOUT => true,
+            _ => (unsafe { GetLastError() }) != ERROR_INVALID_PARAMETER,
+        }
     }
 
     fn wide_to_string(wide: &[u16]) -> String {
@@ -1385,7 +1399,8 @@ mod windows_impl {
                 continue;
             }
             let name = if entry.name.is_empty() {
-                image_name(entry.pid)?
+                let Some(name) = image_name(entry.pid) else { continue };
+                name
             } else {
                 entry.name
             };
@@ -1395,12 +1410,35 @@ mod windows_impl {
             let known = wants_args(&name);
             let info = inspect(entry.pid, known);
             if unreadable_known_build_tool_is_unknown(&name, info.cwd.is_some(), info.args.is_some()) {
+                if !process_alive(entry.pid) {
+                    continue;
+                }
                 return None;
             }
             if known {
-                let cwd = info.cwd?;
-                let args = info.args?;
-                let env = info.env?;
+                let Some(cwd) = info.cwd else {
+                    if !process_alive(entry.pid) {
+                        continue;
+                    }
+                    return None;
+                };
+                let Some(args) = info.args else {
+                    if !process_alive(entry.pid) {
+                        continue;
+                    }
+                    return None;
+                };
+                let needs_env = matches!(name.as_str(), "cargo" | "cargo-nextest");
+                let env = match info.env {
+                    Some(e) => e,
+                    None if needs_env => {
+                        if !process_alive(entry.pid) {
+                            continue;
+                        }
+                        return None;
+                    }
+                    None => vec![],
+                };
                 out.push(Proc::with_args(entry.pid as i32, &name, &cwd, &args, &env));
             } else {
                 let cwd = info.cwd.unwrap_or_default();
@@ -1812,5 +1850,21 @@ mod windows_tests {
         assert!(name_matches("codex", "Codex"));
         assert!(name_matches("cursor", "Cursor.exe"));
         assert!(!name_matches("chrome", "Chromium"));
+    }
+
+    #[test]
+    fn vanished_processes_are_not_mistaken_for_unreadable_builds() {
+        assert!(windows_impl::process_alive(std::process::id()));
+        let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+        let mut child = std::process::Command::new(comspec)
+            .args(["/C", "exit", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait();
+        assert!(!windows_impl::process_alive(pid));
     }
 }
