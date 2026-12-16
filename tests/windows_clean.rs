@@ -8,6 +8,7 @@ use poo::config::Config;
 use poo::model::*;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
+use std::os::windows::process::CommandExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -328,7 +329,7 @@ fn cancel_file_stops_before_the_next_item_and_leaves_it_intact() {
     fs::write(first.join("a.bin"), vec![0u8; 1024]).unwrap();
     fs::write(second.join("b.bin"), vec![0u8; 1024]).unwrap();
     let cat = sb.catalog();
-    let cancel = sb.path("cancel.request");
+    let cancel = sb.path("cancel.cancel");
     fs::write(&cancel, b"stop").unwrap();
     std::env::set_var("POO_CANCEL_FILE", &cancel);
 
@@ -349,6 +350,105 @@ fn cancel_file_stops_before_the_next_item_and_leaves_it_intact() {
 }
 
 #[test]
+fn cancel_file_ignores_bad_names_relative_paths_and_directories() {
+    let sb = Sandbox::new("cancel-validation");
+    let target = sb.path("work/cache");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("a.bin"), vec![0u8; 1024]).unwrap();
+    let cat = sb.catalog();
+    let make = |sb: &Sandbox| {
+        let target = sb.path("work/cache");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("a.bin"), vec![0u8; 1024]).unwrap();
+        item(&target, "fake.cache", 1024)
+    };
+    assert!(poo::clean::validate_cancel_path(Path::new("relative.cancel")).is_err());
+    assert!(poo::clean::validate_cancel_path(Path::new("/tmp/../cancel.cancel")).is_err());
+    assert!(poo::clean::validate_cancel_path(&sb.path("run.cancel")).is_ok());
+    assert!(poo::clean::validate_cancel_path(&sb.path("cancel.request")).is_err());
+
+    let wrong = sb.path("cancel.request");
+    fs::write(&wrong, b"stop").unwrap();
+    std::env::set_var("POO_CANCEL_FILE", &wrong);
+    let it = make(&sb);
+    let res = clean::clean(&[it], &cat, &opts());
+    assert!(!res.cancelled, "a non-.cancel file must not cancel a clean");
+    assert_eq!(res.cleaned, 1);
+
+    let dir_cancel = sb.path("folder.cancel");
+    fs::create_dir_all(&dir_cancel).unwrap();
+    std::env::set_var("POO_CANCEL_FILE", &dir_cancel);
+    let it = make(&sb);
+    assert!(it.path.contains("cache"));
+    let res = clean::clean(&[it], &cat, &opts());
+    assert!(!res.cancelled, "a directory named *.cancel must not cancel a clean");
+    assert_eq!(res.cleaned, 1, "the item was cleaned");
+
+    std::env::set_var("POO_CANCEL_FILE", "relative.cancel");
+    let it = make(&sb);
+    let res = clean::clean(&[it], &cat, &opts());
+    assert!(!res.cancelled, "a relative cancel path must be ignored");
+    assert_eq!(res.cleaned, 1);
+}
+
+#[test]
+fn cancel_file_created_by_a_command_stops_the_next_item() {
+    let sb = Sandbox::new("cancel-midrun");
+    let first = sb.path("work/one-command-cache-directory");
+    let second = sb.path("work/two");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::write(first.join("a.bin"), b"a").unwrap();
+    fs::write(second.join("b.bin"), b"b").unwrap();
+    let cat = sb.catalog();
+    let cancel = sb.path("run.cancel");
+    let helper = sb.path("bin/trigger.cmd");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    let cancel_text = cancel.to_string_lossy().replace('%', "%%");
+    fs::write(&helper, format!("@echo off\r\necho stop>\"{}\"\r\nexit /b 0\r\n", cancel_text)).unwrap();
+    std::env::set_var("POO_CANCEL_FILE", &cancel);
+    let mut cmd_item = item(&first, "fake.cache", 1);
+    cmd_item.action = Action { kind: ActionKind::Command, command: Some(vec![helper.to_string_lossy().into_owned()]) };
+    let before = fs::metadata(&second).unwrap().file_attributes();
+    let res = clean::clean(&[cmd_item, item(&second, "fake.cache", 1)], &cat, &opts());
+    assert!(res.cancelled, "the clean must stop after the first item: {:?}", res.results);
+    assert_eq!(res.results.len(), 1, "{:?}", res.results);
+    assert_eq!(res.results[0].path, first.to_string_lossy());
+    assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
+    assert!(first.exists(), "the command item itself is not deleted");
+    assert!(second.exists() && second.join("b.bin").exists(), "the second item stays intact");
+    assert_eq!(fs::metadata(&second).unwrap().file_attributes(), before);
+    assert!(cancel.is_file());
+}
+
+#[test]
+fn trash_contents_does_not_follow_a_junction_child() {
+    let sb = Sandbox::new("junction-trash");
+    let target = sb.path("outside-target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("victim.txt"), b"victim").unwrap();
+    fs::write(target.join("keep.txt"), b"keep").unwrap();
+    let parent = sb.path("work/container");
+    fs::create_dir_all(&parent).unwrap();
+    let link = parent.join("link");
+    if !make_junction(&link, &target) {
+        return;
+    }
+    let mut it = item(&parent, "fake.flat", 1);
+    it.action = Action { kind: ActionKind::Trash, command: None };
+    it.meta.insert("inner".into(), serde_json::json!([link.join("keep.txt").to_string_lossy()]));
+    let cat = sb.catalog();
+    let res = clean::clean(&[it], &cat, &CleanOptions { trash: true, ..opts() });
+    let r = &res.results[0];
+    assert_eq!(r.status, "failed", "{:?}", r);
+    let reason = r.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("reparse") || reason.contains("junction") || reason.contains("symlink"), "{}", reason);
+    assert!(target.join("victim.txt").exists(), "the junction target must not be followed or trashed");
+    assert!(target.join("keep.txt").exists());
+    assert!(fs::symlink_metadata(&link).is_ok(), "the junction itself stays");
+}
+
+#[test]
 fn trash_option_moves_a_sandbox_folder_to_the_recycle_bin_when_opted_in() {
     if std::env::var("POO_TEST_RECYCLE_BIN").as_deref() != Ok("1") {
         return;
@@ -358,7 +458,43 @@ fn trash_option_moves_a_sandbox_folder_to_the_recycle_bin_when_opted_in() {
     fs::create_dir_all(&target).unwrap();
     fs::write(target.join("a.bin"), b"recycle me").unwrap();
     let cat = sb.catalog();
+    let root = PathBuf::from(r"C:\");
+    let before = bin_stats(&root).expect("Recycle Bin query");
     let res = clean::clean(&[item(&target, "fake.cache", 10)], &cat, &CleanOptions { trash: true, ..opts() });
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(!target.exists());
+    let after = bin_stats(&root).expect("Recycle Bin query");
+    assert!(
+        after.0 > before.0 && after.1 > before.1,
+        "the item must be in the Recycle Bin (items {} -> {}, bytes {} -> {})",
+        before.0,
+        after.0,
+        before.1,
+        after.1
+    );
+}
+
+fn make_junction(link: &Path, target: &Path) -> bool {
+    let mut c = std::process::Command::new(poo::util::cmd_exe());
+    let line = format!(
+        "/d /c mklink /J {} {}",
+        poo::util::windows_batch_script_arg(&link.to_string_lossy()).unwrap(),
+        poo::util::windows_batch_script_arg(&target.to_string_lossy()).unwrap()
+    );
+    c.raw_arg(line);
+    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+        && fs::symlink_metadata(link).is_ok()
+}
+
+fn bin_stats(root: &Path) -> Result<(i64, i64), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut info) }.map_err(|e| e.to_string())?;
+    Ok((info.i64NumItems, info.i64Size))
 }

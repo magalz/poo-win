@@ -368,26 +368,16 @@ fn powershell_program(app: &str) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Some(p) = crate::util::which("powershell") {
+    let p = crate::util::powershell_exe();
+    if p.is_file() {
         return Some(p);
     }
-    if let Some(p) = crate::util::which("pwsh") {
-        return Some(p);
-    }
-    let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")).unwrap_or_else(|| "C:\\Windows".into());
-    let p = PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-    p.is_file().then_some(p)
+    crate::util::which("powershell").or_else(|| crate::util::which("pwsh"))
 }
 
 #[cfg(windows)]
 fn cmd_program() -> PathBuf {
-    if let Some(p) = std::env::var_os("COMSPEC").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return p;
-        }
-    }
-    crate::util::which("cmd").unwrap_or_else(|| PathBuf::from("cmd.exe"))
+    crate::util::cmd_exe()
 }
 
 #[cfg(windows)]
@@ -398,7 +388,7 @@ fn prefer_wt(app: &str) -> bool {
 
 #[cfg(windows)]
 fn open_url_windows(url: &str) -> std::io::Result<bool> {
-    let ok = std::process::Command::new("rundll32.exe")
+    let ok = std::process::Command::new(crate::util::system_exe("rundll32.exe"))
         .args(["url.dll,FileProtocolHandler", url])
         .status()
         .map(|s| s.success())

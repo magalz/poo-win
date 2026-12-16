@@ -24,12 +24,14 @@ impl TestEnv {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("config/mods")).unwrap();
         std::fs::create_dir_all(base.join("state")).unwrap();
-        let vars = ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR", "POO_CORE_DIR"];
+        let vars = ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR", "POO_CORE_DIR", "POO_CANCEL_FILE", "POO_CLEAN_ONLY_UNDER"];
         let previous = vars.iter().map(|name| (*name, std::env::var_os(name))).collect();
         std::env::set_var("POO_HOME", &base);
         std::env::set_var("POO_CONFIG_DIR", base.join("config"));
         std::env::set_var("POO_STATE_DIR", base.join("state"));
         std::env::remove_var("POO_CORE_DIR");
+        std::env::remove_var("POO_CANCEL_FILE");
+        std::env::remove_var("POO_CLEAN_ONLY_UNDER");
         Self { base, previous }
     }
 }

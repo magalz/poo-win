@@ -346,12 +346,13 @@ impl Landed {
 
 fn succeeds(repo: &Path, args: &[&str]) -> bool {
     let d = repo.to_string_lossy().to_string();
-    std::process::Command::new("git")
-        .args(["--no-optional-locks", "-C", &d])
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+    let mut argv = vec!["git".to_string(), "--no-optional-locks".to_string(), "-C".to_string(), d];
+    argv.extend(args.iter().map(|a| (*a).to_string()));
+    crate::util::build_command(&argv)
+        .and_then(|mut c| {
+            c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            c.status().map_err(|e| e.to_string())
+        })
         .map(|s| s.success())
         .unwrap_or(false)
 }

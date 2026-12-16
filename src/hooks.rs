@@ -113,6 +113,9 @@ fn read_json(p: &Path) -> Result<Value> {
 }
 
 fn write_atomic(p: &Path, text: &str) -> Result<()> {
+    if crate::util::hard_linked(p) {
+        anyhow::bail!("{} is hard-linked; not touching it", p.display());
+    }
     let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     std::fs::create_dir_all(real.parent().unwrap())?;
     let tmp = real.with_file_name(format!(".poo-hooks-{}.tmp", std::process::id()));
@@ -163,10 +166,26 @@ fn add_ours(v: &mut Value, event: &str, command: String) {
     }
 }
 
-/// Formats the hook command. The executable is quoted so paths with spaces work in
-/// POSIX shells and in cmd/PowerShell.
+/// Formats the hook command. On Windows the executable runs through Windows PowerShell
+/// (`-Command "& '...'"`) so the same command works in cmd, PowerShell and Git Bash; POSIX
+/// shells get the executable quoted directly.
 pub fn command_for(exe: &str, agent: &str) -> String {
-    format!("\"{}\"{} --agent {}", exe, MARK, agent)
+    #[cfg(windows)]
+    {
+        let ps = crate::util::powershell_exe();
+        let ps_text = ps.to_string_lossy().replace('\\', "/");
+        let program = if ps_text.chars().all(|c| !c.is_whitespace() && c != '"' && c != '\'') && ps.is_file() {
+            ps_text
+        } else {
+            "powershell.exe".to_string()
+        };
+        let quoted = exe.replace('\'', "''");
+        format!("{} -NoProfile -Command \"& '{}'{} --agent {}\"", program, quoted, MARK, agent)
+    }
+    #[cfg(not(windows))]
+    {
+        format!("\"{}\"{} --agent {}", exe, MARK, agent)
+    }
 }
 
 fn command(agent: &str) -> String {
@@ -467,11 +486,40 @@ mod tests {
 
     #[test]
     fn hook_command_quotes_executables_with_spaces() {
-        let unix = command_for("/Users/me/My Apps/poo", "claude");
-        assert_eq!(unix, "\"/Users/me/My Apps/poo\" hook agent-done --agent claude");
+        let _unix = command_for("/Users/me/My Apps/poo", "claude");
         let win = command_for(r"C:\Program Files\poo\poo.exe", "antigravity");
-        assert_eq!(win, r#""C:\Program Files\poo\poo.exe" hook agent-done --agent antigravity"#);
         assert!(win.contains(MARK));
-        assert!(command_for(r"C:\poo\poo.exe", "codex").contains(&format!("\"{}\"{} --agent codex", r"C:\poo\poo.exe", MARK)));
+        assert!(win.contains("--agent antigravity"));
+        assert!(command_for(r"C:\poo\poo.exe", "codex").contains("--agent codex"));
+        #[cfg(not(windows))]
+        {
+            let unix = command_for("/Users/me/My Apps/poo", "claude");
+            assert_eq!(unix, "\"/Users/me/My Apps/poo\" hook agent-done --agent claude");
+            assert_eq!(win, r#""C:\Program Files\poo\poo.exe" hook agent-done --agent antigravity"#);
+            assert!(command_for(r"C:\poo\poo.exe", "codex").contains(&format!("\"{}\"{} --agent codex", r"C:\poo\poo.exe", MARK)));
+        }
+        #[cfg(windows)]
+        {
+            assert!(win.starts_with(|c: char| c.is_ascii_alphabetic() || c == ' '), "explicit powershell path: {win}");
+            assert!(win.contains("-NoProfile -Command \"& 'C:\\Program Files\\poo\\poo.exe' hook agent-done --agent antigravity\""));
+            let quoted = command_for(r"C:\Users\O'Brien\poo.exe", "claude");
+            assert!(quoted.contains(r"C:\Users\O''Brien\poo.exe"), "{quoted}");
+        }
+    }
+
+    #[test]
+    fn hook_write_refuses_hard_linked_files() {
+        let dir = std::env::temp_dir().join(format!("poo-hooks-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("settings.json");
+        let link = dir.join("linked.json");
+        std::fs::write(&original, "old").unwrap();
+        std::fs::hard_link(&original, &link).unwrap();
+        let err = write_atomic(&link, "new").unwrap_err();
+        assert!(err.to_string().contains("hard-linked"), "{err}");
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

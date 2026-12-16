@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 use serde_json::Value;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -54,6 +55,12 @@ impl Sandbox {
             "VISUAL",
             "EDITOR",
             "POO_READ_ONLY",
+            "POO_CONFIG_DIR",
+            "POO_STATE_DIR",
+            "POO_CANCEL_FILE",
+            "POO_CLEAN_ONLY_UNDER",
+            "POO_NO_SCHEDULER",
+            "POO_NO_LAUNCHD",
             "CLAUDECODE",
             "CODEX_THREAD_ID",
             "CODEX_SANDBOX",
@@ -244,8 +251,9 @@ fn hooks_install_windows_commands_with_quoted_exe() {
     let settings = sb.home().join(".claude").join("settings.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     let command = v["hooks"]["SessionEnd"][0]["hooks"][0]["command"].as_str().unwrap();
-    assert!(command.starts_with('"') && command.contains("\" hook agent-done --agent claude"), "{command}");
-    let exe = command.split("\" hook agent-done").next().unwrap().trim_matches('"');
+    assert!(command.contains("-NoProfile -Command \"& '"), "{command}");
+    assert!(command.contains("' hook agent-done --agent claude\""), "{command}");
+    let exe = command.split("& '").nth(1).and_then(|s| s.split("' hook agent-done").next()).unwrap();
     assert!(Path::new(exe).is_file(), "{command}");
     assert!(!exe.starts_with(r"\\?\"), "{command}");
 
@@ -261,7 +269,7 @@ fn hooks_install_windows_commands_with_quoted_exe() {
     let ag_file = sb.home().join(".gemini").join("config").join("hooks.json");
     let ag: Value = serde_json::from_str(&std::fs::read_to_string(&ag_file).unwrap()).unwrap();
     let cmd = ag["poo"]["Stop"][0]["command"].as_str().unwrap();
-    assert!(cmd.contains("\" hook agent-done --agent antigravity"), "{cmd}");
+    assert!(cmd.contains("' hook agent-done --agent antigravity\""), "{cmd}");
     let status = sb.json(&["hooks", "status", "--json"], &[]);
     let ag_target = status["targets"].as_array().unwrap().iter().find(|t| t["id"] == "antigravity").unwrap();
     assert_eq!(ag_target["installed"], true);
@@ -271,10 +279,55 @@ fn hooks_install_windows_commands_with_quoted_exe() {
     let ag: Value = serde_json::from_str(&std::fs::read_to_string(&ag_file).unwrap()).unwrap();
     assert!(ag.get("poo").is_none(), "{ag}");
 
-    assert_eq!(
-        poo::hooks::command_for(r"C:\Program Files\Poo App\poo.exe", "claude"),
-        r#""C:\Program Files\Poo App\poo.exe" hook agent-done --agent claude"#
+    let cmd = poo::hooks::command_for(r"C:\Program Files\Poo App\poo.exe", "claude");
+    assert!(
+        cmd.contains("-NoProfile -Command \"& 'C:\\Program Files\\Poo App\\poo.exe' hook agent-done --agent claude\""),
+        "{cmd}"
     );
+}
+
+#[test]
+fn hook_command_runs_from_cmd_powershell_and_bash_with_spaces_and_apostrophes() {
+    let root = std::env::temp_dir().join(format!("poo hook O'Brien {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let log = root.join("args.txt");
+    let shim = root.join("poo-hook.cmd");
+    let log_text = log.to_string_lossy().replace('%', "%%");
+    std::fs::write(&shim, format!("@echo off\r\necho %*>>\"{}\"\r\n", log_text)).unwrap();
+    let command = poo::hooks::command_for(&shim.to_string_lossy(), "claude");
+    assert!(command.contains(" hook agent-done --agent claude"), "{command}");
+
+    let check = |shell: &str| {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(text.trim(), "hook agent-done --agent claude", "{shell}: {command}");
+        let _ = std::fs::remove_file(&log);
+    };
+
+    let cmd_file = root.join("run.cmd");
+    std::fs::write(&cmd_file, format!("{}\r\n", command)).unwrap();
+    let mut c = Command::new(poo::util::cmd_exe());
+    c.raw_arg(format!("/d /c {}", poo::util::windows_cmd_arg(&cmd_file.to_string_lossy()).unwrap()));
+    let out = c.output().expect("cmd");
+    assert!(out.status.success(), "cmd failed: {} {command}", String::from_utf8_lossy(&out.stderr));
+    check("cmd");
+
+    let ps_file = root.join("run.ps1");
+    std::fs::write(&ps_file, format!("{}\r\n", command)).unwrap();
+    let out = Command::new(poo::util::powershell_exe())
+        .args(["-NoProfile", "-File"])
+        .arg(&ps_file)
+        .output()
+        .expect("powershell");
+    assert!(out.status.success(), "powershell failed: {} {command}", String::from_utf8_lossy(&out.stderr));
+    check("powershell");
+
+    if let Some(bash) = poo::util::which("bash") {
+        let out = Command::new(bash).args(["-c", &command]).output().expect("bash");
+        assert!(out.status.success(), "bash failed: {} {command}", String::from_utf8_lossy(&out.stderr));
+        check("bash");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

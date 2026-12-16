@@ -260,26 +260,13 @@ pub fn status() -> Vec<Target> {
         .collect()
 }
 
-#[cfg(unix)]
-fn hard_linked(md: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    md.nlink() > 1
-}
-
-#[cfg(windows)]
-fn hard_linked(_md: &std::fs::Metadata) -> bool {
-    false
-}
-
 /// Atomic write that refuses hard-linked files and keeps permissions.
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    if let Ok(md) = std::fs::metadata(path) {
-        if hard_linked(&md) {
-            anyhow::bail!("{} is hard-linked; not touching it", path.display());
-        }
-        if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
-            return Ok(());
-        }
+    if crate::util::hard_linked(path) {
+        anyhow::bail!("{} is hard-linked; not touching it", path.display());
+    }
+    if std::fs::metadata(path).is_ok() && std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(());
     }
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     std::fs::create_dir_all(real.parent().unwrap())?;
@@ -707,5 +694,21 @@ mod tests {
         assert!(full.contains("developer Windows PC"));
         assert!(full.contains(r"%APPDATA%\poo"));
         assert!(!full.contains("~/.config/poo"));
+    }
+
+    #[test]
+    fn atomic_write_refuses_hard_linked_files() {
+        let dir = std::env::temp_dir().join(format!("poo-agent-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("config.json");
+        let link = dir.join("linked.json");
+        std::fs::write(&original, "old").unwrap();
+        std::fs::hard_link(&original, &link).unwrap();
+        let err = write_atomic(&link, "new").unwrap_err();
+        assert!(err.to_string().contains("hard-linked"), "{err}");
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

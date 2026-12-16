@@ -909,9 +909,14 @@ fn edit_config(ctx: &Ctx) -> R {
     let status = match &editor {
         Some(e) => {
             let (program, args) = split_editor_command(e).map_err(|m| CliError::new("usage", 2, m))?;
-            std::process::Command::new(program).args(args).arg(&path).status()
+            let mut argv = vec![program];
+            argv.extend(args);
+            argv.push(path.to_string_lossy().into_owned());
+            poo::util::build_command(&argv)
+                .map_err(|m| CliError::new("io", 1, m))?
+                .status()
         }
-        None => std::process::Command::new("notepad.exe").arg(&path).status(),
+        None => std::process::Command::new(poo::util::system_exe("notepad.exe")).arg(&path).status(),
     };
     #[cfg(not(windows))]
     let status = match &editor {
@@ -1317,7 +1322,11 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
             println!("\nnote: {}", n);
         }
         if res.cancelled {
-            println!("\nCancelled after the item in flight.");
+            if res.results.is_empty() {
+                println!("\nCancelled before any item was cleaned.");
+            } else {
+                println!("\nCancelled after the item in flight.");
+            }
         }
         if res.background_delete {
             println!("\nErasing {} in the background; free space catches up as it finishes, usually within seconds.", bytes(res.erasing_bytes));
@@ -2787,7 +2796,13 @@ fn main() -> ExitCode {
         Err(e) => e.exit(),
     };
     if let Some(p) = &cli.cancel_file {
-        std::env::set_var("POO_CANCEL_FILE", p);
+        match poo::clean::validate_cancel_path(p) {
+            Ok(p) => std::env::set_var("POO_CANCEL_FILE", p),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(2);
+            }
+        }
     }
     let json_errors = cli.json || (!cli.text && !is_tty(1));
     if !json_errors && is_tty(2) && command != "ui" && cli.cmd.is_some() {

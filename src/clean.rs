@@ -99,14 +99,31 @@ pub struct ItemResult {
 /// Set by SIGTERM/SIGINT: finish the item in flight, then stop.
 pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Validates a cancel file path: an absolute path to a `*.cancel` entry.
+pub fn validate_cancel_path(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("cancel file `{}` must be an absolute path", path.display()));
+    }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!("cancel file `{}` must not contain `..`", path.display()));
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("cancel file `{}` has no name", path.display()))?;
+    if !name.to_ascii_lowercase().ends_with(".cancel") {
+        return Err(format!("cancel file `{}` must end with .cancel", path.display()));
+    }
+    Ok(path.to_path_buf())
+}
+
 /// The file an app writes to ask a running clean to stop between items.
 pub fn cancel_file() -> Option<PathBuf> {
-    std::env::var_os("POO_CANCEL_FILE").filter(|v| !v.is_empty()).map(PathBuf::from)
+    let raw = std::env::var_os("POO_CANCEL_FILE").filter(|v| !v.is_empty())?;
+    validate_cancel_path(Path::new(&raw)).ok()
 }
 
 /// Whether a clean was asked to stop, by signal, console event or the app's cancel file.
 pub fn cancel_requested() -> bool {
-    CANCEL.load(std::sync::atomic::Ordering::SeqCst) || cancel_file().is_some_and(|p| p.exists())
+    CANCEL.load(std::sync::atomic::Ordering::SeqCst)
+        || cancel_file().is_some_and(|p| std::fs::metadata(&p).is_ok_and(|m| m.is_file()))
 }
 
 #[cfg(unix)]
@@ -575,9 +592,17 @@ fn still_matches(item: &Item, cat: &Catalog) -> Result<(), String> {
             return Err("no longer matches its rule".into());
         }
         if rule.ignored {
-            let ok = std::process::Command::new("git")
-                .args(["--no-optional-locks", "-C", &parent.to_string_lossy(), "check-ignore", "-q", &item.path])
-                .status()
+            let argv = vec![
+                "git".to_string(),
+                "--no-optional-locks".to_string(),
+                "-C".to_string(),
+                parent.to_string_lossy().into_owned(),
+                "check-ignore".to_string(),
+                "-q".to_string(),
+                item.path.clone(),
+            ];
+            let ok = crate::util::build_command(&argv)
+                .and_then(|mut c| c.status().map_err(|e| e.to_string()))
                 .map(|s| s.success())
                 .unwrap_or(false);
             if !ok {
@@ -837,6 +862,16 @@ fn inner_items(item: &Item) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+#[cfg(windows)]
+fn reparse_leaf(p: &Path) -> bool {
+    crate::platform::is_reparse_or_cloud(p)
+}
+
+#[cfg(not(windows))]
+fn reparse_leaf(_: &Path) -> bool {
+    false
+}
+
 /// Everything in `dir` except the `keep` paths and the folders on the way to them, without
 /// following links.
 fn outside(dir: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
@@ -845,7 +880,8 @@ fn outside(dir: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
         if keep.iter().any(|k| *k == e.path) {
             continue;
         }
-        let real_dir = std::fs::symlink_metadata(&e.path).is_ok_and(|m| m.is_dir());
+        let real_dir = std::fs::symlink_metadata(&e.path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            && !reparse_leaf(&e.path);
         if real_dir && keep.iter().any(|k| k.starts_with(&e.path)) {
             out.extend(outside(&e.path, keep));
         } else {
@@ -917,7 +953,11 @@ fn trash_path(p: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GONE.into()),
         _ => {}
     }
-    crate::recycle_bin::recycle(p)
+    match crate::recycle_bin::recycle(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e == "no longer exists" => Err(GONE.into()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Erases what earlier cleans left in the graveyard, waiting for a reaper already at it.
@@ -939,7 +979,12 @@ fn registered_worktree(repo: &str, wt: &Path) -> Option<String> {
 }
 
 fn git_out(dir: &str, args: &[impl AsRef<OsStr>]) -> Result<String, String> {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| e.to_string())?;
+    let mut argv = vec!["git".to_string(), "-C".to_string(), dir.to_string()];
+    argv.extend(args.iter().map(|a| a.as_ref().to_string_lossy().into_owned()));
+    let out = crate::util::build_command(&argv)
+        .map_err(|e| e.to_string())?
+        .output()
+        .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {

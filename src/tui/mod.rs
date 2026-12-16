@@ -223,7 +223,7 @@ fn reveal(path: &str) {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
-        let mut c = std::process::Command::new("explorer");
+        let mut c = std::process::Command::new(crate::util::windows_exe("explorer.exe"));
         c.raw_arg(format!("/select,\"{}\"", path.replace('"', "")));
         c
     };

@@ -39,11 +39,21 @@ impl Sandbox {
         ));
         force_remove(&base);
         fs::create_dir_all(&base).unwrap();
-        let keys = ["POO_HOME", "POO_STATE_DIR", "POO_CONFIG_DIR", "POO_NO_TELEMETRY", "POO_READ_ONLY"];
+        let keys = [
+            "POO_HOME",
+            "POO_STATE_DIR",
+            "POO_CONFIG_DIR",
+            "POO_CANCEL_FILE",
+            "POO_CLEAN_ONLY_UNDER",
+            "POO_NO_TELEMETRY",
+            "POO_READ_ONLY",
+        ];
         let old: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
         std::env::set_var("POO_HOME", base.join("poo-home"));
         std::env::remove_var("POO_STATE_DIR");
         std::env::remove_var("POO_CONFIG_DIR");
+        std::env::remove_var("POO_CANCEL_FILE");
+        std::env::remove_var("POO_CLEAN_ONLY_UNDER");
         std::env::set_var("POO_NO_TELEMETRY", "1");
         std::env::remove_var("POO_READ_ONLY");
         Self { _lock: lock, old, base }

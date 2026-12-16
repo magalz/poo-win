@@ -605,7 +605,9 @@ pub fn which_windows_in(bin: &str, path: &OsStr, pathext: &str, extra_dirs: &[Pa
     } else {
         exts.iter().map(|e| format!("{}{}", bin, e)).collect()
     };
-    let dirs = std::env::split_paths(path).filter(|d| !d.as_os_str().is_empty()).chain(extra_dirs.iter().cloned());
+    let dirs = std::env::split_paths(path)
+        .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
+        .chain(extra_dirs.iter().filter(|d| d.is_absolute()).cloned());
     for dir in dirs {
         for name in &names {
             if let Some(p) = find_file_case_insensitive(&dir, name) {
@@ -637,7 +639,9 @@ pub fn ps1_only_windows_in(bin: &str, path: &OsStr, extra_dirs: &[PathBuf]) -> O
         return find_file_case_insensitive(dir, &name);
     }
     let names = ps1_names(bin);
-    let dirs = std::env::split_paths(path).filter(|d| !d.as_os_str().is_empty()).chain(extra_dirs.iter().cloned());
+    let dirs = std::env::split_paths(path)
+        .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
+        .chain(extra_dirs.iter().filter(|d| d.is_absolute()).cloned());
     for dir in dirs {
         for name in &names {
             if let Some(p) = find_file_case_insensitive(&dir, name) {
@@ -745,14 +749,95 @@ pub fn build_command(argv: &[String]) -> Result<std::process::Command, String> {
 }
 
 #[cfg(windows)]
-fn cmd_exe() -> PathBuf {
-    if let Some(p) = std::env::var_os("COMSPEC").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return p;
-        }
+pub fn windows_dir() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    let mut buf = vec![0u16; 520];
+    let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n > 0 && n < buf.len() {
+        buf.truncate(n);
+        return PathBuf::from(OsString::from_wide(&buf));
     }
-    which("cmd").unwrap_or_else(|| PathBuf::from("cmd.exe"))
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// The Windows system directory (`System32`), from the OS rather than the environment.
+#[cfg(windows)]
+pub fn system32_dir() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = vec![0u16; 520];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n > 0 && n < buf.len() {
+        buf.truncate(n);
+        return PathBuf::from(OsString::from_wide(&buf));
+    }
+    windows_dir().join("System32")
+}
+
+#[cfg(windows)]
+pub fn system_exe(name: &str) -> PathBuf {
+    system32_dir().join(name)
+}
+
+#[cfg(windows)]
+pub fn windows_exe(name: &str) -> PathBuf {
+    windows_dir().join(name)
+}
+
+#[cfg(windows)]
+pub fn cmd_exe() -> PathBuf {
+    system_exe("cmd.exe")
+}
+
+/// The Windows PowerShell executable, preferring the OS install path over PATH.
+#[cfg(windows)]
+pub fn powershell_exe() -> PathBuf {
+    let system = system_exe("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    if system.is_file() {
+        return system;
+    }
+    which("powershell").unwrap_or_else(|| PathBuf::from("powershell.exe"))
+}
+
+/// Whether `path` currently has more than one hard link.
+#[cfg(unix)]
+pub fn hard_linked(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().is_some_and(|md| md.nlink() > 1)
+}
+
+#[cfg(windows)]
+pub fn hard_linked(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return false;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(h, &mut info) } != 0;
+    unsafe { CloseHandle(h) };
+    ok && info.nNumberOfLinks > 1
 }
 
 /// PATH for a tool poo runs: the tool's own folder first (a `#!/usr/bin/env node` script

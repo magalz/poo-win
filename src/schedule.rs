@@ -302,10 +302,17 @@ fn plist_home_vars(text: &str) -> Vec<(&'static str, String)> {
 #[cfg(windows)]
 const HOME_VARS: [&str; 3] = ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR"];
 
+#[cfg(windows)]
+const PROFILE_VARS: [&str; 6] = ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME"];
+
 /// The variables that pick which config and state a poo run uses.
 #[cfg(windows)]
 fn home_vars() -> Vec<(&'static str, String)> {
-    HOME_VARS.iter().filter_map(|v| std::env::var(v).ok().map(|x| (*v, x))).collect()
+    HOME_VARS
+        .iter()
+        .chain(PROFILE_VARS.iter())
+        .filter_map(|v| std::env::var(v).ok().filter(|x| !x.is_empty()).map(|x| (*v, x)))
+        .collect()
 }
 
 #[cfg(any(windows, test))]
@@ -317,8 +324,152 @@ const PROFILE_TAG_PREFIX: &str = "poo-scheduler profile: ";
 type EnvMap = BTreeMap<String, String>;
 
 #[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RealProfile {
+    userprofile: String,
+    appdata: String,
+    localappdata: String,
+}
+
+#[cfg(windows)]
+fn known_folder(id: &windows::core::GUID) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    let p = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+    let text = unsafe { p.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+    text.filter(|s| !s.is_empty())
+}
+
+#[cfg(windows)]
+fn real_profile() -> Option<RealProfile> {
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData};
+    Some(RealProfile {
+        userprofile: known_folder(&FOLDERID_Profile)?,
+        appdata: known_folder(&FOLDERID_RoamingAppData)?,
+        localappdata: known_folder(&FOLDERID_LocalAppData)?,
+    })
+}
+
+#[cfg(any(windows, test))]
+fn win_path_key(p: &str) -> String {
+    let raw = p.trim().trim_matches('"').replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut out = String::with_capacity(stripped.len());
+    let mut last_sep = false;
+    for c in stripped.to_ascii_lowercase().chars() {
+        if c == '\\' {
+            if !last_sep {
+                out.push(c);
+            }
+            last_sep = true;
+        } else {
+            out.push(c);
+            last_sep = false;
+        }
+    }
+    while out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    if out.len() == 2 && out.ends_with(':') {
+        out.push('\\');
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn same_win_path(a: &str, b: &str) -> bool {
+    win_path_key(a) == win_path_key(b)
+}
+
+#[cfg(any(windows, test))]
 fn env_map(env: &[(&'static str, String)]) -> EnvMap {
     env.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
+}
+
+#[cfg(any(windows, test))]
+fn effective_profile_env(raw: &EnvMap, real: &RealProfile) -> EnvMap {
+    let mut out = EnvMap::new();
+    for var in HOME_VARS {
+        if let Some(v) = raw.get(var).filter(|v| !v.is_empty()) {
+            out.insert(var.to_string(), v.clone());
+        }
+    }
+    let pick = |var: &str, canonical: &str| match raw.get(var).map(String::as_str).filter(|v| !v.is_empty()) {
+        Some(v) if same_win_path(v, canonical) => canonical.to_string(),
+        Some(v) => v.to_string(),
+        None => canonical.to_string(),
+    };
+    let userprofile = pick("USERPROFILE", &real.userprofile);
+    let appdata = pick("APPDATA", &real.appdata);
+    let localappdata = pick("LOCALAPPDATA", &real.localappdata);
+    let raw_drive = raw.get("HOMEDRIVE").map(String::as_str).filter(|v| !v.is_empty());
+    let raw_path = raw.get("HOMEPATH").map(String::as_str).filter(|v| !v.is_empty());
+    let raw_home_var = raw.get("HOME").map(String::as_str).filter(|v| !v.is_empty());
+    let effective_home = if raw.get("USERPROFILE").is_some_and(|v| !v.is_empty()) {
+        Some(userprofile.clone())
+    } else if raw_drive.is_some() || raw_path.is_some() {
+        let combined = format!("{}{}", raw_drive.unwrap_or(""), raw_path.unwrap_or(""));
+        Some(if same_win_path(&combined, &real.userprofile) { real.userprofile.clone() } else { combined })
+    } else {
+        raw_home_var.map(|v| {
+            if same_win_path(v, &real.userprofile) { real.userprofile.clone() } else { v.to_string() }
+        })
+    };
+    let profile = effective_home.as_deref().unwrap_or(&real.userprofile);
+    out.insert("USERPROFILE".into(), userprofile);
+    out.insert("APPDATA".into(), appdata);
+    out.insert("LOCALAPPDATA".into(), localappdata);
+    out.insert("HOME".into(), profile.to_string());
+    let (drive, path) = if raw_drive.is_some() || raw_path.is_some() {
+        (raw_drive.unwrap_or("").to_string(), raw_path.unwrap_or("").to_string())
+    } else if profile.len() >= 2 && profile.as_bytes()[1] == b':' {
+        (profile[..2].to_string(), profile[2..].to_string())
+    } else {
+        (String::new(), profile.to_string())
+    };
+    out.insert("HOMEDRIVE".into(), drive);
+    out.insert("HOMEPATH".into(), path);
+    out
+}
+
+#[cfg(any(windows, test))]
+fn profile_override_reason(raw: &EnvMap, real: &RealProfile) -> Option<&'static str> {
+    let get = |k: &str| raw.get(k).map(String::as_str).filter(|v| !v.is_empty());
+    if let Some(v) = get("USERPROFILE") {
+        if !same_win_path(v, &real.userprofile) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    if let Some(v) = get("APPDATA") {
+        if !same_win_path(v, &real.appdata) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    if let Some(v) = get("LOCALAPPDATA") {
+        if !same_win_path(v, &real.localappdata) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    if get("HOMEDRIVE").is_some() || get("HOMEPATH").is_some() {
+        let combined = format!("{}{}", get("HOMEDRIVE").unwrap_or(""), get("HOMEPATH").unwrap_or(""));
+        if !same_win_path(&combined, &real.userprofile) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    let effective_home = get("USERPROFILE")
+        .map(String::from)
+        .or_else(|| {
+            (get("HOMEDRIVE").is_some() || get("HOMEPATH").is_some())
+                .then(|| format!("{}{}", get("HOMEDRIVE").unwrap_or(""), get("HOMEPATH").unwrap_or("")))
+        })
+        .or_else(|| get("HOME").map(String::from));
+    if let Some(home) = effective_home {
+        if !same_win_path(&home, &real.userprofile) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    None
 }
 
 #[cfg(any(windows, test))]
@@ -448,35 +599,64 @@ fn plan_agent(
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct MarkerInfo {
+    exe: String,
+    env: EnvMap,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct InstalledTask {
     tag: Option<String>,
-    marker_env: Option<EnvMap>,
+    marker: Option<MarkerInfo>,
     action_matches: bool,
 }
 
 #[cfg(any(windows, test))]
-fn installed_belongs_to_ours(installed: &InstalledTask, ours_env: &EnvMap, ours_tag: &str) -> bool {
-    if installed.marker_env.as_ref().is_some_and(|env| env != ours_env) {
+fn installed_belongs_to_ours(installed: &InstalledTask, ours_env: &EnvMap, ours_tag: &str, exe: &Path) -> bool {
+    if !installed.action_matches {
         return false;
     }
-    match &installed.tag {
-        Some(tag) => tag == ours_tag,
-        None => installed.marker_env.is_some() || installed.action_matches,
+    if let Some(tag) = &installed.tag {
+        if tag != ours_tag {
+            return false;
+        }
     }
+    if let Some(marker) = &installed.marker {
+        if &marker.env != ours_env {
+            return false;
+        }
+        if !same_win_path(&marker.exe, &exe.to_string_lossy()) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(any(windows, test))]
-fn plan_agent_windows(ours: &EnvMap, installed: Option<&InstalledTask>, any_enabled: bool, tmp: &Path, paths: &[PathBuf]) -> AgentPlan {
-    let ours_tag = profile_tag(ours);
+fn plan_agent_windows(
+    raw: &EnvMap,
+    real: &RealProfile,
+    exe: &Path,
+    installed: Option<&InstalledTask>,
+    any_enabled: bool,
+    tmp: &Path,
+    paths: &[PathBuf],
+) -> AgentPlan {
+    let ours = effective_profile_env(raw, real);
+    let ours_tag = profile_tag(&ours);
     if let Some(inst) = installed {
-        if !installed_belongs_to_ours(inst, ours, &ours_tag) {
+        if !installed_belongs_to_ours(inst, &ours, &ours_tag, exe) {
             return AgentPlan::Refuse(OTHER_PROFILE);
         }
     }
-    if ours.values().any(|v| path_throwaway(Path::new(v), tmp)) || paths.iter().any(|p| path_throwaway(p, tmp)) {
+    if profile_override_reason(raw, real).is_some() {
+        return AgentPlan::Refuse(OVERRIDDEN_PROFILE);
+    }
+    if raw.values().any(|v| path_throwaway(Path::new(v), tmp)) || paths.iter().any(|p| path_throwaway(p, tmp)) {
         return AgentPlan::Refuse(TEMP_PROFILE);
     }
-    if !ours.is_empty() {
+    if HOME_VARS.iter().any(|k| raw.get(*k).is_some_and(|v| !v.is_empty())) {
         return AgentPlan::Refuse(OVERRIDDEN_PROFILE);
     }
     if any_enabled {
@@ -563,24 +743,26 @@ fn windows_agent_state_at(folder: &str, name: &str, marker: &Path) -> Result<Opt
     else {
         return Ok(None);
     };
-    let marker_env = read_marker_at(marker).and_then(|m| {
+    let marker_info = read_marker_at(marker).and_then(|m| {
         if (m.folder.is_empty() || m.folder == folder) && (m.task.is_empty() || m.task == name) {
-            Some(m.env)
+            Some(MarkerInfo { exe: m.exe, env: m.env })
         } else {
             None
         }
     });
     let tag = description_tag(&info.description);
     let action_ok = windows_executable().is_some_and(|exe| action_matches(&info.path, &info.arguments, &exe));
-    Ok(Some(InstalledTask { tag, marker_env, action_matches: action_ok }))
+    Ok(Some(InstalledTask { tag, marker: marker_info, action_matches: action_ok }))
 }
 
 #[cfg(windows)]
 fn plan_windows(folder: &str, name: &str, any_enabled: bool, marker: &Path) -> Result<(AgentPlan, Option<InstalledTask>)> {
     let state = windows_agent_state_at(folder, name, marker)?;
-    let ours = env_map(&home_vars());
+    let real = real_profile().ok_or_else(|| anyhow!("Task Scheduler: could not determine the Windows profile folders"))?;
+    let raw = env_map(&home_vars());
+    let exe = windows_executable().unwrap_or_default();
     let paths = vec![crate::config::config_dir(), crate::config::state_dir()];
-    let plan = plan_agent_windows(&ours, state.as_ref(), any_enabled, &std::env::temp_dir(), &paths);
+    let plan = plan_agent_windows(&raw, &real, &exe, state.as_ref(), any_enabled, &std::env::temp_dir(), &paths);
     Ok((plan, state))
 }
 
@@ -604,7 +786,8 @@ fn install_agent_for(folder: &str, name: &str, marker: &Path) -> Result<PathBuf>
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(crate::util::home);
-    let env = env_map(&home_vars());
+    let real = real_profile().ok_or_else(|| anyhow!("Task Scheduler: could not determine the Windows profile folders"))?;
+    let env = effective_profile_env(&env_map(&home_vars()), &real);
     let description = profile_tag(&env);
     let spec = crate::task_scheduler::TaskSpec {
         folder,
@@ -1167,85 +1350,192 @@ mod tests {
         pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
     }
 
-    fn installed(tag: Option<String>, marker_env: Option<EnvMap>, action_ok: bool) -> InstalledTask {
-        InstalledTask { tag, marker_env, action_matches: action_ok }
+    fn real() -> RealProfile {
+        RealProfile {
+            userprofile: r"C:\Users\me".into(),
+            appdata: r"C:\Users\me\AppData\Roaming".into(),
+            localappdata: r"C:\Users\me\AppData\Local".into(),
+        }
+    }
+
+    fn default_raw() -> EnvMap {
+        map_of(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+            ("HOMEDRIVE", "C:"),
+            ("HOMEPATH", r"\Users\me"),
+            ("HOME", r"C:\Users\me"),
+        ])
+    }
+
+    fn test_exe() -> PathBuf {
+        PathBuf::from(r"C:\Tools\poo.exe")
+    }
+
+    fn installed(tag: Option<String>, marker: Option<MarkerInfo>, action_ok: bool) -> InstalledTask {
+        InstalledTask { tag, marker, action_matches: action_ok }
+    }
+
+    fn matching_marker(env: EnvMap) -> Option<MarkerInfo> {
+        Some(MarkerInfo { exe: r"C:\Tools\poo.exe".into(), env })
     }
 
     #[test]
     fn windows_planner_refuses_temporary_and_overridden_profiles() {
         let temp = map_of(&[("POO_HOME", "/tmp/poo-test")]);
-        assert_eq!(plan_agent_windows(&temp, None, true, Path::new("/tmp"), &[]), AgentPlan::Refuse(TEMP_PROFILE));
-        assert_eq!(plan_agent_windows(&temp, None, false, Path::new("/tmp"), &[]), AgentPlan::Refuse(TEMP_PROFILE));
-        let default = EnvMap::new();
+        let real = real();
+        let exe = test_exe();
+        assert_eq!(
+            plan_agent_windows(&temp, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(TEMP_PROFILE)
+        );
+        assert_eq!(
+            plan_agent_windows(&temp, &real, &exe, None, false, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(TEMP_PROFILE)
+        );
         let temp_paths = vec![PathBuf::from("/tmp/poo-state")];
         assert_eq!(
-            plan_agent_windows(&default, None, true, Path::new("/tmp"), &temp_paths),
+            plan_agent_windows(&default_raw(), &real, &exe, None, true, Path::new("/tmp"), &temp_paths),
             AgentPlan::Refuse(TEMP_PROFILE)
         );
         let overridden = map_of(&[("POO_HOME", "/home/me/.poo-alt")]);
         assert_eq!(
-            plan_agent_windows(&overridden, None, true, Path::new("/tmp"), &[]),
+            plan_agent_windows(&overridden, &real, &exe, None, true, Path::new("/tmp"), &[]),
             AgentPlan::Refuse(OVERRIDDEN_PROFILE)
         );
         assert_eq!(
-            plan_agent_windows(&overridden, None, false, Path::new("/tmp"), &[]),
+            plan_agent_windows(&overridden, &real, &exe, None, false, Path::new("/tmp"), &[]),
             AgentPlan::Refuse(OVERRIDDEN_PROFILE)
+        );
+        for (key, value) in [
+            ("APPDATA", r"C:\Temp\roaming"),
+            ("LOCALAPPDATA", r"C:\Temp\local"),
+            ("USERPROFILE", r"C:\Temp\profile"),
+            ("HOMEDRIVE", "D:"),
+            ("HOMEPATH", r"\Temp\profile"),
+            ("HOME", r"C:\Temp\home"),
+        ] {
+            let mut raw = default_raw();
+            if key == "HOME" {
+                raw.remove("USERPROFILE");
+                raw.remove("HOMEDRIVE");
+                raw.remove("HOMEPATH");
+            }
+            raw.insert(key.to_string(), value.to_string());
+            assert_eq!(
+                plan_agent_windows(&raw, &real, &exe, None, true, Path::new("/tmp"), &[]),
+                AgentPlan::Refuse(OVERRIDDEN_PROFILE),
+                "overridden {} must be refused",
+                key
+            );
+        }
+        let mut defaults = default_raw();
+        defaults.insert("HOME".into(), "/c/Users/me".into());
+        assert_eq!(
+            plan_agent_windows(&defaults, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Install,
+            "a shell HOME that poo never consults is not an override"
         );
     }
 
     #[test]
     fn windows_other_profiles_and_foreign_tasks_are_refused() {
-        let ours = EnvMap::new();
+        let real = real();
+        let exe = test_exe();
+        let raw = default_raw();
+        let ours = effective_profile_env(&raw, &real);
         let theirs = map_of(&[("POO_HOME", "/home/me/.poo-dev")]);
         let other_tag = installed(Some(profile_tag(&theirs)), None, true);
         assert_eq!(
-            plan_agent_windows(&ours, Some(&other_tag), true, Path::new("/tmp"), &[]),
+            plan_agent_windows(&raw, &real, &exe, Some(&other_tag), true, Path::new("/tmp"), &[]),
             AgentPlan::Refuse(OTHER_PROFILE)
         );
         assert_eq!(
-            plan_agent_windows(&ours, Some(&other_tag), false, Path::new("/tmp"), &[]),
+            plan_agent_windows(&raw, &real, &exe, Some(&other_tag), false, Path::new("/tmp"), &[]),
             AgentPlan::Refuse(OTHER_PROFILE)
         );
-        let other_marker = installed(None, Some(theirs.clone()), true);
+        let other_marker = installed(None, matching_marker(theirs.clone()), true);
         assert_eq!(
-            plan_agent_windows(&ours, Some(&other_marker), true, Path::new("/tmp"), &[]),
+            plan_agent_windows(&raw, &real, &exe, Some(&other_marker), true, Path::new("/tmp"), &[]),
             AgentPlan::Refuse(OTHER_PROFILE)
         );
         let foreign_action = installed(None, None, false);
         assert_eq!(
-            plan_agent_windows(&ours, Some(&foreign_action), true, Path::new("/tmp"), &[]),
+            plan_agent_windows(&raw, &real, &exe, Some(&foreign_action), true, Path::new("/tmp"), &[]),
             AgentPlan::Refuse(OTHER_PROFILE)
         );
-        let marker_mismatch = installed(Some(profile_tag(&ours)), Some(theirs), true);
+        let marker_mismatch = installed(Some(profile_tag(&ours)), matching_marker(theirs), true);
         assert_eq!(
-            plan_agent_windows(&ours, Some(&marker_mismatch), false, Path::new("/tmp"), &[]),
+            plan_agent_windows(&raw, &real, &exe, Some(&marker_mismatch), false, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE)
+        );
+        let exe_mismatch = installed(
+            Some(profile_tag(&ours)),
+            Some(MarkerInfo { exe: r"C:\Old\poo.exe".into(), env: ours.clone() }),
+            true,
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&exe_mismatch), true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE),
+            "a marker for another executable is refused"
+        );
+        let tag_with_bad_action = installed(Some(profile_tag(&ours)), None, false);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&tag_with_bad_action), true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE),
+            "a matching description tag does not excuse a foreign action"
+        );
+        let marker_with_bad_action = installed(None, matching_marker(ours.clone()), false);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&marker_with_bad_action), false, Path::new("/tmp"), &[]),
             AgentPlan::Refuse(OTHER_PROFILE)
         );
     }
 
     #[test]
     fn windows_matching_profile_installs_refreshes_and_uninstalls() {
-        let ours = EnvMap::new();
+        let real = real();
+        let raw = default_raw();
+        let exe = test_exe();
+        let ours = effective_profile_env(&raw, &real);
         let tag = Some(profile_tag(&ours));
         let matching_tag = installed(tag, None, true);
-        let matching_marker = installed(None, Some(ours.clone()), false);
+        let matching_marker = installed(None, matching_marker(ours.clone()), true);
         let matching_action = installed(None, None, true);
-        assert_eq!(plan_agent_windows(&ours, None, true, Path::new("/tmp"), &[]), AgentPlan::Install);
-        assert_eq!(plan_agent_windows(&ours, Some(&matching_tag), true, Path::new("/tmp"), &[]), AgentPlan::Install);
-        assert_eq!(plan_agent_windows(&ours, Some(&matching_marker), true, Path::new("/tmp"), &[]), AgentPlan::Install);
         assert_eq!(
-            plan_agent_windows(&ours, Some(&matching_tag), false, Path::new("/tmp"), &[]),
+            plan_agent_windows(&raw, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Install
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_tag), true, Path::new("/tmp"), &[]),
+            AgentPlan::Install
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_marker), true, Path::new("/tmp"), &[]),
+            AgentPlan::Install
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_tag), false, Path::new("/tmp"), &[]),
             AgentPlan::Uninstall
         );
         assert_eq!(
-            plan_agent_windows(&ours, Some(&matching_marker), false, Path::new("/tmp"), &[]),
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_marker), false, Path::new("/tmp"), &[]),
             AgentPlan::Uninstall
         );
         assert_eq!(
-            plan_agent_windows(&ours, Some(&matching_action), false, Path::new("/tmp"), &[]),
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_action), false, Path::new("/tmp"), &[]),
             AgentPlan::Uninstall
         );
-        assert_eq!(plan_agent_windows(&ours, None, false, Path::new("/tmp"), &[]), AgentPlan::None);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, None, false, Path::new("/tmp"), &[]),
+            AgentPlan::None
+        );
+        assert_ne!(
+            profile_tag(&effective_profile_env(&map_of(&[("APPDATA", r"C:\Other")]), &real)),
+            profile_tag(&ours),
+            "profile selectors feed the profile tag"
+        );
     }
 
     #[test]
@@ -1319,8 +1609,9 @@ mod tests {
         assert_eq!(saved.task, name);
         assert_eq!(saved.exe.to_lowercase(), exe.to_string_lossy().to_lowercase());
         let state = windows_agent_state_at(&folder, name, &marker).unwrap().expect("installed state");
-        let env = env_map(&home_vars());
-        assert!(installed_belongs_to_ours(&state, &env, &profile_tag(&env)));
+        let real = real_profile().expect("real profile");
+        let env = effective_profile_env(&env_map(&home_vars()), &real);
+        assert!(installed_belongs_to_ours(&state, &env, &profile_tag(&env), &exe));
         uninstall_agent_for(&folder, name, &marker).expect("uninstall scheduler task");
         assert!(!crate::task_scheduler::task_exists(&folder, name).unwrap());
         assert!(!marker.exists(), "scheduler marker should be removed");

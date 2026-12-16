@@ -11,15 +11,20 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, SYSTEMTIME};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileStandardInfo, FileTimeToLocalFileTime, GetDiskFreeSpaceExW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFileType, LockFileEx, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_STANDARD_INFO, FILE_TYPE_PIPE, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
+    GetFileInformationByHandleEx, GetFileType, LockFileEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TYPE_PIPE, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 
 pub fn home() -> PathBuf {
@@ -198,14 +203,83 @@ pub fn try_lock_exclusive(file: &std::fs::File) -> bool {
     }
 }
 
-fn start(target: &OsStr) -> std::io::Result<bool> {
-    Ok(Command::new("cmd").args(["/C", "start", ""]).arg(target).status()?.success())
+/// Whether `path` is a reparse point or cloud placeholder (symlink, junction, mount point,
+/// placeholder) without following it. Missing paths are not reparse points.
+pub fn is_reparse_or_cloud(path: &Path) -> bool {
+    let w = wide(path.as_os_str());
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return false;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(h, &mut info) } != 0;
+    unsafe { CloseHandle(h) };
+    if !ok {
+        return false;
+    }
+    let attrs = info.dwFileAttributes;
+    attrs
+        & (FILE_ATTRIBUTE_REPARSE_POINT
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_OFFLINE)
+        != 0
+}
+
+/// What one ShellExecuteW call opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellRequest {
+    pub verb: String,
+    pub file: OsString,
+    pub params: Option<OsString>,
+}
+
+/// Opens `url` with its registered handler; the verb, target and parameters reach
+/// `ShellExecuteW` without a shell parsing them, so `&`, quotes and spaces stay literal.
+pub fn open_url_request(url: &str) -> ShellRequest {
+    ShellRequest { verb: "open".into(), file: OsString::from(url), params: None }
+}
+
+/// Opens `path` with `app`, passing the path as a separate parameter.
+pub fn open_with_request(app: &str, path: &Path) -> ShellRequest {
+    ShellRequest { verb: "open".into(), file: OsString::from(app), params: Some(path.as_os_str().to_os_string()) }
+}
+
+fn run_shell(request: &ShellRequest) -> std::io::Result<bool> {
+    let verb = wide(OsStr::new(&request.verb));
+    let file = wide(&request.file);
+    let params = request.params.as_ref().map(|p| wide(p));
+    let params = match &params {
+        Some(p) => PCWSTR(p.as_ptr()),
+        None => PCWSTR::null(),
+    };
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            params,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    Ok(result.0 as isize > 32)
 }
 
 pub fn open_url(url: &str) -> std::io::Result<bool> {
-    start(OsStr::new(url))
+    run_shell(&open_url_request(url))
 }
 
 pub fn open_with(app: &str, path: &Path) -> std::io::Result<bool> {
-    Ok(Command::new("cmd").args(["/C", "start", ""]).arg(app).arg(path).status()?.success())
+    run_shell(&open_with_request(app, path))
 }
