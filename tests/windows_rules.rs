@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 use poo::catalog::{self, is_platform, os_matches};
+use poo::model::RuleKind;
 use poo::config::Config;
 use poo::model::Cost;
 use std::ffi::OsString;
@@ -118,6 +119,21 @@ fn expected_windows_rules_are_present() {
         "windows.wer-reports",
     ] {
         assert!(cat.rule(id).is_some(), "missing windows rule {}", id);
+    }
+}
+
+#[test]
+fn windows_rules_are_path_or_provider_rules_and_need_no_generic_artifact_fixtures() {
+    let cat = load_clean();
+    let windows: Vec<_> = cat.rules.iter().filter(|r| r.id.starts_with("windows.")).collect();
+    assert!(windows.len() >= 45, "expected all Windows rules, found {}", windows.len());
+    for r in windows {
+        assert_ne!(r.kind, RuleKind::Artifact, "{} is an artifact rule and may need matcher fixtures", r.id);
+        assert!(
+            !r.names.raw.iter().any(|n| poo::contrib::GENERIC_NAMES.contains(&n.as_str())),
+            "{} has a generic name and needs fixtures",
+            r.id
+        );
     }
 }
 
