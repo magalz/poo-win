@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the landing page (poo.morajabi.com) into OUT (default _site): the page, the
-# icon, a social preview image, and install.sh at /install so `curl -fsSL poo.morajabi.com/install | sh` works.
+# icon, a social preview image, install.sh at /install and install.ps1 at /install.ps1.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/_site}"
@@ -11,4 +11,5 @@ cp "$ROOT"/site/images/* "$OUT/images/"
 cp -R "$ROOT/site/fonts" "$ROOT/site/audio" "$OUT/"
 cp "$ROOT/install.sh" "$OUT/install"
 cp "$ROOT/install.sh" "$OUT/install.sh"
+cp "$ROOT/install.ps1" "$OUT/install.ps1"
 echo "site in $OUT"
