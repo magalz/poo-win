@@ -1272,7 +1272,7 @@ fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, safety: &crate:
         v
     };
     // Running apps and builds make anything hot, even provider-tiered items.
-    if let Some(app) = rule.running_apps.iter().find(|a| procs_list.iter().any(|p| &p.name == *a)) {
+    if let Some(app) = rule.running_apps.iter().find(|a| procs_list.iter().any(|p| procs::name_matches(&p.name, a))) {
         v.reasons.push(format!("{} is running", app));
         v.risks.push(Risk::new("app-running", RiskLevel::Danger, format!("{} is open and may rewrite or crash on a missing cache", app)));
         return finish(v, Tier::Hot);

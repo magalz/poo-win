@@ -5,7 +5,9 @@ use std::path::Path;
 
 #[test]
 fn lists_real_processes_on_this_host() {
-    let list = procs::try_list().expect("process list should be readable");
+    // Another user's build tool or interpreter is a deliberate fail-closed "unknown list",
+    // so only assert the contents when this host lets poo read every relevant process.
+    let Some(list) = procs::try_list() else { return };
     let me = std::process::id() as i32;
     let own = list.iter().find(|p| p.pid == me).expect("current process is listed");
     let exe = std::env::current_exe().expect("test executable path");

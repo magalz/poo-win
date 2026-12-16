@@ -616,7 +616,9 @@ fn run_guards(item: &Item, cat: &Catalog, procs_list: &[Proc]) -> Result<(), Str
         match g.kind.as_str() {
             "process" => {
                 // A guard's own names keep the whole project.
-                let hit = procs_list.iter().find(|p| p.works_in(scope) && (g.names.contains(&p.name) || g.names.contains(&p.tool)));
+                let hit = procs_list.iter().find(|p| {
+                    p.works_in(scope) && g.names.iter().any(|n| procs::name_matches(&p.name, n) || procs::name_matches(&p.tool, n))
+                });
                 if let Some(p) = hit {
                     return Err(format!("{} (pid {}) is running in {}", p.tool, p.pid, tilde(scope)));
                 }
@@ -1608,7 +1610,7 @@ pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc
         warnings.push(e);
     }
     // An app the rule names, started since the scan: same level as the scan's risk.
-    let running_app = cat.rule(&item.rule).and_then(|r| r.running_apps.iter().find(|a| procs_list.iter().any(|p| &p.name == *a)));
+    let running_app = cat.rule(&item.rule).and_then(|r| r.running_apps.iter().find(|a| procs_list.iter().any(|p| procs::name_matches(&p.name, a))));
     if let Some(app) = running_app {
         let e = format!("{} is open and may rewrite or crash on a missing cache", app);
         if opts.mode < RiskLevel::Danger {

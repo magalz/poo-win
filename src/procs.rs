@@ -1434,6 +1434,19 @@ pub fn is_presence(name: &str) -> bool {
     PRESENCE.iter().any(|t| *t == normalized)
 }
 
+/// Whether a running process's reported name is the one a rule, guard or hint expects.
+/// Windows reports lowercased image names without `.exe`; rules keep their usual spelling.
+pub fn name_matches(process: &str, expected: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows_tool_name(process) == windows_tool_name(expected)
+    }
+    #[cfg(not(windows))]
+    {
+        process == expected
+    }
+}
+
 /// Build processes working inside `path` or naming a path inside it.
 pub fn builds_inside<'a>(procs: &'a [Proc], path: &std::path::Path, extra: &[String]) -> Vec<&'a Proc> {
     procs
@@ -1791,5 +1804,13 @@ mod windows_tests {
         assert!(!unreadable_known_build_tool_is_unknown("msbuild", true, true));
         assert!(!unreadable_known_build_tool_is_unknown("explorer.exe", false, false));
         assert!(!unreadable_known_build_tool_is_unknown("chrome", false, false));
+    }
+
+    #[test]
+    fn rule_app_names_match_windows_process_names_case_insensitively() {
+        assert!(name_matches("chrome", "Chrome"));
+        assert!(name_matches("codex", "Codex"));
+        assert!(name_matches("cursor", "Cursor.exe"));
+        assert!(!name_matches("chrome", "Chromium"));
     }
 }

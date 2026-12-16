@@ -328,8 +328,8 @@ pub fn alive<'a>(procs: &'a [Proc], pid: i32, process: Option<&str>) -> Option<&
         p.pid == pid
             && process.map_or(true, |want| {
                 let w = want.to_lowercase();
-                let (n, t) = (p.name.to_lowercase(), p.tool.to_lowercase());
-                n == w || t == w || (n.len() >= 15 && w.starts_with(&n))
+                let n = p.name.to_lowercase();
+                crate::procs::name_matches(&p.name, want) || crate::procs::name_matches(&p.tool, want) || (n.len() >= 15 && w.starts_with(&n))
             })
     })
 }

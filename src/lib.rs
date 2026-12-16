@@ -27,6 +27,8 @@ pub mod procs;
 pub mod providers;
 pub mod scan;
 pub mod schedule;
+#[cfg(windows)]
+pub mod task_scheduler;
 pub mod telemetry;
 pub mod tui;
 pub mod update;

@@ -19,13 +19,13 @@ scope: [windows-port, release]
 3. **Per-user CLI zip and NSIS installer with optional Authenticode keys and signed updater:** Matches the approved no-admin flow and can degrade safely to clearly marked unsigned dry-run artifacts.
 
 ## Decision
-Publish `poo-x86_64-pc-windows-msvc.zip` and a per-user NSIS installer for the Tauri app. Provide `install.ps1` for per-user installation of the CLI without admin. Sign Windows binaries and installers with Authenticode when signing keys are configured, and sign the Tauri updater. Unsigned dry-run artifacts are clearly marked as such, and no auto-update release is published without keys.
+Publish `poo-x86_64-pc-windows-msvc.zip` and a per-user NSIS installer for the Tauri app. Provide `install.ps1` for per-user installation of the CLI without admin (to `%LOCALAPPDATA%\Programs\poo-cli\bin`; the desktop app manages its own `%LOCALAPPDATA%\Programs\Poo` folder and bundled sidecar). Sign Windows binaries and installers with Authenticode when signing keys are configured, and sign the Tauri updater. Unsigned dry-run artifacts are clearly marked as such and kept out of `latest.json`, so no auto-update release is published without keys.
 
 ## Consequences
 - **Positive:** Users install and update without admin, releases stay verifiable when keys exist, and dry runs cannot silently enable unverifiable auto-updates.
 - **Negative / risks:** Signing keys and updater secrets must be managed in CI; missing keys limit release distribution to marked artifacts, and NSIS per-user install must be verified on a clean VM.
 
 ## Verification and links
-- **Code / contracts:** `.github/workflows/release.yml`, `scripts/release.sh`, `docs/releasing.md`, `install.ps1` (planned), Tauri bundle configuration (planned)
-- **Tests:** the `windows` job being added to `.github/workflows/ci.yml` in Wave 0 (not yet present); Windows release job in `.github/workflows/release.yml` (planned); release dry-run check (planned)
+- **Code / contracts:** `.github/workflows/release.yml` (`windows-cli` job), `.github/workflows/ci.yml` (`windows` job), `scripts/release-manifest.py`, `install.ps1`, Tauri bundle configuration (planned)
+- **Tests:** Windows CI job (added); Windows release job (added, not yet run); release dry-run check (planned)
 - **Tracker:** none
