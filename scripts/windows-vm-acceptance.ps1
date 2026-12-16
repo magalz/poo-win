@@ -33,7 +33,7 @@ function Invoke-PooJson([string]$Exe, [string[]]$Arguments) {
     $code = $LASTEXITCODE
     $text = ($raw | Out-String).Trim()
     $parsed = $null
-    if ($text) { try { $parsed = $text | ConvertFrom-Json -Depth 100 } catch { } }
+    if ($text) { try { $parsed = $text | ConvertFrom-Json } catch { } }
     [pscustomobject]@{ code = $code; text = $text; json = $parsed }
 }
 
