@@ -123,7 +123,7 @@ Step 'bundled CLI in an isolated profile' {
     $secondItem = Join-Path $sb 'target'
     New-Item -ItemType Directory -Force -Path (Join-Path $secondItem 'debug') | Out-Null
     Set-Content -LiteralPath (Join-Path $secondItem '.rustc_info.json') -Value '{}' -Encoding ASCII
-    [IO.File]::WriteAllBytes((Join-Path $secondItem 'debugig.bin'), (New-Object byte[] 2000000))
+    [IO.File]::WriteAllBytes((Join-Path $secondItem 'debug\big.bin'), (New-Object byte[] 2000000))
     Get-ChildItem -LiteralPath $secondItem -Recurse -Force | ForEach-Object { $_.LastWriteTime = $old }
     (Get-Item -LiteralPath $secondItem).LastWriteTime = $old
     $scan2 = Invoke-PooJson $cli @('scan', '--root', (Join-Path $tmp 'sandbox'), '--json')
