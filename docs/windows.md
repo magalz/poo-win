@@ -234,6 +234,17 @@ release-note warning that automatic updates are not configured), or renames an u
 installer to `Poo_<version>_x64-setup-unsigned.exe` without an updater manifest. See
 `app-win/README.md` for build details and `docs/releasing.md` for the secrets table.
 
+## Live check on this machine
+
+The debug build of the app was launched against an isolated throwaway profile with a
+sandbox report, and the rendered WebView2 UI was inspected: first frame from the cached
+report, the overview (plans and clean buttons), Browse navigation and Settings all render
+and talk to the bundle through the typed commands; a second launch exits and focuses the
+running instance. Screenshots: [overview](images/windows-overview.png),
+[browse](images/windows-browse.png), [settings](images/windows-settings.png). This was a
+debug build without a real Authenticode certificate or signed updater; the clean-VM flow
+remains the release gate in [windows-acceptance.md](windows-acceptance.md).
+
 ## Acceptance
 
 A clean Windows 11 x64 VM checklist and the automated smoke script
