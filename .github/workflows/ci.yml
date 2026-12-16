@@ -52,6 +52,22 @@ jobs:
           sh install.sh | grep -q "^Reinstalling poo"
           test "$(ls -A "$POO_INSTALL_DIR")" = poo
 
+  # Windows CLI and engine. Tests run on NTFS sandboxes with throwaway POO_HOME directories;
+  # the Tauri app build joins this job once app-win lands.
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --all-targets
+      - name: core mods load without errors
+        run: cargo run --quiet -- mods validate --text
+
   # Unit tests plus tests/core.rs, tests/bulk.rs and tests/incremental.rs (macOS only),
   # then the app.
   macos:

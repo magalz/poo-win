@@ -34,10 +34,9 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
     let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
     let w = watched.clone();
     std::thread::spawn(move || crate::fsevents::watch(&w, 0.5, tx));
-    let parent = unsafe { libc::getppid() };
+    let parent = crate::platform::parent_pid();
     // Started with a pipe on stdin (the app): leave when it closes, even if the app crashed.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(0, &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO {
+    if crate::platform::stdin_is_pipe() {
         std::thread::spawn(|| {
             let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
             std::process::exit(0);
@@ -58,7 +57,7 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
     let mut held_since: Option<Instant> = None;
     loop {
         // Started by the app: leave with it.
-        if parent != 1 && unsafe { libc::getppid() } == 1 {
+        if crate::platform::parent_exited(parent) {
             return Ok(());
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
@@ -166,8 +165,6 @@ fn emit(json: bool, v: Value, human: &str) {
 
 /// Local wall-clock time as HH:MM:SS.
 fn clock(secs: i64) -> String {
-    let t = secs as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    let (h, m, s) = crate::platform::local_hms(secs);
+    format!("{:02}:{:02}:{:02}", h, m, s)
 }

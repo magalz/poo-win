@@ -2,7 +2,9 @@
 //! install script reads too. Package-manager installs are left to their manager.
 
 use crate::config::state_dir;
-use crate::util::{now, sha256_hex};
+use crate::util::now;
+#[cfg(unix)]
+use crate::util::sha256_hex;
 use crate::{REPO, VERSION};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -39,6 +41,7 @@ pub fn target_key() -> String {
     let os = match std::env::consts::OS {
         "macos" => "apple-darwin",
         "linux" => "unknown-linux-gnu",
+        "windows" => "pc-windows-msvc",
         o => o,
     };
     format!("cli-{}-{}", arch, os)
@@ -70,6 +73,16 @@ pub fn managed_by(exe: &Path) -> Option<String> {
     }
     if s.contains("/mise/installs/") {
         return Some("mise upgrade poo".into());
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("\\scoop\\apps\\") {
+        return Some("scoop update poo".into());
+    }
+    if lower.contains("\\microsoft\\winget\\packages\\") {
+        return Some("winget upgrade poo".into());
+    }
+    if lower.contains("\\chocolatey\\") {
+        return Some("choco upgrade poo".into());
     }
     // A cargo build is a developer's binary: replacing it with a release would hide their changes.
     if is_cargo_build(&s) {
@@ -142,39 +155,47 @@ fn install(m: &Manifest, force: bool) -> Result<String> {
     if !is_release_build() {
         bail!("{} is a development build of poo; it does not replace itself with a release. Build it again, or install a release (see the README)", exe.display());
     }
-    let key = target_key();
-    let url = m.assets.get(&key).with_context(|| format!("no release asset for {}", key))?;
-    let want = m.sha256.get(&key).with_context(|| format!("no checksum for {}", key))?;
-    let data = fetch(url)?;
-    let got = sha256_hex(&data);
-    if !got.eq_ignore_ascii_case(want) {
-        bail!("checksum mismatch for {} (expected {}, got {})", key, want, got);
+    #[cfg(not(unix))]
+    {
+        bail!("updating poo in place is not supported on Windows yet; download the release from GitHub and replace the binary");
     }
-    let dir = exe.parent().context("binary has no parent folder")?;
-    let staging = dir.join(format!(".poo-update-{}", std::process::id()));
-    // Staged next to the binary so the final rename is atomic; removed on every path.
-    let res = (|| -> Result<()> {
-        std::fs::create_dir_all(&staging).context("could not write next to the poo binary (try `sudo poo update`)")?;
-        let tarball = staging.join("poo.tar.gz");
-        std::fs::write(&tarball, &data)?;
-        let st = std::process::Command::new("tar")
-            .args(["-xzf", &tarball.to_string_lossy(), "-C", &staging.to_string_lossy()])
-            .status()?;
-        if !st.success() {
-            bail!("could not unpack the update");
+    #[cfg(unix)]
+    {
+        let key = target_key();
+        let url = m.assets.get(&key).with_context(|| format!("no release asset for {}", key))?;
+        let want = m.sha256.get(&key).with_context(|| format!("no checksum for {}", key))?;
+        let data = fetch(url)?;
+        let got = sha256_hex(&data);
+        if !got.eq_ignore_ascii_case(want) {
+            bail!("checksum mismatch for {} (expected {}, got {})", key, want, got);
         }
-        let new_bin = find_binary(&staging).context("update archive has no poo binary")?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&new_bin, &exe).context("could not replace the poo binary (permissions?)")?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&staging);
-    res?;
-    let _ = write_stamp(&Stamp { checked_at: now(), latest: m.version.clone(), updated_from: Some(VERSION.into()) });
-    Ok(m.version.clone())
+        let dir = exe.parent().context("binary has no parent folder")?;
+        let staging = dir.join(format!(".poo-update-{}", std::process::id()));
+        // Staged next to the binary so the final rename is atomic; removed on every path.
+        let res = (|| -> Result<()> {
+            std::fs::create_dir_all(&staging).context("could not write next to the poo binary (try `sudo poo update`)")?;
+            let tarball = staging.join("poo.tar.gz");
+            std::fs::write(&tarball, &data)?;
+            let st = std::process::Command::new("tar")
+                .args(["-xzf", &tarball.to_string_lossy(), "-C", &staging.to_string_lossy()])
+                .status()?;
+            if !st.success() {
+                bail!("could not unpack the update");
+            }
+            let new_bin = find_binary(&staging).context("update archive has no poo binary")?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::rename(&new_bin, &exe).context("could not replace the poo binary (permissions?)")?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&staging);
+        res?;
+        let _ = write_stamp(&Stamp { checked_at: now(), latest: m.version.clone(), updated_from: Some(VERSION.into()) });
+        Ok(m.version.clone())
+    }
 }
 
+#[cfg(unix)]
 fn find_binary(dir: &Path) -> Option<PathBuf> {
     for e in walk(dir) {
         if e.file_name().map(|n| n == "poo").unwrap_or(false) && e.is_file() {
@@ -184,6 +205,7 @@ fn find_binary(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
     if let Ok(rd) = std::fs::read_dir(dir) {
@@ -251,7 +273,8 @@ pub fn background_allowed() -> bool {
 
 /// A binary inside a cargo target folder (`target/debug/poo`, `target/<triple>/release/poo`).
 fn is_cargo_build(path: &str) -> bool {
-    path.contains("/target/") && (path.contains("/debug/") || path.contains("/release/"))
+    let p = path.replace('\\', "/");
+    p.contains("/target/") && (p.contains("/debug/") || p.contains("/release/"))
 }
 
 /// Called at the start of a command. Costs one small file read: when the last check is
@@ -280,9 +303,20 @@ pub fn background(auto: bool) -> Option<String> {
     match managed_by(&exe) {
         Some(mgr) => Some(format!("poo {} is available (you have {}). Update with {}.", st.latest, VERSION, mgr)),
         // The background run installs it, unless it can't write next to the binary.
-        None if auto && exe.parent().is_some_and(writable) => None,
-        None if auto => Some(format!("poo {} is available (you have {}). Run `sudo poo update`.", st.latest, VERSION)),
-        None => Some(format!("poo {} is available (you have {}). Run `poo update`.", st.latest, VERSION)),
+        None if auto && !cfg!(windows) && exe.parent().is_some_and(writable) => None,
+        None if auto => Some(format!("poo {} is available (you have {}). {}", st.latest, VERSION, update_hint(true))),
+        None => Some(format!("poo {} is available (you have {}). {}", st.latest, VERSION, update_hint(false))),
+    }
+}
+
+/// How to get a newer poo where it cannot replace itself.
+fn update_hint(auto: bool) -> &'static str {
+    if cfg!(windows) {
+        "Updating in place is not supported on Windows yet; download the release from GitHub."
+    } else if auto {
+        "Run `sudo poo update`."
+    } else {
+        "Run `poo update`."
     }
 }
 
@@ -294,17 +328,31 @@ fn writable(dir: &Path) -> bool {
 }
 
 fn spawn_background() {
-    use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return };
-    let _ = std::process::Command::new(exe)
-        .args(["update", "--background"])
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["update", "--background"])
         .env("POO_NO_UPDATE_CHECK", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        // Its own process group: Ctrl-C in the terminal does not reach it.
-        .process_group(0)
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    detach(&mut cmd);
+    let _ = cmd.spawn();
+}
+
+/// Starts the updater apart from this process and console.
+#[cfg(unix)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // Its own process group: Ctrl-C in the terminal does not reach it.
+    cmd.process_group(0);
+}
+
+#[cfg(windows)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
 }
 
 /// What `poo update --background` does: record the latest version and, when allowed,
@@ -315,7 +363,14 @@ pub fn background_run(auto: bool) -> Result<Option<String>> {
     if !auto || !newer(&m.version, VERSION) || manager().is_some() {
         return Ok(None);
     }
-    install(&m, false).map(Some)
+    #[cfg(not(unix))]
+    {
+        Ok(None)
+    }
+    #[cfg(unix)]
+    {
+        install(&m, false).map(Some)
+    }
 }
 
 #[cfg(test)]
@@ -328,6 +383,15 @@ mod tests {
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.1.0", "0.2.0"));
         assert!(newer("0.1.10", "0.1.9"));
+    }
+
+    #[test]
+    fn target_keys_name_the_platform() {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert_eq!(target_key(), "cli-x86_64-pc-windows-msvc");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(target_key(), "cli-aarch64-apple-darwin");
+        assert!(target_key().starts_with("cli-"));
     }
 
     #[test]
@@ -345,5 +409,8 @@ mod tests {
         assert!(managed_by(Path::new("/Users/me/.local/bin/poo")).is_none());
         assert!(managed_by(Path::new("/Users/me/dev/poo/target/debug/poo")).unwrap().contains("cargo"));
         assert!(managed_by(Path::new("/Users/me/dev/poo/target/aarch64-apple-darwin/release/poo")).unwrap().contains("cargo"));
+        assert!(managed_by(Path::new(r"C:\Users\me\dev\poo\target\debug\poo.exe")).unwrap().contains("cargo"));
+        assert!(managed_by(Path::new(r"C:\Users\me\scoop\apps\poo\current\poo.exe")).unwrap().contains("scoop"));
+        assert!(managed_by(Path::new(r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\poo\poo.exe")).unwrap().contains("winget"));
     }
 }

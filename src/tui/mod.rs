@@ -52,11 +52,13 @@ fn reduce_motion() -> bool {
 /// restoring the terminal, after any clean in flight stops between items.
 static QUIT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_quit_signal(_: libc::c_int) {
     QUIT.store(true, Ordering::SeqCst);
     clean::CANCEL.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
 fn install_quit_handler() {
     unsafe {
         for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
@@ -64,6 +66,9 @@ fn install_quit_handler() {
         }
     }
 }
+
+#[cfg(not(unix))]
+fn install_quit_handler() {}
 
 enum Msg {
     Report(Box<Report>),
@@ -186,11 +191,19 @@ fn start_clean(app: &mut App, tx: &Sender<Msg>, busy: &Arc<AtomicBool>, items: V
 }
 
 fn reveal(path: &str) {
-    let _ = std::process::Command::new("open")
-        .args(["-R", path])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.args(["-R", path]);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(format!("/select,{}", path));
+        c
+    };
+    let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 pub fn run(o: UiOptions) -> anyhow::Result<()> {

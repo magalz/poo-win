@@ -99,17 +99,24 @@ pub struct ItemResult {
 /// Set by SIGTERM/SIGINT: finish the item in flight, then stop.
 pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Lets a running clean stop between items when the app presses Cancel or you hit ^C.
+#[cfg(unix)]
 pub fn install_cancel_handler() {
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
     }
 }
+
+/// Lets a running clean stop between items when the app presses Cancel or you hit ^C.
+/// No signal handler is installed on Windows yet.
+#[cfg(windows)]
+pub fn install_cancel_handler() {}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CleanProgress {
@@ -158,7 +165,14 @@ pub const READ_ONLY_NOTE: &str = "POO_READ_ONLY is set: this was a dry run, noth
 /// outside that folder (and every virtual item). A folder that does not resolve refuses all.
 pub fn clean_only_under() -> Option<Result<PathBuf, String>> {
     let v = std::env::var_os("POO_CLEAN_ONLY_UNDER").filter(|v| !v.is_empty())?;
-    Some(std::fs::canonicalize(&v).map_err(|_| format!("POO_CLEAN_ONLY_UNDER `{}` does not exist; refusing everything", PathBuf::from(&v).display())))
+    #[cfg(windows)]
+    {
+        Some(crate::floor_windows::clean_only_under_value(&v))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(std::fs::canonicalize(&v).map_err(|_| format!("POO_CLEAN_ONLY_UNDER `{}` does not exist; refusing everything", PathBuf::from(&v).display())))
+    }
 }
 
 /// Never touched, in any mode.
@@ -169,6 +183,7 @@ pub const NEVER: &[&str] = &[
     "DeviceFS",
 ];
 
+#[cfg(not(windows))]
 /// System paths danger mode still refuses.
 const CRITICAL: &[&str] = &[
     "/", "/System", "/bin", "/sbin", "/usr", "/etc", "/private/etc", "/var", "/private/var",
@@ -176,6 +191,7 @@ const CRITICAL: &[&str] = &[
     "/private", "/private/var/db", "/Library/Apple", "/Library/Keychains", "/nix", "/usr/local",
 ];
 
+#[cfg(not(windows))]
 /// Whole trees danger mode never enters.
 const CRITICAL_TREES: &[&str] = &[
     "/System", "/bin", "/sbin", "/etc", "/private/etc", "/dev", "/Library/Apple", "/Library/Keychains",
@@ -186,26 +202,36 @@ const CRITICAL_TREES: &[&str] = &[
     "/usr/local/share",
 ];
 
+#[cfg(not(windows))]
 /// Trees under your home that poo never enters or deletes from, in any mode. OrbStack mounts
 /// container and VM filesystems at ~/OrbStack; their space lives in its disk image.
 const NEVER_HOME_TREES: &[&str] = &["OrbStack"];
 
+#[cfg(not(windows))]
 /// Symlinks macOS itself puts at the top of the disk; an ancestor through one of these is fine.
 const SYSTEM_LINKS: &[&str] = &["/var", "/tmp", "/etc"];
 
 /// The first folder above `p` that is a symlink, other than macOS's own /var, /tmp and /etc.
+/// On Windows, the first ancestor that is a reparse point or cloud placeholder.
 pub fn symlinked_ancestor(p: &Path) -> Option<PathBuf> {
-    let mut cur = PathBuf::new();
-    for c in p.parent()?.components() {
-        cur.push(c);
-        if SYSTEM_LINKS.iter().any(|s| Path::new(s) == cur) {
-            continue;
-        }
-        if std::fs::symlink_metadata(&cur).map_or(false, |m| m.file_type().is_symlink()) {
-            return Some(cur);
-        }
+    #[cfg(windows)]
+    {
+        return crate::floor_windows::reparse_ancestor(p);
     }
-    None
+    #[cfg(not(windows))]
+    {
+        let mut cur = PathBuf::new();
+        for c in p.parent()?.components() {
+            cur.push(c);
+            if SYSTEM_LINKS.iter().any(|s| Path::new(s) == cur) {
+                continue;
+            }
+            if std::fs::symlink_metadata(&cur).map_or(false, |m| m.file_type().is_symlink()) {
+                return Some(cur);
+            }
+        }
+        None
+    }
 }
 
 /// The app bundle `p` sits inside (not `p` itself when it is the bundle).
@@ -224,6 +250,7 @@ pub fn enclosing_app_bundle(p: &Path) -> Option<PathBuf> {
 /// The one way into an app bundle: a `versions` rule whose folder of versions lives inside
 /// one (browser framework versions), deleting a direct child of that folder. The provider
 /// itself always keeps the current version.
+#[cfg(not(windows))]
 fn bundle_exception(item: &Item, rule: Option<&crate::catalog::Rule>) -> bool {
     let Some(rule) = rule else { return false };
     if rule.kind != RuleKind::Provider || rule.provider.as_deref() != Some("versions") {
@@ -238,7 +265,7 @@ fn bundle_exception(item: &Item, rule: Option<&crate::catalog::Rule>) -> bool {
 
 /// Local snapshots are someone's backups: the only snapshot command poo runs is
 /// `tmutil deletelocalsnapshots <date>` for one Time Machine snapshot older than a day.
-fn snapshot_command_check(item: &Item) -> Result<(), String> {
+pub(crate) fn snapshot_command_check(item: &Item) -> Result<(), String> {
     let Some(cmd) = &item.action.command else { return Ok(()) };
     let bin = cmd.first().map(|b| Path::new(b).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
     let touches = |words: &[&str]| cmd.iter().any(|a| words.contains(&a.as_str()));
@@ -328,7 +355,11 @@ pub fn safe_configured_roots(roots: &[String]) -> Vec<PathBuf> {
             })
             .collect()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        crate::floor_windows::safe_configured_roots(roots)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = roots;
         vec![]
@@ -343,10 +374,31 @@ pub fn floor_check(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool, 
 /// The floor for an item and the rule that found it (what `clean` uses). `allowed_roots` must
 /// come from `safe_configured_roots`.
 pub fn floor_check_rule(item: &Item, rule: Option<&crate::catalog::Rule>, mode: RiskLevel, allowed_roots: &[PathBuf]) -> Result<Vec<String>, String> {
-    floor_check_inner(item, rule.map(|r| r.kind), rule.map_or(false, |r| r.system), bundle_exception(item, rule), mode, allowed_roots)
+    #[cfg(windows)]
+    {
+        floor_check_inner(item, rule.map(|r| r.kind), rule.map_or(false, |r| r.system), false, mode, allowed_roots)
+    }
+    #[cfg(not(windows))]
+    {
+        floor_check_inner(item, rule.map(|r| r.kind), rule.map_or(false, |r| r.system), bundle_exception(item, rule), mode, allowed_roots)
+    }
 }
 
 fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool, in_bundle_ok: bool, mode: RiskLevel, allowed_roots: &[PathBuf]) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        let _ = in_bundle_ok;
+        return crate::floor_windows::floor_check_env(
+            item,
+            rule_kind,
+            rule_system,
+            mode,
+            allowed_roots,
+            &crate::floor_windows::WinEnv::current(),
+        );
+    }
+    #[cfg(not(windows))]
+    {
     let mut warnings = vec![];
     let only_under = clean_only_under().transpose()?;
     if only_under.is_some() && item.path.contains("://") {
@@ -474,6 +526,7 @@ fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool
         return Err("is not a linked git worktree".into());
     }
     Ok(warnings)
+    }
 }
 
 /// Re-checks that an artifact still looks like what its rule describes.
@@ -584,6 +637,88 @@ fn run_guards(item: &Item, cat: &Catalog, procs_list: &[Proc]) -> Result<(), Str
 /// folder that cannot be renamed there (another volume) is erased in place, in parallel.
 /// Returns whether erasing continues in the background.
 fn delete_path(p: &Path, contents_only: bool, background: bool, bytes: u64) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        return delete_path_windows(p, contents_only, background, bytes);
+    }
+    #[cfg(not(windows))]
+    {
+        let md = match std::fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GONE.into()),
+            Err(e) => return Err(e.to_string()),
+        };
+        if contents_only {
+            let entries: Vec<PathBuf> = read_entries(p).into_iter().map(|e| e.path).collect();
+            return delete_entries(p, &entries, background, bytes);
+        }
+        if !md.is_dir() {
+            return std::fs::remove_file(p).map(|_| false).map_err(|e| e.to_string());
+        }
+        match crate::delete::bury(p, Some(bytes)) {
+            Ok(grave) => {
+                let mut errors = vec![];
+                let background = finish_burial(Some(grave), background, &mut errors);
+                match errors.pop() {
+                    None => Ok(background),
+                    Some(e) => Err(format!("moved to the graveyard but erasing failed: {}", e)),
+                }
+            }
+            // Gone between the check and the move: not something this clean freed.
+            Err(_) if std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Err(GONE.into()),
+            Err(_) => crate::delete::erase(p, false).map(|_| false),
+        }
+    }
+}
+
+/// Deletes `entries` (paths inside `p`): one graveyard entry holds them all, and one that
+/// cannot move is erased in place. Returns whether erasing continues in the background.
+fn delete_entries(p: &Path, entries: &[PathBuf], background: bool, bytes: u64) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        return delete_entries_windows(p, entries, background, bytes);
+    }
+    #[cfg(not(windows))]
+    {
+        if std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(GONE.into());
+        }
+        let mut staging = crate::delete::Staging::grave(p, Some(bytes)).ok();
+        let mut errors = vec![];
+        for e in entries {
+            if staging.as_mut().is_none_or(|s| s.take(e).is_err()) {
+                if let Err(err) = crate::delete::erase(e, false) {
+                    errors.push(err);
+                }
+            }
+        }
+        let buried = match staging {
+            Some(s) if !s.is_empty() => s.commit(None).ok(),
+            Some(s) => {
+                let _ = s.undo();
+                None
+            }
+            None => None,
+        };
+        let background = finish_burial(buried, background, &mut errors);
+        match errors.first() {
+            None => Ok(background),
+            Some(e) => Err(e.clone()),
+        }
+    }
+}
+
+#[cfg(windows)]
+const ERROR_NOT_SAME_DEVICE: i32 = 17;
+
+#[cfg(windows)]
+fn windows_missing(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(2 | 3)) || err.kind() == std::io::ErrorKind::NotFound
+}
+
+/// Deletes `p` on Windows, falling back to in-place erase only for provably cross-device failures.
+#[cfg(windows)]
+fn delete_path_windows(p: &Path, contents_only: bool, background: bool, bytes: u64) -> Result<bool, String> {
     let md = match std::fs::symlink_metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GONE.into()),
@@ -591,10 +726,10 @@ fn delete_path(p: &Path, contents_only: bool, background: bool, bytes: u64) -> R
     };
     if contents_only {
         let entries: Vec<PathBuf> = read_entries(p).into_iter().map(|e| e.path).collect();
-        return delete_entries(p, &entries, background, bytes);
+        return delete_entries_windows(p, &entries, background, bytes);
     }
     if !md.is_dir() {
-        return std::fs::remove_file(p).map(|_| false).map_err(|e| e.to_string());
+        return crate::delete::erase(p, false).map(|_| false);
     }
     match crate::delete::bury(p, Some(bytes)) {
         Ok(grave) => {
@@ -605,35 +740,59 @@ fn delete_path(p: &Path, contents_only: bool, background: bool, bytes: u64) -> R
                 Some(e) => Err(format!("moved to the graveyard but erasing failed: {}", e)),
             }
         }
-        // Gone between the check and the move: not something this clean freed.
-        Err(_) if std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Err(GONE.into()),
-        Err(_) => crate::delete::erase(p, false).map(|_| false),
+        Err(e) => {
+            if std::fs::symlink_metadata(p).is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound) {
+                return Err(GONE.into());
+            }
+            if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) {
+                return crate::delete::erase(p, false).map(|_| false);
+            }
+            Err(format!("could not move it to the graveyard: {}", e))
+        }
     }
 }
 
-/// Deletes `entries` (paths inside `p`): one graveyard entry holds them all, and one that
-/// cannot move is erased in place. Returns whether erasing continues in the background.
-fn delete_entries(p: &Path, entries: &[PathBuf], background: bool, bytes: u64) -> Result<bool, String> {
+/// Deletes entries inside `p` on Windows, staging them or erasing only provably cross-device entries.
+#[cfg(windows)]
+fn delete_entries_windows(p: &Path, entries: &[PathBuf], background: bool, bytes: u64) -> Result<bool, String> {
     if std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Err(GONE.into());
     }
-    let mut staging = crate::delete::Staging::grave(p, Some(bytes)).ok();
+    let mut staging = match crate::delete::Staging::grave(p, Some(bytes)) {
+        Ok(s) => s,
+        Err(e) => return Err(format!("could not prepare the graveyard staging area: {}", e)),
+    };
     let mut errors = vec![];
+    let mut take_failed = false;
     for e in entries {
-        if staging.as_mut().is_none_or(|s| s.take(e).is_err()) {
-            if let Err(err) = crate::delete::erase(e, false) {
-                errors.push(err);
+        match staging.take(e) {
+            Ok(()) => {}
+            Err(err) if windows_missing(&err) => {}
+            Err(err) if err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => {
+                if let Err(err) = crate::delete::erase(e, false) {
+                    errors.push(err);
+                }
+            }
+            Err(err) => {
+                errors.push(format!("could not move it to the graveyard staging area: {}", err));
+                take_failed = true;
+                break;
             }
         }
     }
-    let buried = match staging {
-        Some(s) if !s.is_empty() => s.commit(None).ok(),
-        Some(s) => {
-            let _ = s.undo();
-            None
+    let mut buried = None;
+    if take_failed {
+        if let Err(err) = staging.undo() {
+            errors.push(format!("could not put staged folders back: {}", err));
         }
-        None => None,
-    };
+    } else if !staging.is_empty() {
+        match staging.commit(None) {
+            Ok(grave) => buried = Some(grave),
+            Err(err) => errors.push(format!("could not commit the graveyard staging area: {}", err)),
+        }
+    } else if let Err(err) = staging.undo() {
+        errors.push(format!("could not clean up the graveyard staging area: {}", err));
+    }
     let background = finish_burial(buried, background, &mut errors);
     match errors.first() {
         None => Ok(background),
@@ -691,12 +850,13 @@ pub const GONE: &str = "already gone: something else removed it after poo checke
 
 /// The Trash for `p`: ~/.Trash on the home volume, the volume's own .Trashes/<uid> elsewhere
 /// (a rename cannot cross volumes).
-fn trash_dir_for(p: &Path) -> PathBuf {
+#[cfg(unix)]
+fn trash_dir_for(p: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
     let dev = |x: &Path| std::fs::symlink_metadata(x).ok().map(|m| m.dev());
     let pd = dev(p);
     if pd.is_none() || pd == dev(&home()) {
-        return home().join(".Trash");
+        return Ok(home().join(".Trash"));
     }
     let mut root = p;
     while let Some(parent) = root.parent() {
@@ -705,15 +865,22 @@ fn trash_dir_for(p: &Path) -> PathBuf {
         }
         root = parent;
     }
-    root.join(".Trashes").join(unsafe { libc::getuid() }.to_string())
+    Ok(root.join(".Trashes").join(unsafe { libc::getuid() }.to_string()))
 }
 
+/// The Trash for `p`. Not supported on Windows.
+#[cfg(windows)]
+fn trash_dir_for(_p: &Path) -> Result<PathBuf, String> {
+    Err("Trash is not yet supported on Windows".into())
+}
+
+#[cfg(unix)]
 fn trash_path(p: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GONE.into()),
         _ => {}
     }
-    let trash = trash_dir_for(p);
+    let trash = trash_dir_for(p)?;
     let _ = std::fs::create_dir_all(&trash);
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "item".into());
     let mut target = trash.join(&name);
@@ -723,6 +890,11 @@ fn trash_path(p: &Path) -> Result<(), String> {
         n += 1;
     }
     std::fs::rename(p, &target).map_err(|e| format!("could not move to Trash: {}", e))
+}
+
+#[cfg(windows)]
+fn trash_path(p: &Path) -> Result<(), String> {
+    trash_dir_for(p).map(|_| ())
 }
 
 /// Erases what earlier cleans left in the graveyard, waiting for a reaper already at it.
@@ -1120,12 +1292,23 @@ fn remove_worktree_steps(item: &Item, cat: &Catalog, opts: &CleanOptions, notes:
     }
 }
 
+#[cfg(unix)]
+fn device_of(p: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(p).ok().map(|m| m.dev())
+}
+
+#[cfg(windows)]
+/// The volume identity of `p` on Windows, from its volume serial number.
+pub fn device_of(p: &Path) -> Option<u64> {
+    crate::fsutil::dev_of(p)
+}
+
 /// Moves a worktree's ignored folders into a staging area on the same volume, so removing the
 /// worktree leaves git only the checked-in files. Only real folders inside the worktree (no
 /// symlink on the way, same volume) move; a folder that cannot move stays for git to delete.
 fn stage_ignored(wt: &Path, listing: Option<&[u8]>) -> Option<crate::delete::Staging> {
-    let dev = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| std::os::unix::fs::MetadataExt::dev(&m));
-    let wt_dev = dev(wt)?;
+    let wt_dev = device_of(wt)?;
     let dirs: Vec<PathBuf> = git::ignored_dirs_in(wt, listing?)
         .into_iter()
         .filter(|d| {
@@ -1137,7 +1320,7 @@ fn stage_ignored(wt: &Path, listing: Option<&[u8]>) -> Option<crate::delete::Sta
             let mut cur = wt.to_path_buf();
             rel.components().all(|c| {
                 cur.push(c);
-                std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) && dev(&cur) == Some(wt_dev)
+                std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) && device_of(&cur) == Some(wt_dev)
             })
         })
         .collect();
@@ -1654,7 +1837,7 @@ fn docker_commands_match_the_pinned_context_by_program_name() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[test]
 fn external_volume_roots_are_folders_on_a_non_boot_volume() {
     let (boot, ext) = (16777229, 16777240);

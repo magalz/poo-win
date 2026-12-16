@@ -11,7 +11,7 @@ scope: [windows-port, release]
 # ADR-009: Windows release assets, per-user install, signing and updater
 
 ## Context
-Existing releases are built by `.github/workflows/release.yml` and `scripts/release.sh`, publishing macOS/Linux archives, `Poo.app.zip`, `latest.json`, `appcast.xml` and `SHA256SUMS`, with optional macOS signing and notarization described in `docs/releasing.md`. The Windows 11 x64 port must add a CLI archive, a per-user desktop installer that works without admin, Authenticode signing and a signed Tauri updater, without shipping unsigned artifacts as trusted auto-updates.
+`scripts/release.sh` tags `origin/main` and pushes the tag; `.github/workflows/release.yml` then builds and publishes macOS/Linux archives, `Poo.app.zip`, `latest.json`, `appcast.xml` and `SHA256SUMS`, with optional macOS signing and notarization described in `docs/releasing.md`. The Windows 11 x64 port must add a CLI archive, a per-user desktop installer that works without admin, Authenticode signing and a signed Tauri updater, without shipping unsigned artifacts as trusted auto-updates.
 
 ## Options considered
 1. **Machine-wide MSI installer with admin:** Familiar enterprise packaging, but requires elevation and contradicts the per-user, no-admin requirement.
@@ -27,5 +27,5 @@ Publish `poo-x86_64-pc-windows-msvc.zip` and a per-user NSIS installer for the T
 
 ## Verification and links
 - **Code / contracts:** `.github/workflows/release.yml`, `scripts/release.sh`, `docs/releasing.md`, `install.ps1` (planned), Tauri bundle configuration (planned)
-- **Tests:** Windows job in `.github/workflows/ci.yml`; release dry-run check (planned)
+- **Tests:** the `windows` job being added to `.github/workflows/ci.yml` in Wave 0 (not yet present); Windows release job in `.github/workflows/release.yml` (planned); release dry-run check (planned)
 - **Tracker:** none

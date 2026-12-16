@@ -421,7 +421,7 @@ fn path_candidates(cat: &Catalog) -> Vec<(PathBuf, &Rule, bool)> {
         .par_iter()
         .map(|&i| {
             let (p, r, _) = &found[i];
-            let Some(dev) = std::fs::symlink_metadata(p).ok().filter(|m| m.is_dir()).map(|m| std::os::unix::fs::MetadataExt::dev(&m)) else {
+            let Some(dev) = std::fs::symlink_metadata(p).ok().filter(|m| m.is_dir()).map(|m| crate::platform::file_meta(p, &m).dev) else {
                 return (i, None, vec![]);
             };
             let entries = read_entries_lite(p);
@@ -2322,9 +2322,8 @@ fn brew_signature() -> String {
     }
     let Some(brew) = crate::util::which("brew") else { return String::new() };
     let Some(prefix) = brew.parent().and_then(|b| b.parent()) else { return String::new() };
-    use std::os::unix::fs::MetadataExt;
     // Nanoseconds: an install in the same second as the last scan still changes it.
-    let stamp = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| (m.mtime(), m.mtime_nsec()));
+    let stamp = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| crate::platform::mtime_pair(&m));
     let mut sig: Vec<(String, (i64, i64))> = vec![];
     for d in ["Cellar", "Caskroom"] {
         let dir = prefix.join(d);
@@ -2992,7 +2991,6 @@ const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 /// report.json, so they take turns (`state/scan.lock`). With `reuse`, a report that another
 /// scan saved after this one asked serves instead of scanning again.
 pub fn scan_turn(reuse: bool) -> ScanTurn {
-    use std::os::unix::io::AsRawFd;
     if HOLDING.with(|h| h.get()) {
         return ScanTurn::Go(ScanLock(None));
     }
@@ -3004,7 +3002,7 @@ pub fn scan_turn(reuse: bool) -> ScanTurn {
         return ScanTurn::Go(ScanLock(None));
     };
     let mut waited = false;
-    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    while !crate::platform::try_lock_exclusive(&f) {
         if started.elapsed() > SCAN_WAIT {
             trace(&started, "another scan holds the lock too long; scanning anyway");
             return ScanTurn::Go(ScanLock(None));

@@ -10,8 +10,6 @@ use crate::config::BackupConfig;
 use crate::fsutil::{names, read_entries_lite};
 use crate::model::RuleKind;
 use crate::providers::git;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Files counted before poo stops and treats the rest as too much to back up.
@@ -202,7 +200,8 @@ pub fn unexplained(checkout: &Path, listing: &[u8], c: &Count) -> IgnoredData {
 fn entries(listing: &[u8]) -> impl Iterator<Item = (PathBuf, bool)> + '_ {
     listing.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|entry| {
         let is_dir = entry.ends_with(b"/");
-        (PathBuf::from(OsStr::from_bytes(if is_dir { &entry[..entry.len() - 1] } else { entry })), is_dir)
+        let rel = if is_dir { &entry[..entry.len() - 1] } else { entry };
+        (PathBuf::from(crate::platform::os_from_bytes(rel)), is_dir)
     })
 }
 
@@ -279,7 +278,18 @@ fn walk(out: &mut IgnoredData, checkout: &Path, dir: &Path, c: &Count) {
         }
         let path = e.path();
         let Ok(rel) = path.strip_prefix(checkout) else { return miss(out) };
-        count_path(out, checkout, rel, None, c);
+        count_path(out, checkout, &portable_rel(rel), None, c);
+    }
+}
+
+fn portable_rel(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(p.to_string_lossy().replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    {
+        p.to_path_buf()
     }
 }
 
@@ -299,14 +309,13 @@ fn nested(out: &mut IgnoredData, checkout: &Path, rel: &Path, c: &Count) {
         if is_dir {
             seen.push(inner.clone());
         }
-        count_path(out, checkout, &rel.join(inner), None, c);
+        count_path(out, checkout, &portable_rel(&rel.join(inner)), None, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn sandbox(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("poo-ignored-{}-{}", name, std::process::id()));
@@ -327,7 +336,10 @@ mod tests {
         std::fs::create_dir_all(d.join("scratch/node_modules/x")).unwrap();
         std::fs::write(d.join("scratch/node_modules/x/index.js"), b"x").unwrap();
         std::fs::write(d.join("scratch/notes.md"), b"todo").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/etc", d.join("scratch/link")).unwrap();
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(r"C:\Windows", d.join("scratch/link"));
         std::fs::create_dir_all(d.join("target/debug")).unwrap();
         std::fs::write(d.join("target/debug/bin"), vec![0u8; 9000]).unwrap();
         std::fs::create_dir_all(d.join("empty")).unwrap();
@@ -377,7 +389,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn unreadable_folders_count_as_over() {
+        use std::os::unix::fs::PermissionsExt;
         // Root ignores permissions: the folder reads fine there, nothing to check.
         if unsafe { libc::geteuid() } == 0 {
             return;

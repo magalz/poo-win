@@ -236,8 +236,43 @@ pub fn launchers(cat: &Catalog) -> Vec<(Launcher, bool)> {
     cat.launchers.iter().map(|l| (l.clone(), l.available())).collect()
 }
 
+#[cfg(unix)]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(windows)]
+fn cmd_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+#[cfg(unix)]
+fn launch_script(dir: &Path, l: &Launcher, b: &Brief) -> Result<PathBuf> {
+    let script = dir.join(format!("{}-{}.command", l.id, crate::util::now()));
+    let args: Vec<String> = l.command.iter().map(|a| shell_quote(&a.replace("{prompt}", &b.prompt).replace("{cwd}", &b.cwd))).collect();
+    let text = format!(
+        "#!/bin/zsh -il\n# Started by poo: {}\ncd {} || exit 1\nclear\nexec {}\n",
+        b.title.replace('\n', " "),
+        shell_quote(&b.cwd),
+        args.join(" ")
+    );
+    std::fs::write(&script, text)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    Ok(script)
+}
+
+#[cfg(windows)]
+fn launch_script(dir: &Path, l: &Launcher, b: &Brief) -> Result<PathBuf> {
+    let script = dir.join(format!("{}-{}.cmd", l.id, crate::util::now()));
+    let args: Vec<String> = l.command.iter().map(|a| cmd_quote(&a.replace("{prompt}", &b.prompt).replace("{cwd}", &b.cwd))).collect();
+    let text = format!(
+        "@echo off\r\ncd /d {} || exit /b 1\r\n{}\r\n",
+        cmd_quote(&b.cwd),
+        args.join(" ")
+    );
+    std::fs::write(&script, text)?;
+    Ok(script)
 }
 
 fn percent_encode(s: &str) -> String {
@@ -251,8 +286,8 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-/// Opens the brief with a launcher. Terminal launchers get a .command file so no
-/// automation permission is needed; URL launchers get a deep link.
+/// Opens the brief with a launcher. Terminal launchers get a script file; URL launchers
+/// get a deep link.
 pub fn launch(cfg: &Config, l: &Launcher, b: &Brief) -> Result<String> {
     match l.kind.as_str() {
         "terminal" => {
@@ -266,19 +301,8 @@ pub fn launch(cfg: &Config, l: &Launcher, b: &Brief) -> Result<String> {
                     }
                 }
             }
-            let script: PathBuf = dir.join(format!("{}-{}.command", l.id, crate::util::now()));
-            let args: Vec<String> = l.command.iter().map(|a| shell_quote(&a.replace("{prompt}", &b.prompt).replace("{cwd}", &b.cwd))).collect();
-            let text = format!(
-                "#!/bin/zsh -il\n# Started by poo: {}\ncd {} || exit 1\nclear\nexec {}\n",
-                b.title.replace('\n', " "),
-                shell_quote(&b.cwd),
-                args.join(" ")
-            );
-            std::fs::write(&script, text)?;
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-            let status = std::process::Command::new("open").args(["-a", &cfg.agents.terminal_app, &script.to_string_lossy()]).status()?;
-            if !status.success() {
+            let script = launch_script(&dir, l, b)?;
+            if !crate::platform::open_with(&cfg.agents.terminal_app, &script)? {
                 bail!("could not open {} (set agents.terminal_app)", cfg.agents.terminal_app);
             }
             Ok(format!("opened {} in {} at {}", l.name, cfg.agents.terminal_app, tilde(Path::new(&b.cwd))))
@@ -286,8 +310,7 @@ pub fn launch(cfg: &Config, l: &Launcher, b: &Brief) -> Result<String> {
         "url" => {
             let tpl = l.url.clone().ok_or_else(|| anyhow!("launcher {} has no url", l.id))?;
             let url = tpl.replace("{prompt}", &percent_encode(&b.prompt)).replace("{cwd}", &percent_encode(&b.cwd));
-            let status = std::process::Command::new("open").arg(&url).status()?;
-            if !status.success() {
+            if !crate::platform::open_url(&url)? {
                 bail!("could not open {}", l.name);
             }
             Ok(format!("opened {}", l.name))

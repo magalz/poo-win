@@ -19,13 +19,13 @@ scope: [windows-port, scheduler]
 3. **Per-user Task Scheduler task in `\poo\` running `poo schedule tick` every 15 minutes:** Uses the OS scheduler, needs no stored password or admin, and can mirror the existing profile-conflict rules.
 
 ## Decision
-Create a per-user Task Scheduler task under `\poo\` (task `poo-scheduler`) that runs `poo schedule tick` every 15 minutes as the current user, with no stored password and no admin requirement. Refuse install, removal or takeover when the profile is temporary or uses an overridden config/state location, matching the two guards on macOS; honor `POO_NO_SCHEDULER` analogously to `POO_NO_LAUNCHD`. Send toasts with an AUMID and fall back to the scheduler log file when toasts are unavailable. Keep due-time and DST calculations pure and unit-testable.
+Create a per-user Task Scheduler task under `\poo\` (task `poo-scheduler`) that runs `poo schedule tick` every 15 minutes as the current user, with no stored password and no admin requirement. Refuse explicit install, removal and takeover as well as automatic sync when the profile is temporary or uses an overridden config/state location. The current Unix `agent_conflict` guard is only wired into `sync_agent`; the Unix implementation is being brought in line with this rule and Windows must apply the guard on every entry point. Honor `POO_NO_SCHEDULER` analogously to `POO_NO_LAUNCHD`. Send toasts with an AUMID and fall back to the scheduler log file when toasts are unavailable. Keep due-time and DST calculations pure and unit-testable.
 
 ## Consequences
 - **Positive:** Scheduled cleanups work per user without elevation or credentials, and test sandboxes cannot overwrite the real user's task.
 - **Negative / risks:** Tasks only run while the user session exists and Task Scheduler policy can throttle them; toast delivery depends on Windows notification settings.
 
 ## Verification and links
-- **Code / contracts:** `src/schedule.rs` (`LABEL`, `due_at`, `agent_conflict`, `sync_agent`), `src/platform/` (planned)
+- **Code / contracts:** `src/schedule.rs` (`LABEL`, `due_at`, `agent_conflict`, `sync_agent`), `src/platform/` (exists)
 - **Tests:** `tests/schedule.rs`, `tests/windows_scheduler.rs` (planned)
 - **Tracker:** none

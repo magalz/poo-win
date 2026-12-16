@@ -214,6 +214,9 @@ pub struct RuleSpec {
     /// Stacks or tools this rule belongs to (rust, swift, xcode, node, python, ruby, docker,
     /// android, macos...). Used to show people what is relevant to their machine.
     pub stacks: Option<Vec<String>>,
+    /// Platforms this rule applies to: `macos`, `linux`, `windows`. Absent or empty means all;
+    /// when omitted, the mod file's `os` applies.
+    pub os: Option<Vec<String>>,
     pub enabled: Option<bool>,
     // artifact matching
     pub names: Option<Vec<String>>,
@@ -317,6 +320,8 @@ pub struct ModFile {
     pub version: Option<String>,
     pub description: Option<String>,
     pub priority: Option<i32>,
+    /// Platforms this mod's rules apply to unless a rule sets its own `os`.
+    pub os: Option<Vec<String>>,
     #[serde(default)]
     pub rule: Vec<RuleSpec>,
     #[serde(default)]

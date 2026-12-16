@@ -13,7 +13,9 @@ use crate::util::{bytes, now, parse_bytes};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Seek, Write};
+#[cfg(any(unix, test))]
+use std::path::Path;
 use std::path::PathBuf;
 
 pub const LABEL: &str = "com.morajabi.poo.scheduler";
@@ -101,6 +103,7 @@ fn parse_at(s: &str) -> Result<(i64, i64)> {
 }
 
 /// Unix time of HH:MM local time, `days` after the local day of `t`.
+#[cfg(unix)]
 fn local_at(t: i64, days: i64, h: i64, m: i64) -> i64 {
     let t = t as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -112,6 +115,27 @@ fn local_at(t: i64, days: i64, h: i64, m: i64) -> i64 {
     // Let mktime work out daylight saving for the new day.
     tm.tm_isdst = -1;
     unsafe { libc::mktime(&mut tm) as i64 }
+}
+
+/// Unix time of HH:MM local time, `days` after the local day of `t`.
+#[cfg(windows)]
+fn local_at(t: i64, days: i64, h: i64, m: i64) -> i64 {
+    extern "C" {
+        #[link_name = "_localtime64_s"]
+        fn localtime64_s(dest: *mut libc::tm, src: *const i64) -> i32;
+        #[link_name = "_mktime64"]
+        fn mktime64(tm: *mut libc::tm) -> i64;
+    }
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { localtime64_s(&mut tm, &t) } != 0 {
+        return t;
+    }
+    tm.tm_mday += days as i32;
+    tm.tm_hour = h as i32;
+    tm.tm_min = m as i32;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    unsafe { mktime64(&mut tm) }
 }
 
 /// The first HH:MM at or after `t`.
@@ -217,30 +241,47 @@ pub fn presets() -> Vec<(&'static str, &'static str, Schedule)> {
     ]
 }
 
+#[cfg(unix)]
 fn plist_path() -> PathBuf {
     crate::util::home().join("Library/LaunchAgents").join(format!("{}.plist", LABEL))
 }
 
+#[cfg(unix)]
 fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+#[cfg(unix)]
 pub fn agent_installed() -> bool {
     plist_path().exists()
 }
 
+#[cfg(windows)]
+pub fn agent_installed() -> bool {
+    false
+}
+
+#[cfg(unix)]
 pub fn agent_loaded() -> bool {
     crate::util::run_capture(&["launchctl", "print", &format!("gui/{}/{}", uid(), LABEL)], 5).is_some()
 }
 
+#[cfg(windows)]
+pub fn agent_loaded() -> bool {
+    false
+}
+
+#[cfg(unix)]
 const HOME_VARS: [&str; 5] = ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"];
 
 /// The variables that pick which config and state a poo run uses.
+#[cfg(unix)]
 fn home_vars() -> Vec<(&'static str, String)> {
     HOME_VARS.iter().filter_map(|v| std::env::var(v).ok().map(|x| (*v, x))).collect()
 }
 
 /// The same variables as written into an installed agent's plist.
+#[cfg(unix)]
 fn plist_home_vars(text: &str) -> Vec<(&'static str, String)> {
     HOME_VARS
         .iter()
@@ -253,28 +294,71 @@ fn plist_home_vars(text: &str) -> Vec<(&'static str, String)> {
         .collect()
 }
 
-/// There is one scheduler agent per user. A run with another config (a test sandbox under
-/// POO_HOME, say) must not replace or remove the agent the real config installed, nor
-/// install one that would clean the real disk on a throwaway config.
-fn agent_conflict() -> Option<String> {
-    let ours = home_vars();
-    if let Ok(text) = std::fs::read_to_string(plist_path()) {
-        if plist_home_vars(&text) != ours {
-            return Some("the scheduler agent belongs to another poo config; not touched (run `poo schedule install` to take it over)".into());
-        }
+/// What to do with the user's scheduler agent: there is one per user, and a run with another
+/// config (a test sandbox under POO_HOME, say) must not replace or remove the agent the real
+/// config installed, nor install one that would clean the real disk on a throwaway config.
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentPlan {
+    Install,
+    Uninstall,
+    None,
+    Refuse(&'static str),
+}
+
+#[cfg(any(unix, test))]
+const OTHER_PROFILE: &str = "the scheduler agent belongs to another poo config; not touched";
+#[cfg(any(unix, test))]
+const TEMP_PROFILE: &str = "config lives in a temporary folder; launchd agent not touched";
+
+#[cfg(any(unix, test))]
+fn is_throwaway(ours: &[(&'static str, String)], tmp: &Path) -> bool {
+    ours.iter().any(|(_, v)| {
+        let p = Path::new(v);
+        p.starts_with(tmp) || p.starts_with("/tmp") || p.starts_with("/private/tmp") || p.starts_with("/private/var/folders")
+    })
+}
+
+#[cfg(any(unix, test))]
+fn plan_agent(
+    ours: &[(&'static str, String)],
+    installed_env: Option<&[(&'static str, String)]>,
+    agent_installed: bool,
+    any_enabled: bool,
+    tmp: &Path,
+) -> AgentPlan {
+    if installed_env.is_some_and(|installed| installed != ours) {
+        return AgentPlan::Refuse(OTHER_PROFILE);
     }
-    let tmp = std::env::temp_dir();
-    let throwaway = ours.iter().any(|(_, v)| {
-        let p = std::path::Path::new(v);
-        p.starts_with(&tmp) || p.starts_with("/tmp") || p.starts_with("/private/tmp") || p.starts_with("/private/var/folders")
-    });
-    throwaway.then(|| "config lives in a temporary folder; launchd agent not touched".into())
+    if is_throwaway(ours, tmp) {
+        return AgentPlan::Refuse(TEMP_PROFILE);
+    }
+    if any_enabled {
+        AgentPlan::Install
+    } else if agent_installed {
+        AgentPlan::Uninstall
+    } else {
+        AgentPlan::None
+    }
+}
+
+/// Whether the plist exists, and the config profile it was written for.
+#[cfg(unix)]
+fn agent_state() -> (bool, Option<Vec<(&'static str, String)>>) {
+    let installed = plist_path().exists();
+    let env = std::fs::read_to_string(plist_path()).ok().map(|text| plist_home_vars(&text));
+    (installed, env)
 }
 
 /// Installs (or refreshes) the launchd agent that runs `poo schedule tick`.
+#[cfg(unix)]
 pub fn install_agent() -> Result<PathBuf> {
     if crate::clean::read_only() {
         bail!("POO_READ_ONLY set: the launchd agent was not installed");
+    }
+    let (installed, env) = agent_state();
+    if let AgentPlan::Refuse(why) = plan_agent(&home_vars(), env.as_deref(), installed, true, &std::env::temp_dir()) {
+        bail!("{}", why);
     }
     let bin = std::fs::canonicalize(std::env::current_exe()?)?;
     let log = state_dir().join("scheduler.log");
@@ -321,9 +405,19 @@ pub fn install_agent() -> Result<PathBuf> {
     Ok(p)
 }
 
+#[cfg(windows)]
+pub fn install_agent() -> Result<PathBuf> {
+    bail!("the scheduler is not available on Windows yet")
+}
+
+#[cfg(unix)]
 pub fn uninstall_agent() -> Result<()> {
     if crate::clean::read_only() {
         bail!("POO_READ_ONLY set: the launchd agent was not touched");
+    }
+    let (installed, env) = agent_state();
+    if let AgentPlan::Refuse(why) = plan_agent(&home_vars(), env.as_deref(), installed, false, &std::env::temp_dir()) {
+        bail!("{}", why);
     }
     let _ = std::process::Command::new("launchctl").args(["bootout", &format!("gui/{}/{}", uid(), LABEL)]).output();
     let p = plist_path();
@@ -333,7 +427,13 @@ pub fn uninstall_agent() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn uninstall_agent() -> Result<()> {
+    bail!("the scheduler is not available on Windows yet")
+}
+
 /// Keeps the launchd agent in step with config: installed while any schedule is enabled.
+#[cfg(unix)]
 pub fn sync_agent(cfg: &Config) -> Result<Option<String>> {
     if crate::clean::read_only() {
         return Ok(Some("POO_READ_ONLY set; launchd agent not touched (schedules saved to config only)".into()));
@@ -341,21 +441,28 @@ pub fn sync_agent(cfg: &Config) -> Result<Option<String>> {
     if std::env::var_os("POO_NO_LAUNCHD").is_some() {
         return Ok(Some("POO_NO_LAUNCHD set; launchd agent not touched".into()));
     }
-    if let Some(why) = agent_conflict() {
-        return Ok(Some(why));
-    }
     let any = cfg.schedule.iter().any(|s| s.enabled);
-    if any {
-        let p = install_agent()?;
-        Ok(Some(format!("scheduler agent active ({})", crate::util::tilde(&p))))
-    } else if agent_installed() {
-        uninstall_agent()?;
-        Ok(Some("no enabled schedules; scheduler agent removed".into()))
-    } else {
-        Ok(None)
+    let (installed, env) = agent_state();
+    match plan_agent(&home_vars(), env.as_deref(), installed, any, &std::env::temp_dir()) {
+        AgentPlan::Refuse(why) => Ok(Some(why.into())),
+        AgentPlan::Install => {
+            let p = install_agent()?;
+            Ok(Some(format!("scheduler agent active ({})", crate::util::tilde(&p))))
+        }
+        AgentPlan::Uninstall => {
+            uninstall_agent()?;
+            Ok(Some("no enabled schedules; scheduler agent removed".into()))
+        }
+        AgentPlan::None => Ok(None),
     }
 }
 
+#[cfg(windows)]
+pub fn sync_agent(_cfg: &Config) -> Result<Option<String>> {
+    Ok(Some("the scheduler is not available on Windows yet; schedules are saved to the config only".into()))
+}
+
+#[cfg(unix)]
 pub fn notify(title: &str, body: &str) {
     let script = format!(
         "display notification \"{}\" with title \"{}\"",
@@ -364,6 +471,9 @@ pub fn notify(title: &str, body: &str) {
     );
     let _ = std::process::Command::new("osascript").args(["-e", &script]).output();
 }
+
+#[cfg(windows)]
+pub fn notify(_title: &str, _body: &str) {}
 
 fn log_line(line: &str) {
     let p = state_dir().join("scheduler.log");
@@ -409,20 +519,43 @@ fn run_lock_path() -> PathBuf {
     state_dir().join("run.lock")
 }
 
+/// Writes the holder note into an already locked file, so a waiting clean can say who runs.
+fn write_holder(f: &mut std::fs::File, actor: &str) {
+    let h = Holder { pid: std::process::id(), actor: actor.to_string(), since: now() };
+    if f.set_len(0).is_ok() && f.rewind().is_ok() {
+        let _ = f.write_all(serde_json::to_string(&h).unwrap_or_default().as_bytes());
+    }
+}
+
+/// Opens run.lock exclusively: while a clean holds it a second open fails, and the system
+/// releases it when that process exits.
+#[cfg(windows)]
+fn open_run_lock() -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).share_mode(FILE_SHARE_READ).open(run_lock_path())
+}
+
 impl RunLock {
     /// Takes the lock if nobody holds it.
+    #[cfg(unix)]
     pub fn try_acquire(actor: &str) -> Option<RunLock> {
-        use std::io::{Seek, Write};
         use std::os::unix::io::AsRawFd;
         let _ = std::fs::create_dir_all(state_dir());
         let mut f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(run_lock_path()).ok()?;
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return None;
         }
-        let h = Holder { pid: std::process::id(), actor: actor.to_string(), since: now() };
-        if f.set_len(0).is_ok() && f.rewind().is_ok() {
-            let _ = f.write_all(serde_json::to_string(&h).unwrap_or_default().as_bytes());
-        }
+        write_holder(&mut f, actor);
+        Some(RunLock(f))
+    }
+
+    /// Takes the lock if nobody holds it.
+    #[cfg(windows)]
+    pub fn try_acquire(actor: &str) -> Option<RunLock> {
+        let _ = std::fs::create_dir_all(state_dir());
+        let mut f = open_run_lock().ok()?;
+        write_holder(&mut f, actor);
         Some(RunLock(f))
     }
 
@@ -462,8 +595,16 @@ impl Drop for RunLock {
 /// Whether a clean holds the run lock now, read without taking it (taking it, even for an
 /// instant, could make a scheduled clean find it busy and skip). A note left by a process
 /// that has exited does not count.
+#[cfg(unix)]
 pub fn clean_running() -> bool {
     holder().is_some_and(|h| h.pid != 0 && h.pid != std::process::id() && unsafe { libc::kill(h.pid as libc::pid_t, 0) } == 0)
+}
+
+/// Whether a clean holds the run lock now, read without taking it.
+#[cfg(windows)]
+pub fn clean_running() -> bool {
+    let held = std::fs::OpenOptions::new().write(true).open(run_lock_path()).is_err();
+    held && holder().is_some_and(|h| h.pid != 0 && h.pid != std::process::id())
 }
 
 /// The current holder of the run lock, if any. Only meaningful while the lock is held.
@@ -630,4 +771,140 @@ pub fn tick() -> Result<Vec<(String, RunRecord)>> {
     }
     save_state(&state);
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sched(every: &str, at: Option<&str>) -> Schedule {
+        Schedule {
+            id: "t".into(),
+            plan: "quick".into(),
+            every: every.into(),
+            at: at.map(String::from),
+            when_free_below: None,
+            target_free: None,
+            max_bytes: None,
+            buckets: vec![],
+            exclude_buckets: vec![],
+            tags: vec![],
+            exclude_tags: vec![],
+            enabled: true,
+            notify: true,
+        }
+    }
+
+    #[test]
+    fn every_parses_units_and_refuses_fast_ones() {
+        assert_eq!(parse_every("30m").unwrap(), 1800);
+        assert_eq!(parse_every(" 6h ").unwrap(), 6 * 3600);
+        assert_eq!(parse_every("1d").unwrap(), 86400);
+        assert_eq!(parse_every("2w").unwrap(), 14 * 86400);
+        assert!(parse_every("14m").is_err());
+        assert!(parse_every("6").is_err());
+        assert!(parse_every("6s").is_err());
+    }
+
+    #[test]
+    fn at_is_a_wall_clock_time() {
+        assert_eq!(parse_at("03:30").unwrap(), (3, 30));
+        assert_eq!(parse_at("0:00").unwrap(), (0, 0));
+        assert!(parse_at("24:00").is_err());
+        assert!(parse_at("3:60").is_err());
+        assert!(parse_at("0330").is_err());
+    }
+
+    #[test]
+    fn a_schedule_without_at_is_due_every_interval() {
+        let s = sched("6h", None);
+        assert_eq!(due_at(&s, Some(1_000), 0, 5_000), 1_000 + 6 * 3600);
+        assert_eq!(due_at(&s, None, 0, 5_000), 5_000);
+    }
+
+    #[test]
+    fn a_slot_keeps_its_wall_clock_across_days() {
+        let t = 1_780_000_000;
+        let slot = local_at(t, 0, 3, 30);
+        assert_eq!(local_at(slot, 0, 3, 30), slot);
+        assert!(slot_from(t, 3, 30) >= t);
+        assert!(slot_before(t, 3, 30) <= t);
+        assert!(local_at(t, 1, 3, 30) > slot);
+        assert!(local_at(t, -1, 3, 30) < slot);
+    }
+
+    #[test]
+    fn an_at_schedule_is_due_at_its_next_slot() {
+        let s = sched("1d", Some("03:30"));
+        let from = 1_780_000_000;
+        assert_eq!(due_at(&s, None, from, from), slot_from(from, 3, 30));
+        let last = local_at(from, 0, 3, 30);
+        let next = due_at(&s, Some(last), from, last);
+        assert!(next > last);
+        assert!(next >= last + 22 * 3600, "next slot {} s after the run", next - last);
+    }
+
+    #[test]
+    fn a_busy_or_not_needed_run_leaves_the_last_run_in_place() {
+        let ran = RunRecord { status: "ran".into(), ..Default::default() };
+        let failed = RunRecord { status: "error".into(), ..Default::default() };
+        let busy = RunRecord { status: "busy".into(), ..Default::default() };
+        let not_needed = RunRecord { status: "not-needed".into(), ..Default::default() };
+        assert!(!records(Some(&ran), &busy));
+        assert!(!records(None, &busy));
+        assert!(records(Some(&ran), &failed));
+        assert!(!records(Some(&ran), &not_needed));
+        assert!(records(Some(&failed), &not_needed));
+        assert!(records(None, &not_needed));
+    }
+
+    fn env_of(pairs: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+        pairs.iter().map(|(k, v)| (*k, (*v).to_string())).collect()
+    }
+
+    #[test]
+    fn a_temporary_profile_never_touches_the_agent() {
+        let under_tmp = env_of(&[("POO_HOME", "/tmp/poo-test")]);
+        let under_sandbox = env_of(&[("POO_HOME", "/sandbox/poo")]);
+        assert_eq!(plan_agent(&under_tmp, None, false, true, Path::new("/tmp")), AgentPlan::Refuse(TEMP_PROFILE));
+        assert_eq!(plan_agent(&under_tmp, None, false, false, Path::new("/tmp")), AgentPlan::Refuse(TEMP_PROFILE));
+        assert_eq!(plan_agent(&under_sandbox, None, false, true, Path::new("/sandbox")), AgentPlan::Refuse(TEMP_PROFILE));
+    }
+
+    #[test]
+    fn another_profiles_agent_is_refused_for_install_and_removal() {
+        let ours = env_of(&[("POO_HOME", "/home/me/.config/poo")]);
+        let theirs = env_of(&[("POO_HOME", "/home/me/.poo-dev")]);
+        assert_eq!(plan_agent(&ours, Some(theirs.as_slice()), true, true, Path::new("/tmp")), AgentPlan::Refuse(OTHER_PROFILE));
+        assert_eq!(plan_agent(&ours, Some(theirs.as_slice()), true, false, Path::new("/tmp")), AgentPlan::Refuse(OTHER_PROFILE));
+    }
+
+    #[test]
+    fn the_matching_profile_installs() {
+        let ours = env_of(&[("POO_HOME", "/home/me/.config/poo"), ("XDG_STATE_HOME", "/home/me/.local/state")]);
+        assert_eq!(plan_agent(&ours, None, false, true, Path::new("/tmp")), AgentPlan::Install);
+        assert_eq!(plan_agent(&ours, Some(ours.as_slice()), true, true, Path::new("/tmp")), AgentPlan::Install);
+    }
+
+    #[test]
+    fn the_matching_profile_uninstalls() {
+        let ours = env_of(&[("POO_HOME", "/home/me/.config/poo")]);
+        assert_eq!(plan_agent(&ours, Some(ours.as_slice()), true, false, Path::new("/tmp")), AgentPlan::Uninstall);
+    }
+
+    #[test]
+    fn nothing_installed_and_no_schedules_does_nothing() {
+        let ours = env_of(&[("POO_HOME", "/home/me/.config/poo")]);
+        assert_eq!(plan_agent(&ours, None, false, false, Path::new("/tmp")), AgentPlan::None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_scheduler_is_not_installed_on_windows() {
+        assert!(!agent_installed());
+        assert!(!agent_loaded());
+        assert!(install_agent().unwrap_err().to_string().contains("not available on Windows"));
+        assert!(uninstall_agent().unwrap_err().to_string().contains("not available on Windows"));
+        assert!(sync_agent(&Config::default()).unwrap().unwrap().contains("not available on Windows"));
+    }
 }

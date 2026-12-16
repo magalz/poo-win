@@ -22,6 +22,7 @@ pub mod render;
 pub mod safety;
 pub mod model;
 pub mod plan;
+pub mod platform;
 pub mod procs;
 pub mod providers;
 pub mod scan;
@@ -34,3 +35,5 @@ pub mod watch;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO: &str = "morajabi/poo";
+#[cfg(windows)]
+pub mod floor_windows;

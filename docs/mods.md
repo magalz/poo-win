@@ -124,6 +124,32 @@ Matching extras for any kind:
   when it has Full Disk Access, so a scan never triggers a permission prompt or a
   "Data Access Blocked" notice; `poo rules enable <id>` turns one on anyway.
 
+### Platforms
+
+Mods and rules can be scoped to platforms with `os`. Allowed values are `macos`,
+`linux` and `windows` (lowercase only). An absent or empty list means every platform.
+More specific scope overrides broader scope: a rule's `os` overrides the top-level `os`
+in a non-manifest TOML file, which overrides the `mod.toml`-level `os`. A rule that
+omits `os` inherits the file-level list, or the mod's list when the file sets none.
+Any other value is a load error naming the mod or rule.
+
+```toml
+# mod.toml
+id = "team"
+os = ["windows"]   # applies to the mod's rules unless a file or rule overrides it
+
+# any other .toml file in the mod
+os = ["macos"]     # overrides mod.toml for this file's rules
+
+[[rule]]
+id = "team.cache"
+os = ["windows"]   # overrides the file-level list for this rule
+# ...
+```
+
+Paths whose environment tokens (such as `$TMPDIR` or `$DARWIN_USER_CACHE_DIR`) cannot
+be resolved simply do not match.
+
 ### Writing safe rules
 
 Core follows these conventions, and mods should too:

@@ -1,4 +1,5 @@
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,9 +9,7 @@ pub fn plural(n: u64, one: &str) -> String {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    crate::platform::home()
 }
 
 /// Folders only Full Disk Access can list, in the order they are tried. macOS 27 no longer
@@ -21,9 +20,17 @@ pub const FULL_DISK_ACCESS_PROBES: [&str; 4] =
 /// Whether this process has Full Disk Access: the first probe folder that exists decides,
 /// since the grant covers all of them at once. Never prompts.
 pub fn has_full_disk_access() -> bool {
-    full_disk_access_in(&home())
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        full_disk_access_in(&home())
+    }
 }
 
+#[cfg(not(windows))]
 fn full_disk_access_in(home: &Path) -> bool {
     for rel in FULL_DISK_ACCESS_PROBES {
         match std::fs::read_dir(home.join(rel)) {
@@ -35,7 +42,7 @@ fn full_disk_access_in(home: &Path) -> bool {
     false
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 #[test]
 fn full_disk_access_skips_missing_probe_folders() {
     let home = std::env::temp_dir().join(format!("poo-fda-{}", std::process::id()));
@@ -51,6 +58,10 @@ fn full_disk_access_skips_missing_probe_folders() {
 /// The per-user cache folder macOS keeps next to $TMPDIR (/var/folders/../C).
 pub fn darwin_user_cache_dir() -> Option<PathBuf> {
     let tmp = std::env::var("TMPDIR").ok()?;
+    darwin_user_cache_from(&tmp)
+}
+
+fn darwin_user_cache_from(tmp: &str) -> Option<PathBuf> {
     let t = PathBuf::from(tmp.trim_end_matches('/'));
     if t.file_name()? != "T" {
         return None;
@@ -59,29 +70,83 @@ pub fn darwin_user_cache_dir() -> Option<PathBuf> {
     c.is_dir().then_some(c)
 }
 
-/// Expands `~`, `$HOME`, `$TMPDIR` and `$DARWIN_USER_CACHE_DIR` at the start of a path.
+/// Expands the leading environment token in a path.
 pub fn expand(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("$DARWIN_USER_CACHE_DIR") {
-        if let Some(c) = darwin_user_cache_dir() {
-            return PathBuf::from(format!("{}{}", c.display(), rest));
+    expand_with(path, &|k| std::env::var_os(k))
+}
+
+/// Like [`expand`], with the environment supplied by `get`.
+pub fn expand_with(path: &str, get: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        let home = crate::platform::home_from(get);
+        if let Some(rest) = path.strip_prefix("$DARWIN_USER_CACHE_DIR") {
+            if let Some(c) = get("TMPDIR").and_then(|v| v.into_string().ok()).and_then(|t| darwin_user_cache_from(&t)) {
+                return PathBuf::from(format!("{}{}", c.display(), rest));
+            }
+            return PathBuf::from("/nonexistent-darwin-user-cache-dir");
         }
-        return PathBuf::from("/nonexistent-darwin-user-cache-dir");
+        let tmp = get("TMPDIR").and_then(|v| v.into_string().ok()).unwrap_or_else(|| "/tmp".into());
+        let tmp = tmp.trim_end_matches('/').to_string();
+        if path == "~" {
+            return home;
+        }
+        if let Some(rest) = path.strip_prefix("~/") {
+            return home.join(rest);
+        }
+        if let Some(rest) = path.strip_prefix("$HOME") {
+            return PathBuf::from(format!("{}{}", home.display(), rest));
+        }
+        if let Some(rest) = path.strip_prefix("$TMPDIR") {
+            return PathBuf::from(format!("{}{}", tmp, rest));
+        }
+        PathBuf::from(path)
     }
-    let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
-    let tmp = tmp.trim_end_matches('/').to_string();
-    if path == "~" {
-        return home();
+    #[cfg(windows)]
+    {
+        let home = crate::platform::home_from(get);
+        if path == "~" {
+            return home;
+        }
+        if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+            return home.join(rest);
+        }
+        for tok in ["$HOME", "$TEMP", "$TMP", "$TMPDIR", "$DARWIN_USER_CACHE_DIR"] {
+            if let Some(rest) = path.strip_prefix(tok) {
+                let found = match tok {
+                    "$HOME" => get("USERPROFILE").or_else(|| get("HOME")),
+                    "$TEMP" | "$TMP" | "$TMPDIR" => get("TEMP").or_else(|| get("TMP")),
+                    _ => None,
+                };
+                return match found {
+                    Some(v) => crate::platform::join_prefix(PathBuf::from(v), rest),
+                    None => crate::platform::unresolved_path(rest),
+                };
+            }
+        }
+        if let Some(rest) = path.strip_prefix('%') {
+            if let Some(end) = rest.find('%') {
+                let name = rest[..end].to_ascii_uppercase();
+                let tail = &rest[end + 1..];
+                let names: &[&str] = match name.as_str() {
+                    "LOCALAPPDATA" => &["LOCALAPPDATA"],
+                    "APPDATA" => &["APPDATA"],
+                    "TEMP" | "TMP" => &["TEMP", "TMP"],
+                    "USERPROFILE" => &["USERPROFILE"],
+                    "PROGRAMDATA" => &["PROGRAMDATA"],
+                    "PROGRAMFILES" => &["PROGRAMFILES"],
+                    "PROGRAMFILES(X86)" => &["PROGRAMFILES(X86)", "ProgramFiles(x86)"],
+                    "SYSTEMROOT" | "WINDIR" => &["SYSTEMROOT", "SystemRoot", "WINDIR"],
+                    _ => &[],
+                };
+                return match names.iter().find_map(|k| get(k)) {
+                    Some(v) => crate::platform::join_prefix(PathBuf::from(v), tail),
+                    None => crate::platform::unresolved_path(tail),
+                };
+            }
+        }
+        PathBuf::from(path)
     }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return home().join(rest);
-    }
-    if let Some(rest) = path.strip_prefix("$HOME") {
-        return PathBuf::from(format!("{}{}", home().display(), rest));
-    }
-    if let Some(rest) = path.strip_prefix("$TMPDIR") {
-        return PathBuf::from(format!("{}{}", tmp, rest));
-    }
-    PathBuf::from(path)
 }
 
 /// Shortens a path for display by replacing the home prefix with `~`.
@@ -237,7 +302,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 pub fn is_tty(fd: i32) -> bool {
-    unsafe { libc::isatty(fd) == 1 }
+    crate::platform::is_tty(fd)
 }
 
 /// Color for human output: off when NO_COLOR is set to anything non-empty (no-color.org),
@@ -261,18 +326,15 @@ pub fn run_capture(cmd: &[&str], timeout_secs: u64) -> Option<String> {
 
 pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    // Its own process group, so a timeout also stops what it started.
-    let mut child = Command::new(cmd.first()?)
-        .args(&cmd[1..])
+    let mut c = Command::new(cmd.first()?);
+    c.args(&cmd[1..])
         .env("PATH", tool_path(cmd.first()?))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::platform::configure_capture(&mut c);
+    let mut child = c.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -280,83 +342,13 @@ pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u
         let _ = tx.send(stdout.read_to_end(&mut buf).ok().map(|_| buf));
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    match wait_until(&mut child, deadline) {
-        Waited::Exited(status) => {
+    match crate::platform::wait_until(&mut child, deadline) {
+        crate::platform::WaitOutcome::Exited(status) => {
             let out = finish_reading(&child, &rx, deadline);
             if status.success() { out } else { None }
         }
-        Waited::TimedOut | Waited::Failed(_) => None,
+        crate::platform::WaitOutcome::TimedOut | crate::platform::WaitOutcome::Failed(_) => None,
     }
-}
-
-enum Waited {
-    Exited(std::process::ExitStatus),
-    /// Past the deadline: its process group was killed and it was reaped.
-    TimedOut,
-    Failed(String),
-}
-
-/// Waits for `child` to exit, or kills its process group at `deadline`. Returns the moment it
-/// exits instead of polling on a timer (a git call takes a few ms; a 20 ms poll tripled it).
-/// A helper thread blocks in waitid(WNOWAIT), which sees the exit without reaping: the pid
-/// stays the child's until `child.wait()` here, so killing its group on a timeout can never
-/// hit a process that reused the number.
-fn wait_until(child: &mut std::process::Child, deadline: std::time::Instant) -> Waited {
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        loop {
-            let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
-            if r == 0 {
-                let _ = tx.send(true);
-                return;
-            }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                let _ = tx.send(false);
-                return;
-            }
-        }
-    });
-    let left = deadline.saturating_duration_since(std::time::Instant::now());
-    match rx.recv_timeout(left) {
-        Ok(true) => {}
-        // waitid itself failed: watch with try_wait instead, so the deadline still holds.
-        Ok(false) => loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return Waited::Exited(status),
-                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(5)),
-                Ok(None) => {
-                    stop_group(child);
-                    return Waited::TimedOut;
-                }
-                Err(e) => {
-                    stop_group(child);
-                    return Waited::Failed(e.to_string());
-                }
-            }
-        },
-        Err(_) => {
-            // Still running (unreaped, so the group id is still its own): stop all of it.
-            stop_group(child);
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(1));
-            return Waited::TimedOut;
-        }
-    }
-    match child.wait() {
-        Ok(status) => Waited::Exited(status),
-        Err(e) => {
-            stop_group(child);
-            Waited::Failed(e.to_string())
-        }
-    }
-}
-
-/// Kills a child spawned with `process_group(0)` and everything left in its group.
-fn stop_group(child: &mut std::process::Child) {
-    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Waits for a reader thread after the child exited. Something it started may still hold
@@ -370,7 +362,7 @@ where
     if let Ok(v) = rx.recv_timeout(left) {
         return v;
     }
-    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    crate::platform::kill_group(child.id());
     rx.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or_default()
 }
 
@@ -388,22 +380,21 @@ pub enum Probe {
 /// Runs a probe with a timeout, optionally feeding stdin. Never through a shell.
 pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Probe {
     use std::io::{Read, Write};
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let Some(bin) = argv.first() else { return Probe::Unknown("empty command".into()) };
     // The same tool, wherever poo was started from: a full PATH, and the home folder as the
     // working folder (the app and launchd start in /, where pnpm looks for a store on the
     // read-only system volume).
     let program = which(bin).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| bin.clone());
-    let spawned = Command::new(&program)
-        .args(&argv[1..])
+    let mut c = Command::new(&program);
+    c.args(&argv[1..])
         .env("PATH", tool_path(&program))
         .current_dir(home())
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn();
+        .stderr(Stdio::piped());
+    crate::platform::configure_capture(&mut c);
+    let spawned = c.spawn();
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Probe::Unknown(format!("`{}` is not installed", bin)),
@@ -432,8 +423,8 @@ pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Pr
         let _ = tx.send((a, b));
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
-    match wait_until(&mut child, deadline) {
-        Waited::Exited(status) => {
+    match crate::platform::wait_until(&mut child, deadline) {
+        crate::platform::WaitOutcome::Exited(status) => {
             let (out, err) = finish_reading(&child, &rx, deadline);
             // A failing tool says why on stderr, usually last ("Removing: ..." on stdout is
             // progress, not the reason). Only a tool silent on stderr is quoted from stdout.
@@ -441,8 +432,8 @@ pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Pr
             let line = last(&err).or_else(|| last(&out)).unwrap_or_default().chars().take(300).collect::<String>();
             if status.success() { Probe::Yes } else { Probe::No(line) }
         }
-        Waited::TimedOut => Probe::Unknown(format!("`{}` did not answer within {}s", argv.join(" "), timeout_secs.max(1))),
-        Waited::Failed(e) => Probe::Unknown(e),
+        crate::platform::WaitOutcome::TimedOut => Probe::Unknown(format!("`{}` did not answer within {}s", argv.join(" "), timeout_secs.max(1))),
+        crate::platform::WaitOutcome::Failed(e) => Probe::Unknown(e),
     }
 }
 
@@ -467,7 +458,7 @@ pub fn tool_dirs() -> Vec<PathBuf> {
 }
 
 pub fn which(bin: &str) -> Option<PathBuf> {
-    if bin.contains('/') {
+    if bin.contains('/') || (cfg!(windows) && bin.contains('\\')) {
         let p = PathBuf::from(bin);
         return p.is_file().then_some(p);
     }
@@ -511,6 +502,7 @@ mod tests {
 
     /// A grandchild that keeps stdout open must not hang the caller past its timeout,
     /// and what the command printed before exiting is kept.
+    #[cfg(unix)]
     #[test]
     fn capture_does_not_wait_for_a_grandchild_holding_stdout() {
         let t0 = std::time::Instant::now();
@@ -524,6 +516,7 @@ mod tests {
     }
 
     /// A timeout kills the whole group, not only the direct child.
+    #[cfg(unix)]
     #[test]
     fn quick_commands_return_without_waiting_for_a_poll() {
         // A 20 ms poll made 50 runs of `true` take at least a second.
@@ -539,6 +532,7 @@ mod tests {
     /// Tools run the same from the app or launchd as from a shell: a `#!/usr/bin/env node`
     /// script finds the interpreter installed beside it, in the home folder (Sentry POO-10,
     /// POO-6: `env: node: No such file`, pnpm picking a store on the read-only /).
+    #[cfg(unix)]
     #[test]
     fn tools_run_with_their_folder_on_path_and_home_as_cwd() {
         use std::os::unix::fs::PermissionsExt;
@@ -559,6 +553,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn timeout_kills_grandchildren() {
         let dir = std::env::temp_dir().join(format!("poo-util-pg-{}", std::process::id()));
@@ -584,5 +579,83 @@ mod tests {
     fn iso() {
         assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(*v))
+    }
+
+    #[test]
+    fn expand_leaves_plain_paths_alone() {
+        let none = env(&[]);
+        assert_eq!(expand_with("some/plain/path", &none), PathBuf::from("some/plain/path"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expand_resolves_unix_tokens() {
+        let get = env(&[("HOME", "/home/me"), ("TMPDIR", "/var/tmp/")]);
+        assert_eq!(expand_with("~", &get), PathBuf::from("/home/me"));
+        assert_eq!(expand_with("~/dev", &get), PathBuf::from("/home/me/dev"));
+        assert_eq!(expand_with("$HOME/dev", &get), PathBuf::from("/home/me/dev"));
+        assert_eq!(expand_with("$TMPDIR/x", &get), PathBuf::from("/var/tmp/x"));
+        assert_eq!(
+            expand_with("$DARWIN_USER_CACHE_DIR/x", &get),
+            PathBuf::from("/nonexistent-darwin-user-cache-dir")
+        );
+        let no_home = env(&[]);
+        assert_eq!(expand_with("~", &no_home), PathBuf::from("/"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_resolves_windows_tokens_case_insensitively() {
+        let get = env(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+            ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+            ("TEMP", r"C:\Users\me\AppData\Local\Temp"),
+            ("PROGRAMDATA", r"C:\ProgramData"),
+            ("PROGRAMFILES", r"C:\Program Files"),
+            ("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+            ("SYSTEMROOT", r"C:\Windows"),
+        ]);
+        assert_eq!(expand_with("~", &get), PathBuf::from(r"C:\Users\me"));
+        assert_eq!(expand_with(r"~\dev", &get), PathBuf::from(r"C:\Users\me\dev"));
+        assert_eq!(expand_with(r"$HOME\dev", &get), PathBuf::from(r"C:\Users\me\dev"));
+        assert_eq!(expand_with(r"$TEMP\x", &get), PathBuf::from(r"C:\Users\me\AppData\Local\Temp\x"));
+        assert_eq!(expand_with(r"%localappdata%\poo", &get), PathBuf::from(r"C:\Users\me\AppData\Local\poo"));
+        assert_eq!(expand_with(r"%APPDATA%\poo", &get), PathBuf::from(r"C:\Users\me\AppData\Roaming\poo"));
+        assert_eq!(expand_with(r"%TEMP%\x", &get), PathBuf::from(r"C:\Users\me\AppData\Local\Temp\x"));
+        assert_eq!(expand_with(r"%USERPROFILE%\x", &get), PathBuf::from(r"C:\Users\me\x"));
+        assert_eq!(expand_with(r"%PROGRAMDATA%\x", &get), PathBuf::from(r"C:\ProgramData\x"));
+        assert_eq!(expand_with(r"%PROGRAMFILES%\x", &get), PathBuf::from(r"C:\Program Files\x"));
+        assert_eq!(expand_with(r"%programfiles(x86)%\x", &get), PathBuf::from(r"C:\Program Files (x86)\x"));
+        assert_eq!(expand_with(r"%systemroot%\x", &get), PathBuf::from(r"C:\Windows\x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unresolved_windows_tokens_never_match() {
+        let none = env(&[]);
+        for p in [r"%LOCALAPPDATA%\poo", r"%APPDATA%\poo", r"$TEMP\x", r"$HOME\x", r"%NOT_A_VAR%\x"] {
+            let out = expand_with(p, &none);
+            let text = out.to_string_lossy();
+            assert!(!text.contains('%'), "{p} -> {out:?}");
+            assert!(!text.starts_with("$"), "{p} -> {out:?}");
+            assert!(!out.exists(), "{p} -> {out:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_and_probe_run_windows_commands() {
+        let out = run_capture(&["cmd", "/C", "echo hi"], 5);
+        assert_eq!(out.as_deref().map(str::trim), Some("hi"));
+        assert_eq!(run_probe(&["cmd".into(), "/C".into(), "exit 0".into()], None, 5), Probe::Yes);
+        assert!(matches!(
+            run_probe(&["cmd".into(), "/C".into(), "exit 3".into()], None, 5),
+            Probe::No(_)
+        ));
     }
 }

@@ -4,6 +4,8 @@
 //! hand it over; `clean::on_external_volume` has its own unit test. Deletes nothing.
 //! One test: env vars are process-wide.
 
+#![cfg(unix)]
+
 use poo::catalog;
 use poo::clean::{floor_check_rule, safe_configured_roots};
 use poo::config::Config;

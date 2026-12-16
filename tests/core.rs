@@ -125,6 +125,7 @@ fn safety_floor_refuses_dangerous_paths() {
 }
 
 #[test]
+#[cfg(unix)]
 fn safety_floor_refuses_symlinks_and_repos() {
     let base = std::env::temp_dir().join(format!("poo-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);

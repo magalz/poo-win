@@ -11,7 +11,7 @@ scope: [windows-port, app]
 # ADR-010: Tauri 2 + React + TypeScript + Vite + pnpm desktop stack
 
 ## Context
-The existing desktop app is SwiftUI under `app/`, with 11 locales in `app/Resources/Localizable.xcstrings` and `app/Resources/Core.xcstrings` checked by `scripts/check-strings.py` and `scripts/sync-strings.sh`. The Windows 11 x64 app needs a desktop stack that shares the JSON contract and translations while keeping a narrow native command surface and a per-user installer; Windows 11 ships with WebView2.
+The existing desktop app is SwiftUI under `app/`, with 11 locales including English in `app/Resources/Localizable.xcstrings` (synced by `scripts/sync-strings.sh`) and 10 hand-translated locales in `app/Resources/Core.xcstrings`; `scripts/check-strings.py` checks both catalogs. The Windows 11 x64 app needs a desktop stack that shares the JSON contract and translations while keeping a narrow native command surface and a per-user installer; Windows 11 ships with WebView2.
 
 ## Options considered
 1. **Electron with a web frontend:** Mature ecosystem, but bundles a large runtime, adds Node instead of Rust integration and diverges from the existing Rust/CLI toolchain.
@@ -23,7 +23,7 @@ Use Tauri 2 (Rust shell) with React, TypeScript, Vite and pnpm for the Windows 1
 
 ## Consequences
 - **Positive:** Small app footprint, reuse of shared TypeScript fixtures and translation catalogs, and a constrained command surface that keeps destructive work in the CLI.
-- **Negative / risks:** WebView2 runtime availability must be detected with a helpful message; allowlisted commands must be maintained as UI features grow, and i18n export must stay in sync with `scripts/check-strings.py`.
+- **Negative / risks:** WebView2 runtime availability must be detected with a helpful message; allowlisted commands must be maintained as UI features grow, and exported i18n catalogs must stay in sync with `scripts/check-strings.py`.
 
 ## Verification and links
 - **Code / contracts:** `app/` Tauri project (planned), `app/Resources/Localizable.xcstrings`, `app/Resources/Core.xcstrings`, `scripts/sync-strings.sh`, `scripts/check-strings.py`

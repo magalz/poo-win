@@ -3,6 +3,8 @@
 //!
 //! cargo run --release --example bench_private -- DIR [DIR ...]
 
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use poo::fsutil::Entry;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -56,6 +58,7 @@ fn diff(dir: &Path, dev: u64) -> u64 {
     n + dirs.par_iter().map(|d| diff(d, dev)).sum::<u64>()
 }
 
+#[cfg(unix)]
 fn main() {
     use std::os::unix::fs::MetadataExt;
     for root in std::env::args().skip(1).map(PathBuf::from) {
@@ -81,3 +84,6 @@ fn main() {
         println!("  files with differing private size: {}", diff(&root, dev));
     }
 }
+
+#[cfg(not(unix))]
+fn main() {}

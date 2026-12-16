@@ -1,8 +1,7 @@
 //! Git repos, linked worktrees and ignored folders.
 
 use crate::util::{run_capture, run_capture_bytes};
-use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -113,8 +112,8 @@ impl DirtyState {
     }
 }
 
-fn nul_paths(output: &[u8]) -> impl Iterator<Item = &OsStr> {
-    output.split(|&b| b == 0).filter(|path| !path.is_empty()).map(OsStr::from_bytes)
+fn nul_paths(output: &[u8]) -> impl Iterator<Item = OsString> + '_ {
+    output.split(|&b| b == 0).filter(|path| !path.is_empty()).map(crate::platform::os_from_bytes)
 }
 
 pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState> {
@@ -128,10 +127,10 @@ pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState>
         if entry.len() <= 3 {
             continue;
         }
-        modified.push(OsStr::from_bytes(&entry[3..]).to_os_string());
+        modified.push(crate::platform::os_from_bytes(&entry[3..]));
         if matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C') {
             if let Some(from) = entries.next() {
-                modified.push(OsStr::from_bytes(from).to_os_string());
+                modified.push(crate::platform::os_from_bytes(from));
             }
         }
     }
@@ -143,23 +142,23 @@ pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState>
     let mut untracked = Vec::new();
     let mut mixed = Vec::new();
     for path in nul_paths(&grouped) {
-        let absolute = checkout.join(path);
+        let absolute = checkout.join(&path);
         if is_artifact(&absolute) {
             continue;
         }
-        if path.as_bytes().ends_with(b"/") && artifacts.iter().any(|artifact| artifact.starts_with(&absolute)) {
+        if crate::platform::os_str_bytes(path.as_os_str()).ends_with(b"/") && artifacts.iter().any(|artifact| artifact.starts_with(&absolute)) {
             mixed.push(absolute);
         } else {
-            untracked.push(path.to_os_string());
+            untracked.push(path);
         }
     }
     // Keep fully eligible directories grouped to avoid overflowing git stash's argument list.
     if !mixed.is_empty() {
         let files = run_capture_bytes(&ls_files, 20)?;
         for path in nul_paths(&files) {
-            let absolute = checkout.join(path);
+            let absolute = checkout.join(&path);
             if mixed.iter().any(|dir| absolute.starts_with(dir)) && !is_artifact(&absolute) {
-                untracked.push(path.to_os_string());
+                untracked.push(path);
             }
         }
     }
@@ -461,7 +460,7 @@ pub fn small_ignored_files(checkout: &Path, max_bytes: u64) -> Result<Vec<PathBu
 pub fn small_ignored_files_in(checkout: &Path, listing: &[u8], max_bytes: u64) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for entry in listing.split(|&b| b == 0).filter(|s| !s.is_empty() && !s.ends_with(b"/")) {
-        let path = PathBuf::from(OsStr::from_bytes(entry));
+        let path = PathBuf::from(crate::platform::os_from_bytes(entry));
         let metadata = std::fs::symlink_metadata(checkout.join(&path))
             .map_err(|e| format!("could not inspect ignored file for backup: {}", e))?;
         if metadata.is_file() && metadata.len() <= max_bytes {
@@ -480,7 +479,7 @@ pub fn ignored_dirs_in(repo: &Path, listing: &[u8]) -> Vec<PathBuf> {
     listing
         .split(|&b| b == 0)
         .filter(|s| s.ends_with(b"/"))
-        .map(|s| repo.join(OsStr::from_bytes(&s[..s.len() - 1])))
+        .map(|s| repo.join(crate::platform::os_from_bytes(&s[..s.len() - 1])))
         .collect()
 }
 
@@ -491,6 +490,7 @@ pub fn agent_for_path(path: &Path, homes: &[(PathBuf, String)]) -> Option<String
         }
     }
     let s = path.to_string_lossy();
+    let s = if cfg!(windows) { s.replace('\\', "/") } else { s.into_owned() };
     let guesses = [
         ("/.claude/worktrees/", "claude"),
         ("/.codex/worktrees/", "codex"),

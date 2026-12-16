@@ -11,6 +11,7 @@ fn poo(args: &[&str], cols: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_poo"))
         .args(args)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("POO_HOME", home.join(".poo"))
         .env("POO_ISOLATED", "1")
         .env("POO_NO_UPDATE_CHECK", "1")
@@ -62,6 +63,7 @@ fn poo_in(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_poo"))
         .args(args)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("POO_HOME", home.join(".poo"))
         .env("POO_ISOLATED", "1")
         .env("POO_NO_UPDATE_CHECK", "1")
@@ -105,14 +107,17 @@ fn folders_turned_down_in_setup_stay_out() {
     std::fs::create_dir_all(home.join("dev")).unwrap();
     std::fs::create_dir_all(home.join(".poo/config")).unwrap();
     let roots = |home: &std::path::Path| -> serde_json::Value { serde_json::from_slice(&poo_in(home, &["roots", "--json"]).stdout).unwrap() };
-    assert!(roots(&home)["roots"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().ends_with("/dev")));
+    let has_dev_root = |v: &serde_json::Value| {
+        v["roots"].as_array().unwrap().iter().any(|r| std::path::Path::new(r.as_str().unwrap()).ends_with("dev"))
+    };
+    assert!(has_dev_root(&roots(&home)));
     // What `poo setup` writes when ~/dev is turned down.
     std::fs::write(home.join(".poo/config/config.toml"), "[scan]\nexclude = [\"~/dev\"]\n").unwrap();
     assert_eq!(roots(&home)["roots"], serde_json::json!([]));
     // Adding it on purpose takes it back out of the exclusions.
     let o = poo_in(&home, &["roots", "add", "~/dev", "--json"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    assert!(roots(&home)["roots"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().ends_with("/dev")));
+    assert!(has_dev_root(&roots(&home)));
     let cfg = std::fs::read_to_string(home.join(".poo/config/config.toml")).unwrap();
     assert!(!cfg.contains("exclude"), "{}", cfg);
     let _ = std::fs::remove_dir_all(&home);
@@ -135,8 +140,8 @@ fn scan_root_walks_only_that_folder() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     let paths: Vec<&str> = v["items"].as_array().unwrap().iter().map(|i| i["path"].as_str().unwrap()).collect();
     let root = std::fs::canonicalize(home.join("sandbox")).unwrap();
-    assert!(paths.iter().any(|p| p.ends_with("app/target")), "{:?}", paths);
-    assert!(paths.iter().all(|p| p.starts_with(root.to_str().unwrap())), "outside the root: {:?}", paths);
+    assert!(paths.iter().any(|p| std::path::Path::new(p).ends_with(std::path::Path::new("app").join("target"))), "{:?}", paths);
+    assert!(paths.iter().all(|p| std::path::Path::new(p).starts_with(&root)), "outside the root: {:?}", paths);
     let _ = std::fs::remove_dir_all(&home);
 }
 
