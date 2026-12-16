@@ -320,7 +320,7 @@ description = "Logs of brew services (postgres, redis...) older than a week."
 
 [[rule]]
 id = "junk.temp"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Temp files"
 bucket = "junk"
 group = "Temp"
