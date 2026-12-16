@@ -541,13 +541,21 @@ export function parseUpdateCheck(value: unknown): UpdateCheck | null {
 }
 
 export interface LoginItemStatus {
+  state?: 'enabled' | 'disabled';
   enabled: boolean;
   command: string | null;
 }
 
 export function parseLoginItem(value: unknown): LoginItemStatus {
   const rec = isRecord(value) ? value : {};
-  return { enabled: bool(rec.enabled), command: optStr(rec.command) };
+  const enabled = bool(rec.enabled);
+  const state =
+    rec.state === 'enabled' || rec.state === 'disabled'
+      ? rec.state
+      : enabled
+        ? 'enabled'
+        : 'disabled';
+  return { state, enabled, command: optStr(rec.command) };
 }
 
 export const POLICY_VALUES = ['auto', 'active', 'stale', 'protected'] as const;
@@ -603,3 +611,62 @@ export type SettingKeyValue =
   | 'backup.max_file_bytes'
   | 'backup.max_backup_bytes'
   | 'backup.auto_prune_days';
+
+const INT_RANGES: Partial<Record<SettingKeyValue, [number, number]>> = {
+  'scan.hot_minutes': [5, 720],
+  'scan.warm_days': [1, 365],
+  'scan.idle_days': [1, 90],
+  'scan.idle_hours': [1, 168],
+  'scan.keep_recent_checkouts': [0, 20],
+  'scan.landed_idle_hours': [1, 168],
+  'scan.worktree_idle_hours': [1, 168],
+};
+
+const ENUM_VALUES: Partial<Record<SettingKeyValue, readonly string[]>> = {
+  'safety.auto_max_tier': ['junk', 'cold', 'idle', 'warm'],
+  'agents.auto_clean_max_tier': ['junk', 'cold', 'idle', 'warm'],
+  'scan.pace': ['relaxed', 'default', 'eager'],
+  'hooks.on_agent_done': ['landed', 'always', 'off'],
+};
+
+const BOOL_KEYS: ReadonlySet<SettingKeyValue> = new Set([
+  'scan.pr_lookup',
+  'updates.check',
+  'updates.auto',
+  'telemetry.enabled',
+  'hints.enabled',
+  'hooks.remove_landed_worktrees',
+  'hooks.notify',
+  'backup.config_files',
+  'backup.ignored_data',
+  'backup.stash_dirty',
+  'backup.rescue_branches',
+  'backup.use_trash',
+  'backup.auto_prune_git',
+]);
+
+const NUMBER_CHOICES: Partial<Record<SettingKeyValue, readonly number[]>> = {
+  'backup.max_file_bytes': [1_000_000, 5_000_000, 10_000_000],
+  'backup.max_backup_bytes': [500_000_000, 2_000_000_000, 10_000_000_000],
+  'backup.auto_prune_days': [0, 30, 90, 180],
+};
+
+/** Mirrors the Rust allowlist so an invalid draft is rejected before any command is sent. */
+export function isValidSettingValue(key: SettingKeyValue, value: string): boolean {
+  const trimmed = value.trim();
+  const range = INT_RANGES[key];
+  if (range) {
+    if (!/^\d+$/.test(trimmed)) return false;
+    const parsed = Number(trimmed);
+    return parsed >= range[0] && parsed <= range[1];
+  }
+  const choices = ENUM_VALUES[key];
+  if (choices) return choices.includes(trimmed);
+  if (BOOL_KEYS.has(key)) return trimmed === 'true' || trimmed === 'false';
+  const numbers = NUMBER_CHOICES[key];
+  if (numbers) {
+    if (!/^\d+$/.test(trimmed)) return false;
+    return numbers.includes(Number(trimmed));
+  }
+  return false;
+}

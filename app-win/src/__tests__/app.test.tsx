@@ -25,6 +25,7 @@ vi.mock('../api', async (importOriginal) => {
       addRoot: vi.fn(),
       removeRoot: vi.fn(),
       setConfig: vi.fn(),
+      setConfigs: vi.fn(),
       editSafetyList: vi.fn(),
       checkUpdates: vi.fn(),
       checkAppUpdate: vi.fn(),

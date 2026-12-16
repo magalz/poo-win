@@ -326,8 +326,8 @@ export const api = {
     return invokeCommand('poo_schedule_disable', { id });
   },
 
-  async runSchedule(id: string, dryRun = false): Promise<PooOutput> {
-    return invokeCommand('poo_schedule_run', { id, dryRun });
+  async runSchedule(id: string, dryRun = false, opts: RunOptions = {}): Promise<PooOutput> {
+    return invokeWithEvents('poo_schedule_run', { id, dryRun }, opts);
   },
 
   async installScheduler(): Promise<PooOutput> {
@@ -380,6 +380,10 @@ export const api = {
 
   async setConfig(key: SettingKeyValue, value: string): Promise<PooOutput> {
     return invokeCommand('poo_set_config', { key, value });
+  },
+
+  async setConfigs(updates: Array<{ key: SettingKeyValue; value: string }>): Promise<PooOutput> {
+    return invokeCommand('poo_set_config_batch', { updates });
   },
 
   async editSafetyList(listName: SafetyListValue, entry: string, add: boolean): Promise<PooOutput> {

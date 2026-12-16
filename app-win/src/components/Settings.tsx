@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api, errorText, type AppUpdateState, type UpdateProgress } from '../api';
+import { api, errorText, newRunId, type AppUpdateState, type UpdateProgress } from '../api';
 import {
+  isValidSettingValue,
   outputJson,
   parseHooks,
   parseIntegrations,
@@ -39,6 +40,8 @@ interface PendingAction {
   body?: ReactNode;
   label: string;
   danger?: boolean;
+  busyCancelLabel?: string;
+  cancelBusy?: () => void | Promise<void>;
   run: () => Promise<void>;
 }
 
@@ -53,6 +56,14 @@ function useConfirmAction(setError: (message: string | null) => void) {
       confirmLabel={pending.label}
       danger={pending.danger}
       busy={busy}
+      busyCancelLabel={pending.busyCancelLabel}
+      onBusyCancel={
+        pending.cancelBusy
+          ? () => {
+              void pending.cancelBusy?.();
+            }
+          : undefined
+      }
       onCancel={() => setPending(null)}
       onConfirm={() => {
         setBusy(true);
@@ -141,8 +152,11 @@ function GeneralSettings({
   const { t, locale, setLocale } = useI18n();
   const { status, config, loadConfig, revealPath, startOnboarding, flash, scanning, cleanRun } = usePoo();
   const [roots, setRoots] = useState<RootsInfo | null>(null);
+  const [rootsLoading, setRootsLoading] = useState(true);
   const [rootPath, setRootPath] = useState('');
   const [login, setLogin] = useState<LoginItemStatus | null>(null);
+  const [loginLoading, setLoginLoading] = useState(true);
+  const [loginError, setLoginError] = useState<string | null>(null);
   const [update, setUpdate] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
@@ -154,11 +168,14 @@ function GeneralSettings({
   const updateBusy = scanning || cleanRun?.status === 'running' || cleanRun?.status === 'canceling';
 
   const loadRoots = useCallback(async () => {
+    setRootsLoading(true);
     try {
       const out = await api.listRoots();
       setRoots(parseRoots(outputJson(out)));
     } catch (e) {
       setError(errorText(e));
+    } finally {
+      setRootsLoading(false);
     }
   }, []);
 
@@ -167,8 +184,12 @@ function GeneralSettings({
     void loadConfig();
     void api
       .getLoginItem()
-      .then((value) => setLogin(parseLoginItem(value)))
-      .catch((e: unknown) => setError(errorText(e)));
+      .then((value) => {
+        setLogin(parseLoginItem(value));
+        setLoginError(null);
+      })
+      .catch((e: unknown) => setLoginError(errorText(e)))
+      .finally(() => setLoginLoading(false));
   }, [loadRoots, loadConfig]);
 
   useEffect(() => {
@@ -375,12 +396,13 @@ function GeneralSettings({
 
       <section className="card settings-section">
         <h2 className="section-title">{t('windows.devFolders')}</h2>
-        {roots && (
+        {rootsLoading && !roots && <p className="loading-note">{t('windows.loading')}</p>}
+        {!rootsLoading && roots && (
           <p className="section-note">
             {roots.detected ? t('windows.rootsDetected') : t('windows.rootsConfigured')}
           </p>
         )}
-        {roots && roots.roots.length > 0 && (
+        {!rootsLoading && roots && roots.roots.length > 0 && (
           <ul className="data-list compact-list">
             {roots.roots.map((root) => (
               <li key={root} className="data-row">
@@ -426,10 +448,12 @@ function GeneralSettings({
             type="checkbox"
             checked={login?.enabled ?? false}
             aria-label={t('windows.openAtLogin')}
-            disabled={busy}
+            disabled={busy || loginLoading || loginError !== null || !login}
             onChange={toggleLogin}
           />
         </label>
+        {loginLoading && <p className="loading-note">{t('windows.loading')}</p>}
+        {loginError && <p className="row-sub" role="alert">{loginError}</p>}
         {login?.command && <p className="section-note path-text">{login.command}</p>}
         <div className="section-toolbar">
           <button type="button" className="secondary-button" onClick={() => startOnboarding()}>
@@ -636,6 +660,11 @@ function CleaningSettings() {
     compare('scan.landed_idle_hours', t('windows.landedIdle'), draft.landed_idle_hours, config.scan.landed_idle_hours);
     compare('scan.worktree_idle_hours', t('windows.worktreeIdle'), draft.worktree_idle_hours, config.scan.worktree_idle_hours);
     if (changes.length === 0) return;
+    const invalid = changes.find(([key, , value]) => !isValidSettingValue(key, value));
+    if (invalid) {
+      setError(t('windows.invalidSettingValue', { setting: invalid[1], value: invalid[2] }));
+      return;
+    }
     ask({
       title: t('windows.confirmCleaningTitle'),
       body: (
@@ -647,11 +676,18 @@ function CleaningSettings() {
       ),
       label: t('windows.save'),
       run: async () => {
-        for (const [key, , value] of changes) {
-          await api.setConfig(key, value);
+        try {
+          if (changes.length === 1) {
+            await api.setConfig(changes[0][0], changes[0][2]);
+          } else {
+            await api.setConfigs(changes.map(([key, , value]) => ({ key, value })));
+          }
+          await loadConfig();
+          flash(t('windows.saved'));
+        } catch (e) {
+          await loadConfig();
+          throw new Error(`${errorText(e)}\n${t('windows.settingsPartialFailure')}`);
         }
-        await loadConfig();
-        flash(t('windows.saved'));
       },
     });
   };
@@ -915,6 +951,11 @@ function BackupSettingsPanel() {
     add('backup.auto_prune_days', draft.auto_prune_days, base.auto_prune_days);
     add('backup.auto_prune_git', draft.auto_prune_git, base.auto_prune_git);
     if (changes.length === 0) return;
+    const invalid = changes.find(([key, value]) => !isValidSettingValue(key, value));
+    if (invalid) {
+      setError(t('windows.invalidSettingValue', { setting: invalid[0], value: invalid[1] }));
+      return;
+    }
     ask({
       title: t('windows.confirmBackupTitle'),
       body: (
@@ -928,9 +969,18 @@ function BackupSettingsPanel() {
       ),
       label: t('windows.save'),
       run: async () => {
-        for (const [key, value] of changes) await api.setConfig(key, value);
-        await loadConfig();
-        flash(t('windows.saved'));
+        try {
+          if (changes.length === 1) {
+            await api.setConfig(changes[0][0], changes[0][1]);
+          } else {
+            await api.setConfigs(changes.map(([key, value]) => ({ key, value })));
+          }
+          await loadConfig();
+          flash(t('windows.saved'));
+        } catch (e) {
+          await loadConfig();
+          throw new Error(`${errorText(e)}\n${t('windows.settingsPartialFailure')}`);
+        }
       },
     });
   };
@@ -1070,15 +1120,33 @@ function SchedulesSettings() {
   };
 
   const saveGuard = () => {
-    const enabled = guard?.schedule.enabled ?? true;
     confirmRun(
       t('windows.confirmGuardTitle'),
       t('windows.confirmGuardBody', { below: guardBelow, target: guardTarget }),
       t('windows.save'),
       async () => {
-        await api.setGuard(enabled, guardBelow, guardTarget);
+        await api.setGuard(true, guardBelow, guardTarget);
       },
     );
+  };
+
+  const runScheduleNow = (id: string) => {
+    const runId = newRunId();
+    ask({
+      title: t('windows.confirmRunScheduleTitle', { id }),
+      body: <p>{t('windows.confirmRunScheduleBody', { id })}</p>,
+      label: t('windows.runNow'),
+      danger: true,
+      busyCancelLabel: t('windows.cleanStop'),
+      cancelBusy: async () => {
+        await api.cancel(runId);
+      },
+      run: async () => {
+        await api.runSchedule(id, false, { runId });
+        await load();
+        flash(t('windows.saved'));
+      },
+    });
   };
 
   const showLog = async () => {
@@ -1179,11 +1247,7 @@ function SchedulesSettings() {
                       type="button"
                       className="secondary-button small"
                       disabled={busy}
-                      onClick={() =>
-                        confirmRun(t('windows.confirmRunScheduleTitle', { id: s.id }), t('windows.confirmRunScheduleBody', { id: s.id }), t('windows.runNow'), async () => {
-                          await api.runSchedule(s.id);
-                        }, true)
-                      }
+                      onClick={() => runScheduleNow(s.id)}
                     >
                       {t('windows.runNow')}
                     </button>

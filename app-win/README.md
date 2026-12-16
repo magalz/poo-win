@@ -140,12 +140,12 @@ style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://
 | `run_scan(full?, runId?)` | Builds `poo scan --progress --json [--full]` in Rust. No roots or extra flags are accepted. Spawns directly with `POO_CLIENT=app`, `POO_AGENT=0`, null stdin and `CREATE_NO_WINDOW`. Emits `poo://stderr` `{runId, line}` and `poo://exit` `{runId, code}`; resolves with `{runId, code, stdout, parsed}`. |
 | `run_plan_preview(plan, mode?)` | Builds `poo plan <known-plan> [mode flag] --json`. Plan ids are restricted to `quick`, `stale`, `deep`, `emergency`; `mode` is the typed `safe | in-use | dangerous` enum. |
 | `run_clean_confirmed(plan?, ids?, mode, dryRun, trash?, runId?)` | Builds `poo clean --plan <known-plan> ...` or `poo clean <ids...> ...` plus `--progress --json`. `--yes` is added inside Rust only for real cleans (`dryRun: false`); `--dry-run` is added for previews. Mode flags come only from the typed `mode` (`--include-in-use` / `--dangerously-include-protected`); `--trash` only when requested. Item ids must match `^[A-Za-z0-9._:-]+$` (no leading `-`), be at most 256 characters, at most 1000 per clean and unique. Pass exactly one of `plan` or `ids`. Rejects with `PooError {kind, message?, hint?, output?}`; stdout is attached as `output` so `partial` clean results survive. |
-| `poo_cancel(runId)` | Writes the cancel file of a running `clean`; returns `false` if that run already finished. |
+| `poo_cancel(runId)` | Writes the cancel file of a running `clean`, schedule run or background guard clean; returns `false` if that run already finished. |
 | `poo_read_report()` | Reads `<state dir>/report.json` (or `null` when absent) read-only; never writes. |
 | `poo_open_path(path)` | Accepts only local drive absolute paths (`C:\...`); a local `\\?\C:\...` prefix is stripped, `/` is normalized, and trailing separators are removed. Rejects UNC/device paths (`\\server\...`, `\\?\UNC\...`, `\\.\...`), other schemes, quotes, control characters, `..` components, wildcards, `:` beyond the drive and invalid filename characters. Reveals through the Shell API (`SHOpenFolderAndSelectItems`), never by passing path text to Explorer's command line. |
 | `poo_config_show()` | `poo config show --json`, read-only. Used for the setup gate, cleaning settings, safety lists, backup/hook/update/telemetry prefs and project notes. |
 | `poo_complete_setup()` | `poo setup --done --by "Poo for Windows" --json`. Fixed argv, no renderer input. |
-| `poo_projects_ls()` / `poo_project_set(path, policy, note?)` | `poo projects ls --json`; `poo projects set <path> <policy> [--note=<text>] --yes --json`. `policy` is the typed `auto \| active \| stale \| protected` enum; path must be a local drive folder (or `~/...` config reference) that exists; the note is optional, at most 500 chars and single-line. The UI asks for confirmation before calling. |
+| `poo_projects_ls()` / `poo_project_set(path, policy, note?)` | `poo projects ls --json`; `poo projects set <path> <policy> [--note=<text>] --yes --json`. `policy` is the typed `auto \| active \| stale \| protected` enum; path must be a local drive folder (or `~/...` config reference) that exists; the note is optional, at most 500 chars and single-line. An explicit empty note sends `--note=` and clears the saved note (with policy `auto` and no note the project entry is removed); omitting `note` leaves an existing note untouched. The UI asks for confirmation before calling. |
 | `poo_worktrees()` | `poo worktrees --json`, read-only. |
 | `poo_roots_ls()` / `poo_root_add(path)` / `poo_root_rm(path)` | `roots ls --json`; `roots add <folder> --yes --json` after validation and an existing-directory check; `roots rm <root> --json` with the same path validation. |
 | `poo_history(rebuilt?, limit?)` | `poo history -n <1..500> [--rebuilt] --json`, read-only cleans and rebuilt-items history. |
@@ -153,9 +153,9 @@ style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://
 | `poo_backups_prune(ids?, olderThanDays?, all?, dryRun)` | `poo backups prune <ids...> \| --older-than <1..3650>d \| --all [--dry-run] --json`. Exactly one selection kind; ids are unique safe tokens; `--yes` is added by Rust only when `dryRun` is false. The UI confirms before calling with `dryRun: false`. |
 | `poo_backups_restore(id, to?)` | `poo backups restore <id> [--to <folder>] --yes --json`. Id is a safe token; `to` must be an existing validated local folder. `--yes` is always added for this confirmed restore command. |
 | `poo_schedule_ls()` / `poo_schedule_presets()` / `poo_schedule_log(limit?)` | Read-only schedule list, CLI presets and scheduler log (`limit` 1..200). |
-| `poo_schedule_add_preset(preset)` | `poo schedule add <preset> --preset <preset> --yes --json`; `preset` is typed `nightly \| quick \| guard \| weekly`. |
-| `poo_schedule_set_guard(enabled, whenFreeBelow, targetFree)` | Validates the threshold (`5G/10G/20G/30G`) and target (`10G/20G/30G/50G/100G`) against fixed allowlists, then adds/replaces the `guard` preset with `--preset guard --when-free-below ... --target-free ... --yes --json`; adds `schedule disable guard` when disabled. |
-| `poo_schedule_enable(id)` / `poo_schedule_disable(id)` / `poo_schedule_remove(id)` / `poo_schedule_run(id, dryRun?)` | Validate the schedule id as a safe token; enable/run use typed args only, enable carries `--yes`, remove/disable carry no flags. The UI confirms every state change and a run. |
+| `poo_schedule_add_preset(preset)` | `poo schedule add <preset> --preset <preset> --yes --json`; `preset` is typed `nightly \| quick \| guard \| weekly`. The CLI's `schedule add` refreshes the scheduler agent automatically, so adding a preset with any enabled schedule installs or updates the Windows Task Scheduler task. |
+| `poo_schedule_set_guard(enabled, whenFreeBelow, targetFree)` | When enabling, validates the threshold (`5G/10G/20G/30G`) and target (`10G/20G/30G/50G/100G`) against fixed allowlists, then adds/replaces the `guard` preset with `--preset guard --when-free-below ... --target-free ... --yes --json`. When disabling, it first reads `poo schedule ls --json`; a missing `guard` is a successful no-op and an existing `guard` is disabled without adding or enabling it first, with disable/read failures returned as errors. |
+| `poo_schedule_enable(id)` / `poo_schedule_disable(id)` / `poo_schedule_remove(id)` / `poo_schedule_run(id, dryRun?, runId?)` | Validate the schedule id as a safe token; enable/run use typed args only, enable carries `--yes`, remove/disable carry no flags. `run` is registered in the active-run map with a `POO_CANCEL_FILE` marker like a confirmed clean (including non-dry-run real cleans), so `poo_cancel(runId)`, tray Quit and update-busy checks treat it as active; the UI confirms every state change and run and offers a cooperative stop while a run is in progress. |
 | `poo_schedule_install()` / `poo_schedule_uninstall()` | `poo schedule install --json` / `uninstall --json`; no arguments. UI confirms. |
 | `poo_hooks_status()` / `poo_hooks_log(limit?)` | Read-only hook status/log. |
 | `poo_hooks_install(agent)` / `poo_hooks_uninstall(agent)` | Typed `claude \| codex \| antigravity \| all`; install adds `--yes`, uninstall uses `--json`; UI confirms. |
@@ -163,9 +163,10 @@ style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://
 | `poo_integration_install(agent)` / `poo_integration_uninstall(agent)` | Typed agent enum (`claude`, `codex`, `antigravity`, `cursor`, `opencode`, `gemini`, `windsurf`, `claude-desktop`, `agents`, and `all` only for install). Install adds `--yes`; UI confirms. |
 | `poo_rules_ls()` / `poo_rule_toggle(id, enabled)` | `rules ls --json`; `rules enable <id> --yes --json` or `rules disable <id> --json`. Rule id is a validated safe token; UI confirms. |
 | `poo_set_config(key, value)` | Allowlisted `SettingKey` enum matched to CLI keys (`safety.auto_max_tier`, `agents.auto_clean_max_tier`, `scan.pace/hot_minutes/warm_days/idle_days/idle_hours/keep_recent_checkouts/landed_idle_hours/worktree_idle_hours/pr_lookup`, `updates.check/auto`, `telemetry.enabled`, `hints.enabled`, `hooks.on_agent_done/remove_landed_worktrees/notify`, `backup.*` booleans, budget options, prune days). Every value is validated in Rust and normalized before `config set <key> <value> --yes --json`. Unknown keys are rejected by serde. |
+| `poo_set_config_batch(updates)` | Takes a list of `{key, value}` setting pairs. Every pair is validated with the same `SettingKey`/value rules before any command runs, so an invalid later value writes nothing; valid batches still run `config set` sequentially, and the UI reloads the saved config and reports a partial-save warning if a command fails mid-batch. |
 | `poo_config_list_edit(list, entry, add)` | Typed `SafetyList` (`keep \| check_first \| disposable`) mapped to `safety.*`; `entry` must be `bucket:<token>`, `rule:<token>`, `tag:<token>`, a `~/` or local drive path/glob without `..`, control characters, quotes or a leading `-`. Builds `config add\|rm <key> <entry> --yes --json`. |
 | `poo_check_updates()` | `poo update --check --json`, read-only version check (does not install). |
-| `poo_login_item_get()` / `poo_login_item_set(enabled)` | Reads or writes only the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Poo` value pointing at this app executable through `reg.exe` with fixed arguments (no shell). The UI confirms before changing it. No path comes from the renderer. |
+| `poo_login_item_get()` / `poo_login_item_set(enabled)` | Reads or writes only the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Poo` value pointing at this app executable through `reg.exe` resolved absolutely from `GetSystemDirectoryW()` (`%SystemRoot%\System32\reg.exe`, never `PATH` or the current folder) with fixed arguments (no shell). The query parser handles both `REG_SZ` and `REG_EXPAND_SZ`; a missing key/value is a typed disabled status, while spawn, access-denied or malformed-output failures return an error that the UI shows (and the checkbox stays disabled). Removing runs a query first, is a no-op when already absent, deletes only when present and verifies removal without matching localized stderr text. The UI confirms before changing it. No path comes from the renderer. |
 | `poo_pick_folder(title?)` | Native Windows folder picker (`IFileOpenDialog`, `FOS_PICKFOLDERS`) through a typed Rust command; returns the selected absolute path or `null` on cancel. The title is a short control-free label capped at 80 characters. Used by dev-folder inputs and the backup restore destination. |
 | `check_app_update()` | Checks the signed Tauri updater endpoint (`latest-win.json`) without downloading. Returns a typed state: `available` (version, notes), `upToDate`, `notConfigured`, or `error`; never throws for network/missing-key conditions. Supports `POO_APP_UPDATE_URL` (https only) as a runtime override for tests; `POO_UPDATER_PUBKEY_NOT_CONFIGURED`/empty pubkey reports `notConfigured`. |
 | `install_app_update()` | Downloads, verifies and installs the pending signed update after the UI confirmation, emitting `poo://update-progress` `{downloaded, total, done}`. Refuses with `kind: "busy"` while a clean, scan or guard run is active, and with `kind: "unavailable"` when the build has no updater key. The Tauri NSIS installer handles the swap and restarts the app; `bin\poo.exe` is replaced with the app. |
@@ -188,11 +189,12 @@ file, so a clean is never killed between items.
 
 ### Cooperative cancel
 
-Every `clean` invocation gets a fresh app-managed file
+Every `clean` invocation, including real `schedule run` cleans started from Settings and by the
+background guard, gets a fresh app-managed file
 `%TEMP%\poo-app-cancel\<runId>.cancel`, passed via the `POO_CANCEL_FILE` environment variable (the
 CLI also accepts `--cancel-file`). `poo_cancel` creates that file; the CLI checks it between
-items, finishes the current item, returns `cancelled: true` with the completed results and exits.
-The app **never kills the process mid-item** (apart from the timeout above).
+items, finishes the current item, returns results and exits. The app **never kills the process
+mid-item** (apart from the timeout above).
 
 Run bookkeeping is race-free: `begin_clean_run` checks the active map and inserts the run under one
 mutex before touching any file, rejects a duplicate active run id without side effects, and
@@ -201,7 +203,7 @@ timeout or panic. Cleanup removes the cancel file while holding the lock and onl
 generation token still matches, so an older guard can never delete a newer run's marker or a
 pending cancel request.
 
-If the tray's **Quit** is clicked while a clean is running, the app asks every active clean to
+If the tray's **Quit** is clicked while a clean, schedule run or guard clean is running, the app asks every active run to
 cancel cooperatively, hides the main window and **stays alive until the active clean finishes**,
 then exits. It does not impose a quit timeout and never closes the CLI's stdout/stderr pipes while
 the child is still writing, so a long item cannot hit a broken pipe. OS shutdown/logoff is not
@@ -279,14 +281,23 @@ parses `menubar.notify`, `menubar.warn_below`, `app.notify_cleans` and the `guar
 - **Onboarding:** shown on first run when there is no cached report or `setup.completed_at` is
   unset (unless skipped locally or the CLI is missing). Steps: welcome, dev folders (lists
   `poo roots ls`, adds a typed folder path via `poo_root_add`, removes roots after confirmation),
-  routines (nightly cleanup and low-disk guard toggles applied through schedule commands),
-  and a ready step showing what Poo found, with **Skip setup** available throughout and **Run
-  setup again** in Settings. Finishing runs `poo_complete_setup` and starts a scan. Windows has
-  no Full Disk Access step; that is explained in the flow.
+  routines (nightly cleanup and low-disk guard toggles; the schedule list is refreshed on entry
+  and again before deciding, so **Back** and turning a routine off disable the schedules that are
+  currently enabled instead of relying on an early snapshot; existing custom guard thresholds
+  are preserved by enabling the existing schedule rather than replacing it), and a ready step
+  showing what Poo found, with **Skip setup** available throughout and **Run setup again** in
+  Settings. Continuing from routines shows a confirmation dialog listing each schedule change
+  and explaining that adding or enabling schedules also installs or updates the Windows Task
+  Scheduler task (and that disabling all schedules removes it); schedule/agent state is
+  refreshed afterwards. Entering Ready starts a scan automatically when there is no report or
+  the cached report is stale. Finishing runs `poo_complete_setup` and starts a scan. Windows
+  has no Full Disk Access step; that is explained in the flow.
 - **Projects:** lists `poo projects ls` (falling back to report projects on error), with kind,
   path, status/branch/dirty/merged, size, note from config, Show in Explorer, and a policy
   selector (auto/active/stale/protected) plus optional note. Policy and note changes are
-  confirmed in a dialog before the typed command runs.
+  confirmed in a dialog before the typed command runs; clearing the note sends an explicit
+  empty note (`--note=`), which clears it in config (and removes an `auto` project entry when
+  no policy/note remains), and the saved note is reloaded after the command.
 - **Worktrees:** grouped read-only listing from `poo worktrees` with branch, dirty/merged,
   agent, policy, status, age, tier and size, plus Show in Explorer; loading/error/empty states.
 - **Big Downloads:** groups report items marked check-first + redownload, expands details
@@ -307,8 +318,18 @@ parses `menubar.notify`, `menubar.warn_below`, `app.notify_cleans` and the `guar
   uninstall, list with enable/disable/run/remove, preset add buttons, guard thresholds,
   scheduler log), Hooks & agents (integration status/install/uninstall, hooks
   status/install/remove, hook mode, hook log), Rules (search and enable/disable with
-  confirmation) and About (CLI/version/folders). Every mutating control routes through a
-  confirmation dialog; every successful read has loading/error/empty states.
+  confirmation) and About (CLI/version/folders). Dev-folder and login-item reads show loading
+  states and errors; the login-item error keeps its checkbox disabled instead of showing a
+  false "off". Multi-setting Cleaning/Backup saves validate every draft value before sending
+  anything (frontend mirror plus the Rust batch allowlist), use one typed batch command for
+  multiple changes, reload the config on failure and report that some settings may not have
+  changed. Most mutating backend controls route through a confirmation dialog; the exceptions
+  are local display preferences (theme, text size, language, applied immediately),
+  onboarding's **Add folder**, **Skip setup** and **Finish & scan**. Schedules refresh their
+  list and scheduler-agent status after every change; adding/enabling a schedule states in the
+  confirmation dialog that it may install or update the Windows Task Scheduler task, and a
+  running schedule can be stopped cooperatively with **Stop after this item**. Text reads and
+  data-backed lists show loading/error states and empty states where they apply.
   In **Updates**, **Check for updates** calls the signed Tauri updater check and shows
   available / up-to-date / not-configured / error states. When an update is available,
   **Install update** asks for confirmation, is disabled while a clean or scan is active
@@ -399,18 +420,18 @@ builds the NSIS bundle (which embeds the signed exe) and signs the installer; th
 handles `latest-win.json`, checksums and unsigned-preview renaming. A clean-VM install test is
 still manual.
 
-## Verification (run in this worktree on Windows 11, 2026-12-16, after the platform slice)
+## Verification (run in this worktree on Windows 11, 2026-12-16, after the review fixes)
 
 | Command | Result |
 | --- | --- |
-| `pnpm typecheck` | ok |
-| `pnpm build` (`tsc --noEmit && vite build`) | ok; JS bundle 1,271.83 kB (378.45 kB gzip), CSS 32.51 kB |
-| `pnpm test` | 9 files, **96 tests passed** (i18n completeness in all 11 locales, update check/install confirmation, not-configured state, folder picker, sections) |
-| `cd src-tauri && cargo test` | **56 tests passed** (includes updater state/refusal tests, guard threshold/due/crossing/body tests, live `GetDiskFreeSpaceExW` read, picker title validation) |
+| `pnpm build` (`tsc --noEmit && vite build`) | ok; JS bundle 1,290.57 kB (383.39 kB gzip), CSS 32.51 kB |
+| `pnpm test` | 10 files, **110 tests passed** (adds dialog focus trap, onboarding schedule confirmation/refresh/toggle-off/custom-threshold/Ready-scan, schedule run cooperative stop, Settings batch validation/partial reload, project note clear, login-item error, refreshed scheduler state; i18n completeness in all 11 locales) |
+| `cd src-tauri && cargo test` | **62 tests passed** (adds throwaway-key login-item registry tests, guarded schedule-run cancel/quit-wait fake-CLI tests, guard-disable no-op tests and config batch validation) |
 | `cargo check` (in `src-tauri`) | ok |
 | `pnpm tauri build --debug --no-bundle --ci` | ok; `src-tauri/target/debug/poo-app.exe` built |
-| `pnpm tauri build --debug --no-bundle --ci --config src-tauri/tmp-test.conf.json` | ok; proved `--config` merge (version/pubkey/updater object) used by the release job |
-| `python scripts/check-release.py` | ok (includes `windows-app` job/step order, updater config, publish `latest-win.json` guards) |
+| `cargo test --lib ops` (root) | ok; project note set/preserve/clear/auto-remove test passed |
+| `cargo test --all-targets` (root) | ok; all unit and integration suites passed |
+| Manual CLI check (throwaway `POO_CONFIG_DIR`) | `poo projects set <dir> protected --note=keep --yes --json` wrote the note and `--note=` cleared it to `note: null` |
 
 The debug installer contains the placeholder sidecar (development build); a release build was
 not run here because the real release sidecar is produced by the release pipeline and
@@ -432,10 +453,10 @@ WebView2 window in this session.
     client-side allowlist even though the CLI accepts them.
   - Text size uses CSS `zoom` on `#root` with width/height compensation; it was not visually
     verified in a real WebView2 window.
-- Integration with a real release `poo.exe` sidecar was not exercised end-to-end here: the root
-  CLI and tests were being modified concurrently by other agents and the root workspace was
-  left untouched. Rust command construction/validation is unit-tested and the frontend tests
-  mock the Tauri adapter; the debug app binary was built, not launched in a window.
+- Integration with a real release `poo.exe` sidecar was not exercised end-to-end in a running
+  WebView2 window. The root CLI tests and a throwaway-profile CLI check of project-note clearing
+  ran here, Rust command construction/validation is unit-tested, and the frontend tests mock
+  the Tauri adapter; the debug app binary was built, not launched in a window.
 - **Signed updater:** not live-tested against a real `latest-win.json`, signed installer or
   install-and-restart cycle; the release workflow and signing steps were not run on CI here.
   `check_app_update` maps states via unit-tested pure functions; the plugin check/install path
@@ -446,6 +467,11 @@ WebView2 window in this session.
   pure logic, `GetDiskFreeSpaceExW` read and CLI JSON parsing are unit-tested. The macOS-style
   `menubar.notify`/`menubar.warn_below` config keys are read from `poo config show` (there is
   no Windows UI toggle for those two keys yet).
+- **Schedules and login item:** the app tests and fake-CLI tests cover confirmation, refreshed
+  scheduler status, cancel-file/quit waiting and guard disable no-op behavior, but no real Task
+  Scheduler task was installed/uninstalled or real `Run\Poo` entry changed by the tests. Login
+  item tests create and delete a uniquely named `HKCU\Software\poo-test-<pid>-*` key with
+  `reg.exe`; the production `Run\Poo` value is untouched.
 - **Single instance:** compiles and is registered first; a manual two-instance launch was not
   performed here.
 - **Folder picker:** `IFileOpenDialog` compiles and title validation is tested; the dialog was

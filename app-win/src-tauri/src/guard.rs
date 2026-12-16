@@ -374,11 +374,12 @@ fn tick(app: &AppHandle, tracker: &mut Tracker) {
         };
         let flag = inner.guard_running_flag();
         let _busy = BusyFlag::acquire(&flag);
-        match tauri::async_runtime::block_on(commands::run_cli_inner(
+        match tauri::async_runtime::block_on(commands::run_guarded_cli_inner(
             app.clone(),
             inner.clone(),
             args,
             RUN_TIMEOUT,
+            None,
         )) {
             Ok(out) => {
                 let summary = out.parsed.as_ref().and_then(parse_run_summary);

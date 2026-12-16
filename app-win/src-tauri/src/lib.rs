@@ -150,6 +150,7 @@ pub fn run() {
             extra::poo_rules_ls,
             extra::poo_rule_toggle,
             extra::poo_set_config,
+            extra::poo_set_config_batch,
             extra::poo_config_list_edit,
             extra::poo_check_updates,
             extra::poo_login_item_get,

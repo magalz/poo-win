@@ -128,9 +128,12 @@ and `%SYSTEMROOT%`; an unresolved token never matches.
   selector (`APPDATA`, `LOCALAPPDATA`, `USERPROFILE`, `HOMEDRIVE`/`HOMEPATH` or an effective
   `HOME`) differs from the real Windows profile. The task description and marker carry a
   hash of the effective profile and executable; a foreign task, a moved executable or a
-  mismatched action is refused instead of overwritten. `poo schedule install`, `uninstall`
-  and `poo schedule remove` manage it; `POO_NO_SCHEDULER=1` stops automatic changes. The
-  low-disk guard works with the same presets as macOS. Notifications are a Windows balloon;
+  mismatched action is refused instead of overwritten. Adding or enabling any schedule
+  installs or updates the task automatically (and disabling all schedules removes it);
+  `poo schedule install`, `uninstall` and `poo schedule remove` manage it explicitly and
+  `POO_NO_SCHEDULER=1` stops automatic changes. The app's onboarding and Settings confirmation
+  dialogs state this effect before adding or enabling a schedule. The low-disk guard works
+  with the same presets as macOS. Notifications are a Windows balloon;
   if Windows hides them, the line goes to `%LOCALAPPDATA%\poo\state\scheduler.log`.
 - **Low-disk guard in the app:** while the Poo desktop app runs in the tray it checks free space
   on your profile volume every 60 seconds (using the enabled `guard` schedule's
@@ -140,8 +143,16 @@ and `%SYSTEMROOT%`; an unresolved token never matches.
   about what was freed. A calm low-space notification is posted once per crossing below
   `menubar.warn_below` when `menubar.notify` is enabled in config; `app.notify_cleans` and the
   schedule's `notify` flag control freed-space notifications. `POO_NO_GUARD=1` disables the
-  in-app loop for development. The Task Scheduler task remains the path for schedules when the
-  app is closed.
+  in-app loop for development. Schedule runs from the app (Settings **Run now** and the guard)
+  are registered as active runs with a `POO_CANCEL_FILE` marker, so **Stop after this item**,
+  tray **Quit** and update-busy checks wait for or cooperatively stop them. The Task Scheduler
+  task remains the path for schedules when the app is closed.
+- **Open at login:** Settings offers a per-user startup entry under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Poo` pointing at the app executable. The
+  app writes it only through `%SystemRoot%\System32\reg.exe` resolved from the Windows system
+  directory (never `PATH` or the working folder), reads both `REG_SZ` and `REG_EXPAND_SZ`,
+  treats a missing key/value as disabled, reports query/access-denied failures as errors, and
+  removes only its own `Poo` value after checking it exists.
 - **Hooks and agents:** `poo integration install all` discovers Claude Code, Codex,
   Antigravity, Cursor, OpenCode, Gemini CLI, Windsurf, Claude Desktop and a shared
   `.agents\skills` folder using their Windows config locations, writes the skill (with

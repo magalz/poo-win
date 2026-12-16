@@ -263,7 +263,7 @@ fn resolve_run_id(run_id: Option<String>) -> Result<String, PooError> {
 }
 
 async fn execute_cli(
-    app: AppHandle,
+    app: Option<AppHandle>,
     program: PathBuf,
     args: Vec<String>,
     env: Vec<(String, String)>,
@@ -282,13 +282,17 @@ async fn execute_cli(
             &spec,
             Some(timeout),
             move |line| {
-                let _ = app_line.emit(
-                    EVENT_STDERR,
-                    StderrPayload { run_id: rid_line.clone(), line: line.to_string() },
-                );
+                if let Some(app) = &app_line {
+                    let _ = app.emit(
+                        EVENT_STDERR,
+                        StderrPayload { run_id: rid_line.clone(), line: line.to_string() },
+                    );
+                }
             },
             move |code| {
-                let _ = app_exit.emit(EVENT_EXIT, ExitPayload { run_id: rid_exit.clone(), code });
+                if let Some(app) = &app_exit {
+                    let _ = app.emit(EVENT_EXIT, ExitPayload { run_id: rid_exit.clone(), code });
+                }
             },
         )
     })
@@ -328,8 +332,54 @@ pub(crate) async fn run_cli_inner(
         return Err(missing_cli());
     };
     let outcome =
-        execute_cli(app, program, args, base_env(), timeout, run_id.clone(), None).await?;
+        execute_cli(Some(app), program, args, base_env(), timeout, run_id.clone(), None).await?;
     output_from(run_id, outcome)
+}
+
+/// Runs a typed CLI invocation that may clean (schedule runs and the background guard),
+/// registering it in the active-run map before spawning, exporting its cancel file through
+/// `POO_CANCEL_FILE`, and removing both through the RAII guard on every exit path.
+async fn run_guarded_process(
+    app: Option<AppHandle>,
+    inner: Arc<Inner>,
+    program: PathBuf,
+    args: Vec<String>,
+    timeout: Duration,
+    run_id: String,
+) -> Result<PooOutput, PooError> {
+    let guard = begin_clean_run(&inner, &run_id)?;
+    let mut env = base_env();
+    env.push((
+        "POO_CANCEL_FILE".to_string(),
+        guard.cancel_path().to_string_lossy().into_owned(),
+    ));
+    let outcome =
+        execute_cli(app, program, args, env, timeout, run_id.clone(), Some(guard)).await?;
+    output_from(run_id, outcome)
+}
+
+pub(crate) async fn run_guarded_cli(
+    app: AppHandle,
+    state: &State<'_, AppState>,
+    args: Vec<String>,
+    timeout: Duration,
+    run_id: Option<String>,
+) -> Result<PooOutput, PooError> {
+    run_guarded_cli_inner(app, state.inner.clone(), args, timeout, run_id).await
+}
+
+pub(crate) async fn run_guarded_cli_inner(
+    app: AppHandle,
+    inner: Arc<Inner>,
+    args: Vec<String>,
+    timeout: Duration,
+    run_id: Option<String>,
+) -> Result<PooOutput, PooError> {
+    let run_id = resolve_run_id(run_id)?;
+    let Some(program) = resolve_cli(&inner) else {
+        return Err(missing_cli());
+    };
+    run_guarded_process(Some(app), inner, program, args, timeout, run_id).await
 }
 
 /// Runs `poo scan --progress --json` (with `--full` when asked) and streams progress events.
@@ -348,7 +398,7 @@ pub async fn run_scan(
     };
     let args = scan_args(full.unwrap_or(false));
     let _busy = BusyFlag::acquire(&inner.scanning);
-    let outcome = execute_cli(app, program, args, base_env(), SCAN_TIMEOUT, run_id.clone(), None).await?;
+    let outcome = execute_cli(Some(app), program, args, base_env(), SCAN_TIMEOUT, run_id.clone(), None).await?;
     output_from(run_id, outcome)
 }
 
@@ -366,7 +416,7 @@ pub async fn run_plan_preview(
     let Some(program) = resolve_cli(&inner) else {
         return Err(missing_cli());
     };
-    let outcome = execute_cli(app, program, args, base_env(), PREVIEW_TIMEOUT, run_id.clone(), None).await?;
+    let outcome = execute_cli(Some(app), program, args, base_env(), PREVIEW_TIMEOUT, run_id.clone(), None).await?;
     output_from(run_id, outcome)
 }
 
@@ -391,15 +441,7 @@ pub async fn run_clean_confirmed(
     let Some(program) = resolve_cli(&inner) else {
         return Err(missing_cli());
     };
-    let guard = begin_clean_run(&inner, &run_id)?;
-    let mut env = base_env();
-    env.push((
-        "POO_CANCEL_FILE".to_string(),
-        guard.cancel_path().to_string_lossy().into_owned(),
-    ));
-    let outcome =
-        execute_cli(app, program, args, env, CLEAN_TIMEOUT, run_id.clone(), Some(guard)).await?;
-    output_from(run_id, outcome)
+    run_guarded_process(Some(app), inner, program, args, CLEAN_TIMEOUT, run_id).await
 }
 
 /// Creates the cancel file of a running clean. The CLI checks it between items, finishes the
@@ -970,6 +1012,97 @@ mod tests {
         assert!(!begin_quit(&inner));
         drop(a);
         drop(b);
+        assert_eq!(active_run_count(&inner), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_schedule_run_uses_cancel_file_and_quit_waits_for_it() {
+        let dir = temp_test_dir("schedule-guard");
+        let inner = Inner::test(dir.join("cancel"));
+        let fake = dir.join("poo-fake.cmd");
+        std::fs::write(
+            &fake,
+            "@echo off\r\n:loop\r\nif exist \"%POO_CANCEL_FILE%\" goto done\r\nping -n 1 127.0.0.1 >nul\r\ngoto loop\r\n:done\r\necho {\"status\":\"ran\",\"cancelled\":true}\r\n",
+        )
+        .unwrap();
+        let inner_run = inner.clone();
+        let fake_run = fake.clone();
+        let handle = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(run_guarded_process(
+                None,
+                inner_run,
+                fake_run,
+                vec!["schedule".into(), "run".into(), "nightly".into(), "--json".into()],
+                Duration::from_secs(10),
+                "schedule-run-1".into(),
+            ))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while active_run_count(&inner) == 0 {
+            assert!(Instant::now() < deadline, "schedule run was never registered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let marker = inner.cancel_path("schedule-run-1");
+        assert!(!marker.exists());
+        assert!(inner.is_busy());
+        assert!(!wait_for_no_active_runs(
+            &inner,
+            Duration::from_millis(5),
+            Some(Duration::from_millis(20))
+        ));
+        assert!(cancel_run(&inner, "schedule-run-1").unwrap());
+        assert!(marker.exists());
+        assert!(wait_for_no_active_runs(
+            &inner,
+            Duration::from_millis(5),
+            Some(Duration::from_secs(5))
+        ));
+        let out = handle.join().unwrap().unwrap();
+        assert_eq!(out.parsed.as_ref().unwrap()["status"], "ran");
+        assert_eq!(active_run_count(&inner), 0);
+        assert!(!marker.exists());
+        assert!(!cancel_run(&inner, "schedule-run-1").unwrap());
+        assert!(!inner.is_busy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn request_cancel_all_reaches_a_guarded_schedule_run() {
+        let dir = temp_test_dir("schedule-quit");
+        let inner = Inner::test(dir.join("cancel"));
+        let fake = dir.join("poo-fake.cmd");
+        std::fs::write(
+            &fake,
+            "@echo off\r\n:loop\r\nif exist \"%POO_CANCEL_FILE%\" goto done\r\nping -n 1 127.0.0.1 >nul\r\ngoto loop\r\n:done\r\necho {\"status\":\"ran\"}\r\n",
+        )
+        .unwrap();
+        let inner_run = inner.clone();
+        let handle = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(run_guarded_process(
+                None,
+                inner_run,
+                fake,
+                vec!["schedule".into(), "run".into(), "guard".into(), "--json".into()],
+                Duration::from_secs(10),
+                "schedule-run-2".into(),
+            ))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while active_run_count(&inner) == 0 {
+            assert!(Instant::now() < deadline, "schedule run was never registered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(request_cancel_all(&inner), 1);
+        assert!(inner.cancel_path("schedule-run-2").exists());
+        assert!(wait_for_no_active_runs(
+            &inner,
+            Duration::from_millis(5),
+            Some(Duration::from_secs(5))
+        ));
+        handle.join().unwrap().unwrap();
         assert_eq!(active_run_count(&inner), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

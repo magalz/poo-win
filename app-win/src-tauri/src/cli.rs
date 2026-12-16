@@ -462,7 +462,7 @@ pub fn validate_note_arg(note: Option<String>) -> Result<Option<String>, PooErro
     };
     let trimmed = note.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(Some(String::new()));
     }
     if trimmed.chars().count() > MAX_NOTE_LEN || trimmed.chars().any(|c| c.is_control()) {
         return Err(invalid_arg("A note must be at most 500 characters on one line."));
@@ -611,6 +611,15 @@ pub fn config_show_args() -> Vec<String> {
 pub fn config_set_args(key: SettingKey, value: &str) -> Result<Vec<String>, PooError> {
     let value = validate_setting_value(key, value)?;
     Ok(args(&["config", "set", key.key(), &value, "--yes", "--json"]))
+}
+
+/// Validates every setting before any argv is returned, so a batch cannot write a prefix
+/// of invalid or partially validated changes.
+pub fn config_set_batch_args(updates: &[(SettingKey, String)]) -> Result<Vec<Vec<String>>, PooError> {
+    if updates.is_empty() {
+        return Err(PooError::new("usage", "No settings to save."));
+    }
+    updates.iter().map(|(key, value)| config_set_args(*key, value)).collect()
 }
 
 pub fn config_list_args(list: SafetyList, entry: &str, add: bool) -> Result<Vec<String>, PooError> {

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorText } from '../api';
-import { outputJson, parseRoots, parseSchedules, type RootsInfo } from '../data';
+import { outputJson, parseRoots, parseSchedules, type RootsInfo, type ScheduleList } from '../data';
 import { formatAge, formatBytes } from '../format';
 import { useI18n } from '../i18n/context';
 import { findPlan, notInUseAreas, notInUseBytes } from '../model';
@@ -10,6 +10,58 @@ import { ErrorBanner } from './ErrorBanner';
 
 type Step = 'welcome' | 'folders' | 'routines' | 'ready';
 const STEPS: Step[] = ['welcome', 'folders', 'routines', 'ready'];
+
+type RoutineAction = 'add' | 'enable' | 'disable' | 'keep';
+
+interface RoutinePlan {
+  nightly: RoutineAction;
+  guard: RoutineAction;
+  anyEnabled: boolean;
+}
+
+const ROUTINE_ACTION_KEY: Record<RoutineAction, string> = {
+  add: 'windows.onboardingRoutineAdd',
+  enable: 'windows.onboardingRoutineEnable',
+  disable: 'windows.onboardingRoutineDisable',
+  keep: 'windows.onboardingRoutineKeep',
+};
+
+function findSchedule(list: ScheduleList | null, id: string) {
+  return list?.schedules.find((entry) => entry.schedule.id === id)?.schedule;
+}
+
+function planRoutines(list: ScheduleList, nightly: boolean, guardOn: boolean): RoutinePlan {
+  const currentNightly = findSchedule(list, 'nightly');
+  const nightlyAction: RoutineAction = nightly
+    ? currentNightly
+      ? currentNightly.enabled
+        ? 'keep'
+        : 'enable'
+      : 'add'
+    : currentNightly?.enabled
+      ? 'disable'
+      : 'keep';
+  const currentGuard = findSchedule(list, 'guard');
+  const guardAction: RoutineAction = guardOn
+    ? currentGuard
+      ? currentGuard.enabled
+        ? 'keep'
+        : 'enable'
+      : 'add'
+    : currentGuard?.enabled
+      ? 'disable'
+      : 'keep';
+  const anyEnabled =
+    nightly ||
+    guardOn ||
+    list.schedules.some(
+      (entry) =>
+        entry.schedule.id !== 'nightly' &&
+        entry.schedule.id !== 'guard' &&
+        entry.schedule.enabled,
+    );
+  return { nightly: nightlyAction, guard: guardAction, anyEnabled };
+}
 
 export function Onboarding() {
   const { t } = useI18n();
@@ -21,11 +73,14 @@ export function Onboarding() {
   const [pendingRemove, setPendingRemove] = useState<string | null>(null);
   const [nightly, setNightly] = useState(true);
   const [guardOn, setGuardOn] = useState(true);
-  const [existing, setExisting] = useState<Record<string, boolean>>({});
+  const [schedules, setSchedules] = useState<ScheduleList | null>(null);
+  const [routinesLoading, setRoutinesLoading] = useState(false);
+  const [confirmRoutinesOpen, setConfirmRoutinesOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [routinesApplied, setRoutinesApplied] = useState(false);
+  const readyScanStarted = useRef(false);
 
   const loadRoots = useCallback(async () => {
     setRootsLoading(true);
@@ -42,27 +97,46 @@ export function Onboarding() {
 
   useEffect(() => {
     if (step === 'folders') void loadRoots();
-    if (step === 'routines') {
-      void (async () => {
-        try {
-          const out = await api.listSchedules();
-          const list = parseSchedules(outputJson(out));
-          const map: Record<string, boolean> = {};
-          for (const entry of list.schedules) map[entry.schedule.id] = entry.schedule.enabled;
-          setExisting(map);
-          if (Object.keys(map).length > 0) {
-            setNightly(Boolean(map.nightly));
-            setGuardOn(Boolean(map.guard));
-          }
-        } catch {
-          // First-run defaults stay on; the user can change them in Settings.
-        }
-      })();
+  }, [step, loadRoots]);
+
+  useEffect(() => {
+    if (step !== 'routines') return;
+    let active = true;
+    setRoutinesLoading(true);
+    void api
+      .listSchedules()
+      .then((out) => {
+        if (!active) return;
+        const list = parseSchedules(outputJson(out));
+        setSchedules(list);
+        const currentNightly = findSchedule(list, 'nightly');
+        const currentGuard = findSchedule(list, 'guard');
+        if (currentNightly) setNightly(currentNightly.enabled);
+        if (currentGuard) setGuardOn(currentGuard.enabled);
+        setError(null);
+      })
+      .catch((e: unknown) => {
+        if (active) setError(errorText(e));
+      })
+      .finally(() => {
+        if (active) setRoutinesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [step]);
+
+  useEffect(() => {
+    if (step !== 'ready') {
+      readyScanStarted.current = false;
+      return;
     }
-    if (step === 'ready' && !scanning && report && Date.now() / 1000 - report.scanned_at > 30 * 60) {
-      void scan();
-    }
-  }, [step, loadRoots, scan, scanning, report]);
+    if (scanning || readyScanStarted.current) return;
+    const stale = !report || Date.now() / 1000 - report.scanned_at > 30 * 60;
+    if (!stale) return;
+    readyScanStarted.current = true;
+    void scan();
+  }, [step, scanning, report, scan]);
 
   const addRoot = async () => {
     const value = path.trim();
@@ -104,23 +178,13 @@ export function Onboarding() {
     }
   };
 
-  const applyRoutines = async () => {
+  const prepareRoutines = async () => {
     setBusy(true);
     try {
-      if (nightly) {
-        if (existing.nightly === undefined) await api.addSchedulePreset('nightly');
-        else if (existing.nightly === false) await api.enableSchedule('nightly');
-      } else if (existing.nightly === true) {
-        await api.disableSchedule('nightly');
-      }
-      if (guardOn) {
-        await api.setGuard(true, '5G', '20G');
-      } else if (existing.guard === true) {
-        await api.disableSchedule('guard');
-      }
-      setRoutinesApplied(true);
+      const out = await api.listSchedules();
+      setSchedules(parseSchedules(outputJson(out)));
+      setConfirmRoutinesOpen(true);
       setError(null);
-      setStep('ready');
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -128,9 +192,50 @@ export function Onboarding() {
     }
   };
 
+  const applyRoutines = async () => {
+    setBusy(true);
+    setConfirmRoutinesOpen(false);
+    try {
+      const out = await api.listSchedules();
+      const current = parseSchedules(outputJson(out));
+      setSchedules(current);
+      const currentNightly = findSchedule(current, 'nightly');
+      if (nightly) {
+        if (!currentNightly) await api.addSchedulePreset('nightly');
+        else if (!currentNightly.enabled) await api.enableSchedule('nightly');
+      } else if (currentNightly?.enabled) {
+        await api.disableSchedule('nightly');
+      }
+      const currentGuard = findSchedule(current, 'guard');
+      if (guardOn) {
+        if (!currentGuard) await api.setGuard(true, '5G', '20G');
+        else if (!currentGuard.enabled) await api.enableSchedule('guard');
+      } else if (currentGuard?.enabled) {
+        await api.disableSchedule('guard');
+      }
+      try {
+        const refreshed = await api.listSchedules();
+        setSchedules(parseSchedules(outputJson(refreshed)));
+      } catch {
+      }
+      setRoutinesApplied(true);
+      setError(null);
+      setStep('ready');
+    } catch (e) {
+      setError(errorText(e));
+      try {
+        const refreshed = await api.listSchedules();
+        setSchedules(parseSchedules(outputJson(refreshed)));
+      } catch {
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const next = () => {
     if (step === 'routines') {
-      void applyRoutines();
+      void prepareRoutines();
       return;
     }
     const index = STEPS.indexOf(step);
@@ -287,6 +392,7 @@ export function Onboarding() {
               <input type="checkbox" checked={guardOn} onChange={(event) => setGuardOn(event.target.checked)} />
             </label>
             <p className="section-note">{t('windows.schedulesNeedTask')}</p>
+            {routinesLoading && !schedules && <p className="loading-note">{t('windows.loading')}</p>}
             <div className="onboarding-actions">
               <button type="button" className="secondary-button" onClick={back} disabled={busy}>
                 {t('windows.back')}
@@ -369,6 +475,35 @@ export function Onboarding() {
           busy={busy}
           onCancel={() => setPendingRemove(null)}
           onConfirm={() => void removeRoot(pendingRemove)}
+        />
+      )}
+      {confirmRoutinesOpen && schedules && (
+        <ConfirmDialog
+          title={t('windows.onboardingRoutinesConfirmTitle')}
+          body={
+            <>
+              <p>{t('windows.onboardingRoutinesConfirmIntro')}</p>
+              <ul className="confirm-list">
+                <li>
+                  {t('windows.nightlyCleanup')}: {t(ROUTINE_ACTION_KEY[planRoutines(schedules, nightly, guardOn).nightly])}
+                </li>
+                <li>
+                  {t('windows.lowDiskGuard')}: {t(ROUTINE_ACTION_KEY[planRoutines(schedules, nightly, guardOn).guard])}
+                </li>
+              </ul>
+              <p>
+                {t(
+                  planRoutines(schedules, nightly, guardOn).anyEnabled
+                    ? 'windows.onboardingRoutinesSchedulerOn'
+                    : 'windows.onboardingRoutinesSchedulerOff',
+                )}
+              </p>
+            </>
+          }
+          confirmLabel={t('windows.continue')}
+          busy={busy}
+          onCancel={() => setConfirmRoutinesOpen(false)}
+          onConfirm={() => void applyRoutines()}
         />
       )}
     </div>

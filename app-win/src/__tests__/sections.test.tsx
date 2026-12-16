@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import fixture from '../fixtures/report.json';
 import type { PooOutput, PooStatus } from '../api';
@@ -25,6 +25,7 @@ vi.mock('../api', async (importOriginal) => {
       addRoot: vi.fn(),
       removeRoot: vi.fn(),
       setConfig: vi.fn(),
+      setConfigs: vi.fn(),
       editSafetyList: vi.fn(),
       checkUpdates: vi.fn(),
       checkAppUpdate: vi.fn(),
@@ -200,6 +201,7 @@ beforeEach(() => {
   mockedApi.addRoot.mockResolvedValue(out({ ok: true }));
   mockedApi.removeRoot.mockResolvedValue(out({ ok: true }));
   mockedApi.setConfig.mockResolvedValue(out({ ok: true }));
+  mockedApi.setConfigs.mockResolvedValue(out({ ok: true }));
   mockedApi.editSafetyList.mockResolvedValue(out({ ok: true }));
   mockedApi.checkUpdates.mockResolvedValue(out({ update_available: true, latest: '0.2.0', current: '0.1.0', managed_by: null }));
   mockedApi.checkAppUpdate.mockResolvedValue({
@@ -341,9 +343,41 @@ describe('Projects', () => {
     expect(within(dialog).getByText(/Protected/)).toBeTruthy();
     await user.click(within(dialog).getByRole('button', { name: 'Save' }));
     await waitFor(() =>
-      expect(mockedApi.setProjectPolicy).toHaveBeenCalledWith('C:\\Users\\dev\\Projects\\atlas-api', 'protected', undefined),
+      expect(mockedApi.setProjectPolicy).toHaveBeenCalledWith('C:\\Users\\dev\\Projects\\atlas-api', 'protected', ''),
     );
     expect(mockedApi.listProjects).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends an empty note when the user clears a project note', async () => {
+    const user = userEvent.setup();
+    mockedApi.readConfig.mockResolvedValue(
+      out(
+        config({
+          projects: {
+            'C:\\Users\\dev\\Projects\\atlas-api': { policy: 'protected', note: 'keep this' },
+          },
+        }),
+      ),
+    );
+    mockedApi.listProjects.mockResolvedValue(
+      out({
+        projects: fixture.projects.map((project, index) =>
+          index === 0 ? { ...project, policy: 'protected' } : project,
+        ),
+      }),
+    );
+    await openView(user, 'Projects');
+    const note = (await screen.findByRole('textbox', { name: 'Note for atlas-api' })) as HTMLInputElement;
+    expect(note.value).toBe('keep this');
+    await user.clear(note);
+    const row = note.closest('li');
+    expect(row).toBeTruthy();
+    await user.click(within(row as HTMLElement).getByRole('button', { name: 'Save note' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Change project policy?' });
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(mockedApi.setProjectPolicy).toHaveBeenCalledWith('C:\\Users\\dev\\Projects\\atlas-api', 'protected', ''),
+    );
   });
 
   it('shows a load error while keeping the report projects as a fallback', async () => {
@@ -558,7 +592,13 @@ describe('Settings', () => {
     await user.click(runButtons[0]);
     const runDialog = await screen.findByRole('dialog', { name: 'Run schedule nightly now?' });
     await user.click(within(runDialog).getByRole('button', { name: 'Run now' }));
-    await waitFor(() => expect(mockedApi.runSchedule).toHaveBeenCalledWith('nightly'));
+    await waitFor(() =>
+      expect(mockedApi.runSchedule).toHaveBeenCalledWith(
+        'nightly',
+        false,
+        expect.objectContaining({ runId: expect.any(String) }),
+      ),
+    );
 
     await user.click(screen.getByRole('button', { name: 'Show log' }));
     expect(await screen.findByText(/nightly: ran/)).toBeTruthy();
@@ -586,10 +626,204 @@ describe('Settings', () => {
     await user.click(within(ruleDialog).getByRole('button', { name: 'Disable' }));
     await waitFor(() => expect(mockedApi.toggleRule).toHaveBeenCalledWith('rust.target', false));
   });
+
+  it('refreshes the scheduler task state after adding a preset and states the task effect in the dialog', async () => {
+    const user = userEvent.setup();
+    let installed = false;
+    mockedApi.listSchedules.mockImplementation(async () =>
+      out({
+        schedules: installed
+          ? [
+              ...schedules.schedules,
+              {
+                schedule: {
+                  id: 'quick',
+                  plan: 'quick',
+                  every: '6h',
+                  at: null,
+                  when_free_below: null,
+                  target_free: null,
+                  max_bytes: null,
+                  enabled: true,
+                  notify: true,
+                },
+                last_run: null,
+                next_run: null,
+              },
+            ]
+          : schedules.schedules,
+        agent_installed: installed,
+        agent_loaded: installed,
+        last_tick: null,
+      }),
+    );
+    mockedApi.addSchedulePreset.mockImplementation(async () => {
+      installed = true;
+      return out({ ok: true });
+    });
+    await openView(user, 'Settings');
+    await user.click(screen.getByRole('tab', { name: 'Schedules' }));
+    expect(await screen.findByText('nightly')).toBeTruthy();
+    expect(screen.getByText(/The scheduler task is not installed/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Add quick' }));
+    const addDialog = await screen.findByRole('dialog', { name: 'Add schedule quick?' });
+    expect(within(addDialog).getByText(/installs or updates the Windows Task Scheduler task/)).toBeTruthy();
+    await user.click(within(addDialog).getByRole('button', { name: 'Add' }));
+    await waitFor(() => expect(mockedApi.addSchedulePreset).toHaveBeenCalledWith('quick'));
+    expect(await screen.findByText('The scheduler task is installed and running.')).toBeTruthy();
+    expect(mockedApi.listSchedules).toHaveBeenCalledTimes(2);
+  });
+
+  it('enables a disabled guard with the chosen thresholds', async () => {
+    const user = userEvent.setup();
+    mockedApi.listSchedules.mockResolvedValue(
+      out({
+        schedules: [
+          {
+            schedule: {
+              id: 'guard',
+              plan: 'stale',
+              every: '15m',
+              at: null,
+              when_free_below: '10G',
+              target_free: '50G',
+              max_bytes: null,
+              enabled: false,
+              notify: true,
+            },
+            last_run: null,
+            next_run: null,
+          },
+        ],
+        agent_installed: false,
+        agent_loaded: false,
+        last_tick: null,
+      }),
+    );
+    await openView(user, 'Settings');
+    await user.click(screen.getByRole('tab', { name: 'Schedules' }));
+    const enable = await screen.findByRole('button', { name: 'Enable guard' });
+    await user.click(enable);
+    const dialog = await screen.findByRole('dialog', { name: 'Save the low-disk guard?' });
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mockedApi.setGuard).toHaveBeenCalledWith(true, '10G', '50G'));
+  });
+
+  it('lets a running schedule run be stopped cooperatively', async () => {
+    const user = userEvent.setup();
+    const pending: { finish?: () => void } = {};
+    mockedApi.runSchedule.mockImplementation(
+      (_id: string, _dryRun?: boolean, opts?: { runId?: string }) =>
+        new Promise<PooOutput>((resolve) => {
+          pending.finish = () => resolve(out({ status: 'ran' }));
+          expect(opts?.runId).toEqual(expect.any(String));
+        }),
+    );
+    await openView(user, 'Settings');
+    await user.click(screen.getByRole('tab', { name: 'Schedules' }));
+    const runButtons = await screen.findAllByRole('button', { name: 'Run now' });
+    await user.click(runButtons[0]);
+    const dialog = await screen.findByRole('dialog', { name: 'Run schedule nightly now?' });
+    await user.click(within(dialog).getByRole('button', { name: 'Run now' }));
+    const stop = await within(dialog).findByRole('button', { name: 'Stop after this item' });
+    await user.click(stop);
+    await waitFor(() => expect(mockedApi.cancel).toHaveBeenCalledWith(expect.any(String)));
+    pending.finish?.();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('rejects invalid scan drafts before sending any config command', async () => {
+    const user = userEvent.setup();
+    await openView(user, 'Settings');
+    await user.click(screen.getByRole('tab', { name: 'Cleaning' }));
+    const numberInputs = (await screen.findAllByRole('spinbutton')) as HTMLInputElement[];
+    await user.clear(numberInputs[0]);
+    await user.type(numberInputs[0], '1');
+    await user.click(screen.getAllByRole('button', { name: 'Save changes' })[0]);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('not valid for');
+    expect(screen.queryByRole('dialog', { name: 'Save cleaning settings?' })).toBeNull();
+    expect(mockedApi.setConfig).not.toHaveBeenCalled();
+    expect(mockedApi.setConfigs).not.toHaveBeenCalled();
+  });
+
+  it('saves multi-setting scan changes in one validated batch', async () => {
+    const user = userEvent.setup();
+    await openView(user, 'Settings');
+    await user.click(screen.getByRole('tab', { name: 'Cleaning' }));
+    const numberInputs = (await screen.findAllByRole('spinbutton')) as HTMLInputElement[];
+    await user.clear(numberInputs[0]);
+    await user.type(numberInputs[0], '30');
+    await user.clear(numberInputs[1]);
+    await user.type(numberInputs[1], '14');
+    await user.click(screen.getAllByRole('button', { name: 'Save changes' })[0]);
+    const dialog = await screen.findByRole('dialog', { name: 'Save cleaning settings?' });
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(mockedApi.setConfigs).toHaveBeenCalledWith([
+        { key: 'scan.hot_minutes', value: '30' },
+        { key: 'scan.warm_days', value: '14' },
+      ]),
+    );
+    expect(mockedApi.setConfig).not.toHaveBeenCalled();
+  });
+
+  it('reloads saved settings when a batch save fails midway', async () => {
+    const user = userEvent.setup();
+    mockedApi.setConfigs.mockRejectedValue(new PooError({ kind: 'error', message: 'disk full' }));
+    await openView(user, 'Settings');
+    const readsBefore = mockedApi.readConfig.mock.calls.length;
+    await user.click(screen.getByRole('tab', { name: 'Cleaning' }));
+    const numberInputs = (await screen.findAllByRole('spinbutton')) as HTMLInputElement[];
+    await user.clear(numberInputs[0]);
+    await user.type(numberInputs[0], '30');
+    await user.clear(numberInputs[1]);
+    await user.type(numberInputs[1], '14');
+    await user.click(screen.getAllByRole('button', { name: 'Save changes' })[0]);
+    const dialog = await screen.findByRole('dialog', { name: 'Save cleaning settings?' });
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('disk full');
+    expect(alert.textContent).toContain('Some settings may not have changed');
+    await waitFor(() => expect(mockedApi.readConfig.mock.calls.length).toBeGreaterThan(readsBefore));
+    expect((screen.getAllByRole('spinbutton')[0] as HTMLInputElement).value).toBe('60');
+  });
+
+  it('shows an error when the login item cannot be read', async () => {
+    const user = userEvent.setup();
+    mockedApi.getLoginItem.mockRejectedValue(new PooError({ kind: 'error', message: 'access denied' }));
+    await openView(user, 'Settings');
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('access denied');
+    expect((screen.getByRole('checkbox', { name: 'Open at login' }) as HTMLInputElement).disabled).toBe(true);
+  });
 });
 
 describe('Onboarding', () => {
   const setupIncomplete = { setup: { completed_at: null, by: null, notes: null } };
+
+  function routineSchedule(
+    id: string,
+    enabled: boolean,
+    extra: Record<string, unknown> = {},
+  ) {
+    return {
+      schedule: {
+        id,
+        plan: id === 'nightly' ? 'stale' : 'stale',
+        every: id === 'guard' ? '15m' : '1d',
+        at: id === 'nightly' ? '03:30' : null,
+        when_free_below: id === 'guard' ? '5G' : null,
+        target_free: id === 'guard' ? '20G' : null,
+        max_bytes: null,
+        enabled,
+        notify: true,
+        ...extra,
+      },
+      last_run: null,
+      next_run: null,
+    };
+  }
 
   it('walks folders, routines and setup completion before scanning', async () => {
     const user = userEvent.setup();
@@ -620,12 +854,147 @@ describe('Onboarding', () => {
     await user.click(screen.getByRole('button', { name: 'Continue' }));
     expect(await screen.findByRole('heading', { name: 'Keep it tidy' })).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Continue' }));
+    const routinesDialog = await screen.findByRole('dialog', { name: 'Save routine cleanups?' });
+    expect(within(routinesDialog).getByText(/installs or updates the Windows Task Scheduler task/)).toBeTruthy();
+    await user.click(within(routinesDialog).getByRole('button', { name: 'Continue' }));
     await waitFor(() => expect(mockedApi.addSchedulePreset).toHaveBeenCalledWith('nightly'));
     expect(mockedApi.setGuard).toHaveBeenCalledWith(true, '5G', '20G');
     expect(await screen.findByRole('heading', { name: "You're set" })).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Finish & scan' }));
     await waitFor(() => expect(mockedApi.completeSetup).toHaveBeenCalled());
     await waitFor(() => expect(mockedApi.runScan).toHaveBeenCalled());
+  });
+
+  it('refreshes routines after Back and disables schedules toggled off', async () => {
+    const user = userEvent.setup();
+    mockedApi.readConfig.mockResolvedValue(out(config(setupIncomplete)));
+    const state: ReturnType<typeof routineSchedule>[] = [];
+    let agentInstalled = false;
+    mockedApi.listSchedules.mockImplementation(async () =>
+      out({ schedules: state, agent_installed: agentInstalled, agent_loaded: agentInstalled, last_tick: null }),
+    );
+    mockedApi.addSchedulePreset.mockImplementation(async (preset: string) => {
+      state.push(routineSchedule(preset, true));
+      agentInstalled = true;
+      return out({ ok: true });
+    });
+    mockedApi.setGuard.mockImplementation(async (enabled: boolean, below: string, target: string) => {
+      const existing = state.find((entry) => entry.schedule.id === 'guard');
+      if (existing) {
+        existing.schedule.enabled = enabled;
+        existing.schedule.when_free_below = below;
+        existing.schedule.target_free = target;
+      } else {
+        state.push(routineSchedule('guard', enabled, { when_free_below: below, target_free: target }));
+      }
+      agentInstalled = enabled;
+      return out({ ok: true });
+    });
+    mockedApi.disableSchedule.mockImplementation(async (id: string) => {
+      const entry = state.find((item) => item.schedule.id === id);
+      if (entry) entry.schedule.enabled = false;
+      agentInstalled = state.some((item) => item.schedule.enabled);
+      return out({ ok: true });
+    });
+    render(<App initialLocale="en" />);
+    await screen.findByRole('heading', { name: 'Welcome to Poo' });
+    await user.click(screen.getByRole('button', { name: 'Get started' }));
+    await screen.findByRole('heading', { name: 'Where your code lives' });
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByRole('heading', { name: 'Keep it tidy' });
+    await waitFor(() =>
+      expect((screen.getByRole('checkbox', { name: /Nightly cleanup/ }) as HTMLInputElement).checked).toBe(true),
+    );
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    let dialog = await screen.findByRole('dialog', { name: 'Save routine cleanups?' });
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(mockedApi.setGuard).toHaveBeenCalledWith(true, '5G', '20G'));
+    await screen.findByRole('heading', { name: "You're set" });
+
+    await user.click(screen.getByRole('button', { name: 'Back' }));
+    await screen.findByRole('heading', { name: 'Keep it tidy' });
+    await waitFor(() =>
+      expect((screen.getByRole('checkbox', { name: /Nightly cleanup/ }) as HTMLInputElement).checked).toBe(true),
+    );
+    await user.click(screen.getByRole('checkbox', { name: /Nightly cleanup/ }));
+    await user.click(screen.getByRole('checkbox', { name: /Low-disk guard/ }));
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    dialog = await screen.findByRole('dialog', { name: 'Save routine cleanups?' });
+    expect(within(dialog).getByText(/Nightly cleanup: Disable/)).toBeTruthy();
+    expect(within(dialog).getByText(/Low-disk guard: Disable/)).toBeTruthy();
+    expect(within(dialog).getByText(/removes the Windows Task Scheduler task/)).toBeTruthy();
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(mockedApi.disableSchedule).toHaveBeenCalledWith('nightly'));
+    expect(mockedApi.disableSchedule).toHaveBeenCalledWith('guard');
+    expect(mockedApi.setGuard).toHaveBeenCalledTimes(1);
+    expect(agentInstalled).toBe(false);
+  });
+
+  it('enables a disabled guard without overwriting custom thresholds', async () => {
+    const user = userEvent.setup();
+    mockedApi.readConfig.mockResolvedValue(out(config(setupIncomplete)));
+    const state = [
+      routineSchedule('guard', false, { when_free_below: '10G', target_free: '50G' }),
+    ];
+    mockedApi.listSchedules.mockImplementation(async () =>
+      out({ schedules: state, agent_installed: false, agent_loaded: false, last_tick: null }),
+    );
+    mockedApi.enableSchedule.mockImplementation(async (id: string) => {
+      const entry = state.find((item) => item.schedule.id === id);
+      if (entry) entry.schedule.enabled = true;
+      return out({ ok: true });
+    });
+    render(<App initialLocale="en" />);
+    await screen.findByRole('heading', { name: 'Welcome to Poo' });
+    await user.click(screen.getByRole('button', { name: 'Get started' }));
+    await screen.findByRole('heading', { name: 'Where your code lives' });
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByRole('heading', { name: 'Keep it tidy' });
+    await waitFor(() =>
+      expect((screen.getByRole('checkbox', { name: /Low-disk guard/ }) as HTMLInputElement).checked).toBe(false),
+    );
+    await user.click(screen.getByRole('checkbox', { name: /Low-disk guard/ }));
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Save routine cleanups?' });
+    expect(within(dialog).getByText(/Low-disk guard: Enable/)).toBeTruthy();
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(mockedApi.enableSchedule).toHaveBeenCalledWith('guard'));
+    expect(mockedApi.setGuard).not.toHaveBeenCalled();
+    expect(state[0].schedule.when_free_below).toBe('10G');
+    expect(state[0].schedule.target_free).toBe('50G');
+  });
+
+  it('starts a scan on entering Ready when there is no report', async () => {
+    const user = userEvent.setup();
+    mockedApi.readConfig.mockResolvedValue(out(config(setupIncomplete)));
+    mockedApi.readReport.mockResolvedValue(null);
+    mockedApi.listSchedules.mockResolvedValue(
+      out({ schedules: [], agent_installed: false, agent_loaded: false, last_tick: null }),
+    );
+    let resolveScan: ((value: PooOutput) => void) | null = null;
+    mockedApi.runScan.mockImplementation(
+      () =>
+        new Promise<PooOutput>((resolve) => {
+          resolveScan = resolve;
+        }),
+    );
+    render(<App initialLocale="en" />);
+    await screen.findByRole('heading', { name: 'Welcome to Poo' });
+    expect(mockedApi.runScan).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Get started' }));
+    await screen.findByRole('heading', { name: 'Where your code lives' });
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByRole('heading', { name: 'Keep it tidy' });
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Save routine cleanups?' });
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await screen.findByRole('heading', { name: "You're set" });
+    await waitFor(() => expect(mockedApi.runScan).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/Poo is looking through your folders/)).toBeTruthy();
+    await act(async () => {
+      resolveScan?.(out(fixture));
+    });
+    expect(await screen.findByText(/projects, .*items found/)).toBeTruthy();
   });
 
   it('can be skipped without saving setup', async () => {

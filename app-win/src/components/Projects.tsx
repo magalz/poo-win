@@ -10,7 +10,7 @@ import { ErrorBanner } from './ErrorBanner';
 interface PolicyChange {
   project: ProjectRecord;
   policy: PolicyValue;
-  note?: string;
+  note: string;
 }
 
 export function Projects() {
@@ -148,7 +148,7 @@ export function Projects() {
                       onChange={(event) => {
                         const next = event.target.value as PolicyValue;
                         if (next === policy) return;
-                        setPending({ project: p, policy: next, note: note.trim() || undefined });
+                        setPending({ project: p, policy: next, note: note.trim() });
                       }}
                     >
                       {POLICY_VALUES.map((value) => (
@@ -173,9 +173,7 @@ export function Projects() {
                     type="button"
                     className="secondary-button small"
                     disabled={note === (config?.projects[p.path]?.note ?? '')}
-                    onClick={() =>
-                      setPending({ project: p, policy, note: note.trim() || undefined })
-                    }
+                    onClick={() => setPending({ project: p, policy, note: note.trim() })}
                   >
                     {t('windows.saveNote')}
                   </button>

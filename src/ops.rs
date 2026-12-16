@@ -643,6 +643,8 @@ pub fn set_project_policy(cfg: &Config, path: &str, policy: ProjectPolicy, note:
     let p: PathBuf = std::fs::canonicalize(&p).map_err(|_| anyhow!("{} does not exist", path))?;
     let mut c = cfg.clone();
     let key = p.to_string_lossy().to_string();
+    let clear_note = note.as_deref().is_some_and(|note| note.trim().is_empty());
+    let note = note.filter(|note| !note.trim().is_empty());
     if policy == ProjectPolicy::Auto && note.is_none() {
         c.projects.remove(&key);
     } else {
@@ -650,6 +652,8 @@ pub fn set_project_policy(cfg: &Config, path: &str, policy: ProjectPolicy, note:
         e.policy = Some(policy);
         if note.is_some() {
             e.note = note;
+        } else if clear_note {
+            e.note = None;
         }
     }
     Ok(c)
@@ -805,4 +809,47 @@ pub fn rebuilt_after_clean(report: &Report, days: i64) -> Vec<Rebuilt> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_project(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("poo-ops-test-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn project_policy_sets_preserves_and_clears_notes() {
+        let dir = temp_project("project-note");
+        let path = dir.to_string_lossy().to_string();
+        let key = path.clone();
+
+        let cfg = set_project_policy(&Config::default(), &path, ProjectPolicy::Protected, Some("keep".into())).unwrap();
+        assert_eq!(cfg.projects[&key].note.as_deref(), Some("keep"));
+        assert_eq!(cfg.projects[&key].policy, Some(ProjectPolicy::Protected));
+
+        let preserved = set_project_policy(&cfg, &path, ProjectPolicy::Stale, None).unwrap();
+        assert_eq!(preserved.projects[&key].note.as_deref(), Some("keep"));
+        assert_eq!(preserved.projects[&key].policy, Some(ProjectPolicy::Stale));
+
+        let cleared = set_project_policy(&cfg, &path, ProjectPolicy::Protected, Some(String::new())).unwrap();
+        assert_eq!(cleared.projects[&key].policy, Some(ProjectPolicy::Protected));
+        assert_eq!(cleared.projects[&key].note, None);
+
+        let cleared_whitespace = set_project_policy(&cfg, &path, ProjectPolicy::Stale, Some("   ".into())).unwrap();
+        assert_eq!(cleared_whitespace.projects[&key].note, None);
+
+        let auto_cleared = set_project_policy(&cfg, &path, ProjectPolicy::Auto, Some(String::new())).unwrap();
+        assert!(!auto_cleared.projects.contains_key(&key));
+
+        let auto_named = set_project_policy(&cfg, &path, ProjectPolicy::Auto, Some("still here".into())).unwrap();
+        assert_eq!(auto_named.projects[&key].policy, Some(ProjectPolicy::Auto));
+        assert_eq!(auto_named.projects[&key].note.as_deref(), Some("still here"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -4,20 +4,20 @@
 //! after the UI's confirmation, never accepted from the renderer.
 
 use crate::cli::{
-    backups_ls_args, backups_prune_args, backups_restore_args, config_list_args, config_set_args,
-    config_show_args, history_args, hooks_install_args, hooks_log_args, hooks_status_args,
-    hooks_uninstall_args, integration_install_args, integration_status_args,
-    integration_uninstall_args, project_set_args, projects_ls_args, roots_add_args, roots_ls_args,
-    roots_rm_args, rule_toggle_args, rules_ls_args, schedule_add_guard_args,
-    schedule_add_preset_args, schedule_disable_args, schedule_enable_args, schedule_install_args,
-    schedule_log_args, schedule_ls_args, schedule_presets_args, schedule_rm_args,
-    schedule_run_args, schedule_uninstall_args, setup_done_args, update_check_args,
-    validate_folder_arg, worktrees_args, HookAgent, IntegrationAgent, Policy, PooError, PooOutput,
-    SafetyList, SchedulePreset, SettingKey,
+    backups_ls_args, backups_prune_args, backups_restore_args, config_list_args,
+    config_set_batch_args, config_set_args, config_show_args, history_args, hooks_install_args,
+    hooks_log_args, hooks_status_args, hooks_uninstall_args, integration_install_args,
+    integration_status_args, integration_uninstall_args, project_set_args, projects_ls_args,
+    roots_add_args, roots_ls_args, roots_rm_args, rule_toggle_args, rules_ls_args,
+    schedule_add_guard_args, schedule_add_preset_args, schedule_disable_args,
+    schedule_enable_args, schedule_install_args, schedule_log_args, schedule_ls_args,
+    schedule_presets_args, schedule_rm_args, schedule_run_args, schedule_uninstall_args,
+    setup_done_args, update_check_args, validate_folder_arg, worktrees_args, HookAgent,
+    IntegrationAgent, Policy, PooError, PooOutput, SafetyList, SchedulePreset, SettingKey,
 };
-use crate::commands::{run_typed_cli, AppState};
+use crate::commands::{run_guarded_cli, run_typed_cli, AppState};
 use crate::paths::home_dir_from;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 use tauri::{AppHandle, State};
@@ -203,13 +203,41 @@ pub async fn poo_schedule_set_guard(
     when_free_below: String,
     target_free: String,
 ) -> Result<PooOutput, PooError> {
-    let args = schedule_add_guard_args(&when_free_below, &target_free)?;
-    let out = run_typed_cli(app.clone(), &state, args, ACTION_TIMEOUT).await?;
     if !enabled {
-        let disable = schedule_disable_args("guard")?;
-        return run_typed_cli(app, &state, disable, ACTION_TIMEOUT).await.map(|_| out);
+        let ls = run_typed_cli(app.clone(), &state, schedule_ls_args(), LIST_TIMEOUT).await?;
+        let Some(disable) = guard_disable_args(&ls)? else {
+            return Ok(ls);
+        };
+        return run_typed_cli(app, &state, disable, ACTION_TIMEOUT).await;
     }
-    Ok(out)
+    let args = schedule_add_guard_args(&when_free_below, &target_free)?;
+    run_typed_cli(app, &state, args, ACTION_TIMEOUT).await
+}
+
+fn schedule_list_contains(out: &PooOutput, id: &str) -> Result<bool, PooError> {
+    let value = out
+        .parsed
+        .clone()
+        .or_else(|| serde_json::from_str::<serde_json::Value>(out.stdout.trim()).ok())
+        .ok_or_else(|| PooError::new("error", "Could not read the schedule list."))?;
+    let schedules = value
+        .get("schedules")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| PooError::new("error", "The schedule list has an unexpected shape."))?;
+    Ok(schedules.iter().any(|entry| {
+        entry
+            .get("schedule")
+            .and_then(|s| s.get("id"))
+            .and_then(|id| id.as_str())
+            == Some(id)
+    }))
+}
+
+fn guard_disable_args(list: &PooOutput) -> Result<Option<Vec<String>>, PooError> {
+    if !schedule_list_contains(list, "guard")? {
+        return Ok(None);
+    }
+    Ok(Some(schedule_disable_args("guard")?))
 }
 
 #[tauri::command]
@@ -248,9 +276,10 @@ pub async fn poo_schedule_run(
     state: State<'_, AppState>,
     id: String,
     dry_run: Option<bool>,
+    run_id: Option<String>,
 ) -> Result<PooOutput, PooError> {
     let args = schedule_run_args(&id, dry_run.unwrap_or(false))?;
-    run_typed_cli(app, &state, args, LONG_TIMEOUT).await
+    run_guarded_cli(app, &state, args, LONG_TIMEOUT, run_id).await
 }
 
 #[tauri::command]
@@ -372,6 +401,28 @@ pub async fn poo_set_config(
     run_typed_cli(app, &state, args, ACTION_TIMEOUT).await
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettingUpdate {
+    pub key: SettingKey,
+    pub value: String,
+}
+
+#[tauri::command]
+pub async fn poo_set_config_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    updates: Vec<SettingUpdate>,
+) -> Result<PooOutput, PooError> {
+    let pairs: Vec<(SettingKey, String)> =
+        updates.into_iter().map(|update| (update.key, update.value)).collect();
+    let all_args = config_set_batch_args(&pairs)?;
+    let mut last = None;
+    for args in all_args {
+        last = Some(run_typed_cli(app.clone(), &state, args, ACTION_TIMEOUT).await?);
+    }
+    last.ok_or_else(|| PooError::new("usage", "No settings to save."))
+}
+
 #[tauri::command]
 pub async fn poo_config_list_edit(
     app: AppHandle,
@@ -392,11 +443,36 @@ pub async fn poo_check_updates(
     run_typed_cli(app, &state, update_check_args(), LIST_TIMEOUT).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoginItemState {
+    Enabled,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginItemStatus {
+    pub state: LoginItemState,
     pub enabled: bool,
     pub command: Option<String>,
+}
+
+impl LoginItemStatus {
+    fn from_command(command: Option<String>) -> Self {
+        match command {
+            Some(command) => Self {
+                state: LoginItemState::Enabled,
+                enabled: true,
+                command: Some(command),
+            },
+            None => Self {
+                state: LoginItemState::Disabled,
+                enabled: false,
+                command: None,
+            },
+        }
+    }
 }
 
 /// Native folder picker for dev folders and restore destinations. Returns the selected
@@ -484,64 +560,199 @@ pub async fn poo_pick_folder(title: Option<String>) -> Result<Option<String>, Po
 mod login_item {
     use super::LoginItemStatus;
     use crate::cli::PooError;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    };
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        REG_VALUE_TYPE,
+    };
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE: &str = "Poo";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
-        let mut cmd = Command::new("reg.exe");
+    fn reg_exe() -> Result<PathBuf, PooError> {
+        let mut buffer = vec![0u16; 260];
+        loop {
+            let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+            if len == 0 {
+                return Err(PooError::new(
+                    "error",
+                    "Could not locate the Windows system directory for reg.exe.",
+                ));
+            }
+            if len <= buffer.len() {
+                let end = buffer.iter().position(|&c| c == 0).unwrap_or(len);
+                let dir = PathBuf::from(OsString::from_wide(&buffer[..end]));
+                let exe = dir.join("reg.exe");
+                if !exe.is_absolute() || !exe.is_file() {
+                    return Err(PooError::new(
+                        "error",
+                        "Could not find reg.exe in the Windows system directory.",
+                    ));
+                }
+                return Ok(exe);
+            }
+            buffer.resize(len, 0);
+        }
+    }
+
+    fn reg(reg_exe: &Path, args: &[&str]) -> Result<std::process::Output, PooError> {
+        let mut cmd = Command::new(reg_exe);
         cmd.args(args).stdin(std::process::Stdio::null());
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.output()
+            .map_err(|e| PooError::new("error", format!("Could not start reg.exe: {e}")))
     }
 
-    /// Parses `reg query` output: a line `    Poo    REG_SZ    "C:\...\poo-app.exe"`.
-    pub fn parse_query(output: &str) -> Option<String> {
+    /// Parses `reg query` output: a line `    Poo    REG_SZ    "C:\...\poo-app.exe"` or
+    /// `    Poo    REG_EXPAND_SZ    %LOCALAPPDATA%\Poo\poo-app.exe`.
+    pub fn parse_query(output: &str, value: &str) -> Option<String> {
         for line in output.lines() {
             let line = line.trim();
-            let mut parts = line.split_whitespace();
-            if parts.next() != Some(VALUE) {
+            let Some(rest) = line.strip_prefix(value) else {
+                continue;
+            };
+            if !rest.chars().next().is_some_and(char::is_whitespace) {
                 continue;
             }
-            if parts.next() != Some("REG_SZ") && parts.next() != Some("REG_EXPAND_SZ") {
+            let rest = rest.trim_start();
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let Some(kind) = parts.next() else {
+                continue;
+            };
+            if kind != "REG_SZ" && kind != "REG_EXPAND_SZ" {
                 continue;
             }
-            let rest = line.split_once("REG_SZ").map(|(_, v)| v.trim()).or_else(|| {
-                line.split_once("REG_EXPAND_SZ").map(|(_, v)| v.trim())
-            });
-            if let Some(command) = rest {
-                return Some(command.to_string());
+            let Some(data) = parts.next() else {
+                continue;
+            };
+            let data = data.trim();
+            if !data.is_empty() {
+                return Some(data.to_string());
             }
         }
         None
     }
 
-    pub fn get() -> Result<LoginItemStatus, PooError> {
-        let out = reg(&["query", RUN_KEY, "/v", VALUE])
-            .map_err(|e| PooError::new("error", format!("Could not read the login item: {e}")))?;
-        if !out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let err = String::from_utf8_lossy(&out.stderr);
-            if text.contains("ERROR") || err.contains("ERROR") || !out.status.code().is_some_and(|c| c == 1) {
-                return Ok(LoginItemStatus { enabled: false, command: None });
-            }
-            return Ok(LoginItemStatus { enabled: false, command: None });
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let command = parse_query(&stdout);
-        Ok(LoginItemStatus { enabled: command.is_some(), command })
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Presence {
+        Present,
+        Missing,
     }
 
-    pub fn set(enabled: bool) -> Result<LoginItemStatus, PooError> {
+    fn registry_error(action: &str, status: windows::Win32::Foundation::WIN32_ERROR) -> PooError {
+        PooError::new(
+            "error",
+            format!("Could not {action} the login item (Win32 error 0x{:08X}).", status.0),
+        )
+    }
+
+    fn value_presence(key: &str, value: &str) -> Result<Presence, PooError> {
+        let subkey = key
+            .strip_prefix(r"HKCU\")
+            .or_else(|| key.strip_prefix(r"HKEY_CURRENT_USER\"))
+            .ok_or_else(|| PooError::new("error", "Unsupported registry key for the login item."))?;
+        let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                None,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+            return Ok(Presence::Missing);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(registry_error("read", status));
+        }
+        let value_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut size = 0u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_w.as_ptr()),
+                None,
+                Some(&mut kind),
+                None,
+                Some(&mut size),
+            )
+        };
+        let closed = unsafe { RegCloseKey(hkey) };
+        if closed != ERROR_SUCCESS {
+            return Err(registry_error("close", closed));
+        }
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+            return Ok(Presence::Missing);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(registry_error("read", status));
+        }
+        Ok(Presence::Present)
+    }
+
+    fn query(reg_exe: &Path, key: &str, value: &str) -> Result<Option<String>, PooError> {
+        let out = reg(reg_exe, &["query", key, "/v", value])?;
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(command) = parse_query(&stdout, value) {
+                return Ok(Some(command));
+            }
+            return match value_presence(key, value)? {
+                Presence::Missing => Ok(None),
+                Presence::Present => Err(PooError::new(
+                    "error",
+                    "The login item has an unsupported registry value type.",
+                )),
+            };
+        }
+        match value_presence(key, value)? {
+            Presence::Missing => Ok(None),
+            Presence::Present => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let message = stderr.trim();
+                Err(PooError::new(
+                    "error",
+                    if message.is_empty() {
+                        "Could not read the login item.".to_string()
+                    } else {
+                        format!("Could not read the login item: {message}")
+                    },
+                ))
+            }
+        }
+    }
+
+    fn set_value(
+        reg_exe: &Path,
+        key: &str,
+        name: &str,
+        enabled: bool,
+        exe: Option<&Path>,
+    ) -> Result<(), PooError> {
         if enabled {
-            let exe = std::env::current_exe()
-                .map_err(|e| PooError::new("error", format!("Could not locate this app: {e}")))?;
-            let value = format!("\"{}\"", exe.display());
-            let out = reg(&["add", RUN_KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &value, "/f"])
-                .map_err(|e| PooError::new("error", format!("Could not update the login item: {e}")))?;
+            let exe = exe.ok_or_else(|| PooError::new("error", "Could not locate this app."))?;
+            if !exe.is_absolute() {
+                return Err(PooError::new("error", "This app path is not absolute."));
+            }
+            let data = format!("\"{}\"", exe.display());
+            let out = reg(
+                reg_exe,
+                &["add", key, "/v", name, "/t", "REG_SZ", "/d", &data, "/f"],
+            )?;
             if !out.status.success() {
                 return Err(PooError::new(
                     "error",
@@ -551,24 +762,105 @@ mod login_item {
                     ),
                 ));
             }
+            match query(reg_exe, key, name)? {
+                Some(actual) if actual == data => Ok(()),
+                Some(_) => Err(PooError::new("error", "The login item could not be verified.")),
+                None => Err(PooError::new("error", "The login item was not written.")),
+            }
         } else {
-            let out = reg(&["delete", RUN_KEY, "/v", VALUE, "/f"])
-                .map_err(|e| PooError::new("error", format!("Could not update the login item: {e}")))?;
-            if !out.status.success() {
-                let text = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                if !text.contains("unable to find") && !text.contains("cannot find") {
-                    return Err(PooError::new(
-                        "error",
-                        format!("Could not update the login item: {}", text.trim()),
-                    ));
-                }
+            if query(reg_exe, key, name)?.is_none() {
+                return Ok(());
+            }
+            let out = reg(reg_exe, &["delete", key, "/v", name, "/f"])?;
+            let delete_failed = !out.status.success();
+            match query(reg_exe, key, name) {
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => Err(PooError::new(
+                    "error",
+                    if delete_failed {
+                        format!(
+                            "Could not update the login item: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        )
+                    } else {
+                        "The login item is still present after removal.".to_string()
+                    },
+                )),
+                Err(e) => Err(e),
             }
         }
-        get()
+    }
+
+    fn get_with(reg_exe: &Path, key: &str, name: &str) -> Result<Option<String>, PooError> {
+        query(reg_exe, key, name)
+    }
+
+    fn set_with(
+        reg_exe: &Path,
+        key: &str,
+        name: &str,
+        enabled: bool,
+        exe: Option<&Path>,
+    ) -> Result<Option<String>, PooError> {
+        set_value(reg_exe, key, name, enabled, exe)?;
+        get_with(reg_exe, key, name)
+    }
+
+    pub fn get() -> Result<LoginItemStatus, PooError> {
+        let reg_exe = reg_exe()?;
+        Ok(LoginItemStatus::from_command(get_with(&reg_exe, RUN_KEY, VALUE)?))
+    }
+
+    pub fn set(enabled: bool) -> Result<LoginItemStatus, PooError> {
+        let reg_exe = reg_exe()?;
+        let exe = if enabled {
+            Some(
+                std::env::current_exe()
+                    .map_err(|e| PooError::new("error", format!("Could not locate this app: {e}")))?,
+            )
+        } else {
+            None
+        };
+        Ok(LoginItemStatus::from_command(set_with(
+            &reg_exe,
+            RUN_KEY,
+            VALUE,
+            enabled,
+            exe.as_deref(),
+        )?))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_reg_exe() -> PathBuf {
+        reg_exe().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_query(
+        reg_exe: &Path,
+        key: &str,
+        name: &str,
+    ) -> Result<Option<String>, PooError> {
+        get_with(reg_exe, key, name)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set(
+        reg_exe: &Path,
+        key: &str,
+        name: &str,
+        enabled: bool,
+        exe: Option<&Path>,
+    ) -> Result<Option<String>, PooError> {
+        set_with(reg_exe, key, name, enabled, exe)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_reg(
+        reg_exe: &Path,
+        args: &[&str],
+    ) -> Result<std::process::Output, PooError> {
+        reg(reg_exe, args)
     }
 }
 
@@ -578,7 +870,7 @@ mod login_item {
     use crate::cli::PooError;
 
     pub fn get() -> Result<LoginItemStatus, PooError> {
-        Ok(LoginItemStatus { enabled: false, command: None })
+        Ok(LoginItemStatus::from_command(None))
     }
 
     pub fn set(_enabled: bool) -> Result<LoginItemStatus, PooError> {
@@ -606,12 +898,13 @@ pub async fn poo_login_item_set(enabled: bool) -> Result<LoginItemStatus, PooErr
 mod tests {
     use super::*;
     use crate::cli::{
-        backups_prune_args, backups_restore_args, config_list_args, config_set_args, history_args,
-        hooks_install_args, integration_install_args, integration_uninstall_args, project_set_args,
-        roots_add_args, roots_rm_args, rule_toggle_args, schedule_add_guard_args,
-        schedule_add_preset_args, schedule_disable_args, schedule_enable_args, schedule_log_args,
-        schedule_rm_args, schedule_run_args, validate_folder_arg, validate_safety_entry,
-        validate_setting_value, IntegrationAgent, SettingKey,
+        backups_prune_args, backups_restore_args, config_list_args, config_set_batch_args,
+        config_set_args, history_args, hooks_install_args, integration_install_args,
+        integration_uninstall_args, project_set_args, roots_add_args, roots_rm_args,
+        rule_toggle_args, schedule_add_guard_args, schedule_add_preset_args,
+        schedule_disable_args, schedule_enable_args, schedule_log_args, schedule_rm_args,
+        schedule_run_args, validate_folder_arg, validate_safety_entry, validate_setting_value,
+        IntegrationAgent, SettingKey,
     };
 
     fn v(list: &[&str]) -> Vec<String> {
@@ -629,6 +922,11 @@ mod tests {
         assert_eq!(
             with_note,
             v(&["projects", "set", r"C:\Users\me\app", "protected", "--note=keep", "--yes", "--json"])
+        );
+        let cleared = project_set_args(r"C:\Users\me\app", Policy::Auto, Some(String::new())).unwrap();
+        assert_eq!(
+            cleared,
+            v(&["projects", "set", r"C:\Users\me\app", "auto", "--note=", "--yes", "--json"])
         );
         for bad in ["", "relative", r"C:\x\..\y", r"\\server\share", "--yes"] {
             assert_eq!(project_set_args(bad, Policy::Auto, None).unwrap_err().kind, "invalid");
@@ -761,8 +1059,59 @@ mod tests {
             (SettingKey::BackupAutoPruneDays, "7"),
             (SettingKey::HooksOnAgentDone, "sometimes"),
         ] {
-            assert!(config_set_args(key, bad).is_err(), "{key:?} {bad:?}");
+        assert!(config_set_args(key, bad).is_err(), "{key:?} {bad:?}");
         }
+    }
+
+    #[test]
+    fn config_batch_validates_every_value_before_building_commands() {
+        assert!(config_set_batch_args(&[]).is_err());
+        assert!(config_set_batch_args(&[
+            (SettingKey::ScanHotMinutes, "30".into()),
+            (SettingKey::ScanWarmDays, "0".into()),
+        ])
+        .is_err());
+        let args = config_set_batch_args(&[
+            (SettingKey::ScanHotMinutes, "30".into()),
+            (SettingKey::ScanWarmDays, "7".into()),
+        ])
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                v(&["config", "set", "scan.hot_minutes", "30", "--yes", "--json"]),
+                v(&["config", "set", "scan.warm_days", "7", "--yes", "--json"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn disabling_a_missing_guard_is_a_noop_and_bad_lists_are_errors() {
+        let out = |value: serde_json::Value| PooOutput {
+            run_id: "test".into(),
+            code: 0,
+            stdout: value.to_string(),
+            parsed: Some(value),
+        };
+        assert_eq!(
+            guard_disable_args(&out(serde_json::json!({ "schedules": [] }))).unwrap(),
+            None
+        );
+        assert_eq!(
+            guard_disable_args(&out(serde_json::json!({
+                "schedules": [{ "schedule": { "id": "guard" } }]
+            })))
+            .unwrap(),
+            Some(v(&["schedule", "disable", "guard", "--json"]))
+        );
+        assert!(guard_disable_args(&out(serde_json::json!({ "oops": [] }))).is_err());
+        assert!(guard_disable_args(&PooOutput {
+            run_id: "test".into(),
+            code: 0,
+            stdout: "not json".into(),
+            parsed: None,
+        })
+        .is_err());
     }
 
     #[test]
@@ -816,13 +1165,119 @@ b	c")).as_deref(), Some("abc"));
 
     #[cfg(windows)]
     #[test]
-    fn login_item_query_parsing_and_round_trip_on_a_throwaway_value() {
+    fn login_item_query_parser_handles_sz_and_expand_sz() {
         let parsed = login_item::parse_query(
             "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Poo    REG_SZ    \"C:\\Program Files\\Poo\\poo-app.exe\"\r\n",
+            "Poo",
         );
         assert_eq!(parsed.as_deref(), Some("\"C:\\Program Files\\Poo\\poo-app.exe\""));
-        assert_eq!(login_item::parse_query("    Other    REG_SZ    x\r\n"), None);
-        let status = login_item::get().unwrap();
-        assert!(status.command.is_none() || status.enabled);
+        let expand = login_item::parse_query(
+            "    Poo    REG_EXPAND_SZ    %LOCALAPPDATA%\\Poo\\poo-app.exe\r\n",
+            "Poo",
+        );
+        assert_eq!(expand.as_deref(), Some("%LOCALAPPDATA%\\Poo\\poo-app.exe"));
+        assert_eq!(
+            login_item::parse_query("    Other    REG_SZ    x\r\n", "Poo"),
+            None
+        );
+        assert_eq!(
+            login_item::parse_query("    Poo    REG_DWORD    0x1\r\n", "Poo"),
+            None
+        );
+        assert_eq!(
+            login_item::parse_query("    PooOther    REG_SZ    x\r\n", "Poo"),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    fn throwaway_key(tag: &str) -> String {
+        format!(r"HKCU\Software\poo-test-{}-{tag}", std::process::id())
+    }
+
+    #[cfg(windows)]
+    fn cleanup_key(reg: &std::path::Path, key: &str) {
+        let _ = login_item::test_reg(reg, &["delete", key, "/f"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn login_item_round_trips_in_a_throwaway_registry_key_without_touching_siblings() {
+        let reg = login_item::test_reg_exe();
+        assert!(reg.is_absolute());
+        assert_eq!(
+            reg.file_name().unwrap().to_string_lossy().to_ascii_lowercase(),
+            "reg.exe"
+        );
+        assert_eq!(
+            reg.parent().unwrap().file_name().unwrap().to_string_lossy().to_ascii_lowercase(),
+            "system32"
+        );
+        let key = throwaway_key("roundtrip");
+        cleanup_key(&reg, &key);
+        assert!(login_item::test_reg(&reg, &["add", &key, "/f"]).unwrap().status.success());
+        assert!(login_item::test_reg(
+            &reg,
+            &["add", &key, "/v", "Other", "/t", "REG_SZ", "/d", "keep", "/f"]
+        )
+        .unwrap()
+        .status
+        .success());
+
+        let exe = std::path::Path::new(r"C:\Program Files\Poo\poo-app.exe");
+        let stored = login_item::test_set(&reg, &key, "Poo", true, Some(exe)).unwrap();
+        assert_eq!(stored.as_deref(), Some("\"C:\\Program Files\\Poo\\poo-app.exe\""));
+        assert_eq!(login_item::test_query(&reg, &key, "Poo").unwrap(), stored);
+
+        assert_eq!(login_item::test_set(&reg, &key, "Poo", false, None).unwrap(), None);
+        let sibling = login_item::test_reg(&reg, &["query", &key, "/v", "Other"]).unwrap();
+        assert!(sibling.status.success());
+        assert!(login_item::test_set(&reg, &key, "Poo", false, None).is_ok());
+
+        let status = LoginItemStatus::from_command(stored.clone());
+        assert_eq!(status.state, LoginItemState::Enabled);
+        assert!(status.enabled);
+        let off = LoginItemStatus::from_command(None);
+        assert_eq!(off.state, LoginItemState::Disabled);
+        assert!(!off.enabled);
+
+        assert!(login_item::test_reg(
+            &reg,
+            &["add", &key, "/v", "Poo", "/t", "REG_EXPAND_SZ", "/d", "%USERPROFILE%\\poo.exe", "/f"]
+        )
+        .unwrap()
+        .status
+        .success());
+        assert_eq!(
+            login_item::test_query(&reg, &key, "Poo").unwrap().as_deref(),
+            Some("%USERPROFILE%\\poo.exe")
+        );
+        cleanup_key(&reg, &key);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn login_item_missing_key_is_disabled_and_failures_are_errors() {
+        let reg = login_item::test_reg_exe();
+        let missing = throwaway_key("missing");
+        cleanup_key(&reg, &missing);
+        assert_eq!(login_item::test_query(&reg, &missing, "Poo").unwrap(), None);
+
+        assert!(login_item::test_query(&reg, r"HKLM\Software\poo-test-unsupported", "Poo").is_err());
+        let no_reg = std::path::Path::new(r"C:\poo-test-missing-reg\reg.exe");
+        assert!(login_item::test_query(no_reg, &missing, "Poo").is_err());
+
+        let key = throwaway_key("wrongtype");
+        cleanup_key(&reg, &key);
+        assert!(login_item::test_reg(&reg, &["add", &key, "/f"]).unwrap().status.success());
+        assert!(login_item::test_reg(
+            &reg,
+            &["add", &key, "/v", "Poo", "/t", "REG_BINARY", "/d", "00", "/f"]
+        )
+        .unwrap()
+        .status
+        .success());
+        assert!(login_item::test_query(&reg, &key, "Poo").is_err());
+        cleanup_key(&reg, &key);
     }
 }
