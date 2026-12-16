@@ -1,0 +1,41 @@
+{
+    "timestamp":  "2026-12-16T18:07:14.9822634Z",
+    "installer":  "C:\\OEM\\Poo_0.1.0_x64-setup.exe",
+    "version":  "0.1.0",
+    "os":  "Microsoft Windows NT 10.0.26100.0",
+    "passed":  5,
+    "failed":  0,
+    "results":  [
+                    {
+                        "name":  "prerequisites",
+                        "ok":  true,
+                        "seconds":  1.7,
+                        "detail":  "installer=Poo_0.1.0_x64-setup.exe version=0.1.0 signature=NotSigned"
+                    },
+                    {
+                        "name":  "silent per-user install",
+                        "ok":  true,
+                        "seconds":  4.5,
+                        "detail":  "app=C:\\Users\\Docker\\AppData\\Local\\Programs\\Poo\\poo-app.exe cli=poo 0.1.0"
+                    },
+                    {
+                        "name":  "bundled CLI in an isolated profile",
+                        "ok":  true,
+                        "seconds":  2.1,
+                        "detail":  "doctor/scan/ls/clean/gc/cancel ok"
+                    },
+                    {
+                        "name":  "agent integration status",
+                        "ok":  true,
+                        "seconds":  0.2,
+                        "detail":  "status commands ok"
+                    },
+                    {
+                        "name":  "uninstall preserves user config",
+                        "ok":  true,
+                        "seconds":  2.6,
+                        "detail":  "uninstall ok"
+                    }
+                ]
+}
+

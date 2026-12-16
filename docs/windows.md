@@ -254,3 +254,12 @@ certificate or signed updater; the clean-VM flow remains the release gate in
 A clean Windows 11 x64 VM checklist and the automated smoke script
 (`scripts/windows-vm-acceptance.ps1`) are in [windows-acceptance.md](windows-acceptance.md).
 Run it against each release installer; include the JSON report with the release evidence.
+
+### VM run result
+
+The first automated clean-VM run is recorded in
+[docs/evidence/windows-vm-acceptance-2026-12-16](evidence/windows-vm-acceptance-2026-12-16/README.md):
+Windows 11 LTSC (build 26100) under dockur/windows on Podman, local unsigned installer,
+**5/5 checks passed** (silent per-user install, bundled CLI scan/clean/cancel, integration/hooks
+status, uninstall preserving config). That run found the missing `VCRUNTIME140.dll` on a clean
+LTSC image; the CLI and the desktop app now link the static C runtime (`.cargo/config.toml`).
