@@ -1,3 +1,4 @@
+import { cleanPath, cleanPathOpt } from './paths';
 // Types and defensive parsers for the additional CLI JSON shapes surfaced by the Tauri
 // commands (projects, worktrees, backups, history, settings, schedules, hooks, integrations).
 
@@ -54,10 +55,10 @@ export interface ProjectRecord {
 export function parseProjects(value: unknown): ProjectRecord[] {
   const rows = isRecord(value) ? list(value.projects) : list(value);
   return rows.filter(isRecord).map((p) => ({
-    path: str(p.path),
+    path: cleanPath(str(p.path)),
     name: str(p.name, str(p.path)),
     kind: str(p.kind, 'folder'),
-    repo: optStr(p.repo),
+    repo: cleanPathOpt(optStr(p.repo)),
     agent: optStr(p.agent),
     branch: optStr(p.branch),
     stacks: list<string>(p.stacks).filter((s) => typeof s === 'string'),
@@ -95,7 +96,7 @@ export interface WorktreeRepo {
 export function parseWorktrees(value: unknown): WorktreeRepo[] {
   const repos = isRecord(value) ? list(value.repos) : [];
   return repos.filter(isRecord).map((r) => ({
-    repo: str(r.repo),
+    repo: cleanPath(str(r.repo)),
     checkouts: num(r.checkouts),
     build_bytes: num(r.build_bytes),
     worktrees: list(r.worktrees)
@@ -103,7 +104,7 @@ export function parseWorktrees(value: unknown): WorktreeRepo[] {
       .map((w) => {
         const item = isRecord(w.item) ? w.item : null;
         return {
-          path: str(w.path),
+          path: cleanPath(str(w.path)),
           kind: str(w.kind, 'worktree'),
           branch: optStr(w.branch),
           agent: optStr(w.agent),
@@ -135,11 +136,11 @@ export interface RootsInfo {
 export function parseRoots(value: unknown): RootsInfo {
   const rec = isRecord(value) ? value : {};
   return {
-    roots: list<string>(rec.roots).filter((r) => typeof r === 'string'),
+    roots: list<string>(rec.roots).filter((r) => typeof r === 'string').map(cleanPath),
     detected: bool(rec.detected),
     worktree_homes: list(rec.worktree_homes)
       .filter(isRecord)
-      .map((h) => ({ path: str(h.path), agent: str(h.agent) })),
+      .map((h) => ({ path: cleanPath(str(h.path)), agent: str(h.agent) })),
   };
 }
 
@@ -178,15 +179,15 @@ export function parseBackups(value: unknown): BackupList {
         label: optStr(b.label),
         source: optStr(b.source),
         item: optStr(b.item),
-        path: optStr(b.path),
-        repo: optStr(b.repo),
+        path: cleanPathOpt(optStr(b.path)),
+        repo: cleanPathOpt(optStr(b.repo)),
         ref: optStr(b.ref),
         files: num(b.files),
         bytes: num(b.bytes),
         exists: bool(b.exists, true),
       })),
     total_bytes: num(rec.total_bytes),
-    dir: optStr(rec.dir),
+    dir: cleanPathOpt(optStr(rec.dir)),
     budget_bytes: optNum(rec.budget_bytes),
     auto_prune_days: optNum(rec.auto_prune_days),
   };
@@ -208,7 +209,7 @@ export function parseHistory(value: unknown): HistoryEntry[] {
     at: num(h.at),
     bytes: num(h.bytes),
     actor: optStr(h.actor),
-    path: optStr(h.path),
+    path: cleanPathOpt(optStr(h.path)),
     rule: optStr(h.rule),
     tier: optStr(h.tier),
     status: optStr(h.status),
@@ -230,7 +231,7 @@ export interface RebuiltEntry {
 export function parseRebuilt(value: unknown): RebuiltEntry[] {
   const rows = isRecord(value) ? list(value.rebuilt) : [];
   return rows.filter(isRecord).map((r) => ({
-    path: str(r.path),
+    path: cleanPath(str(r.path)),
     rule: str(r.rule),
     bucket: str(r.bucket),
     actor: str(r.actor),
@@ -238,7 +239,7 @@ export function parseRebuilt(value: unknown): RebuiltEntry[] {
     cleaned_at: num(r.cleaned_at),
     back_after_secs: num(r.back_after_secs),
     bytes_now: num(r.bytes_now),
-    project: optStr(r.project),
+    project: cleanPathOpt(optStr(r.project)),
   }));
 }
 
@@ -475,7 +476,7 @@ export function parseConfig(value: unknown): AppConfig {
     }
   }
   return {
-    roots: list<string>(rec.roots).filter((r) => typeof r === 'string'),
+    roots: list<string>(rec.roots).filter((r) => typeof r === 'string').map(cleanPath),
     safety: {
       auto_max_tier: str(safety.auto_max_tier, 'idle'),
       keep: list<string>(safety.keep).filter((x) => typeof x === 'string'),

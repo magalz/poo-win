@@ -489,52 +489,55 @@ pub fn validate_picker_title(title: Option<&str>) -> Option<String> {
 #[cfg(windows)]
 mod folder_picker {
     use crate::cli::PooError;
-    use windows::core::{Interface, PCWSTR};
-    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::LPARAM;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
     use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileDialog, IFileOpenDialog, IModalWindow, IShellItem, FOS_FORCEFILESYSTEM,
-        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
     };
 
     pub fn pick(title: Option<&str>) -> Result<Option<String>, PooError> {
         unsafe {
             let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             let initialized = init.is_ok();
-            let result = (|| -> windows::core::Result<Option<String>> {
-                let dialog: IFileOpenDialog =
-                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-                let file_dialog: IFileDialog = dialog.cast()?;
-                let options = file_dialog.GetOptions()?;
-                file_dialog.SetOptions(
-                    options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
-                )?;
-                if let Some(title) = title {
-                    if !title.is_empty() {
-                        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-                        file_dialog.SetTitle(PCWSTR(wide.as_ptr()))?;
-                    }
+            let title_wide: Option<Vec<u16>> = title
+                .filter(|t| !t.is_empty())
+                .map(|t| t.encode_utf16().chain(std::iter::once(0)).collect());
+            let mut display = [0u16; 260];
+            let bi = BROWSEINFOW {
+                hwndOwner: Default::default(),
+                pidlRoot: std::ptr::null_mut(),
+                pszDisplayName: PWSTR(display.as_mut_ptr()),
+                lpszTitle: title_wide.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr())),
+                ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+                lpfn: None,
+                lParam: LPARAM(0),
+                iImage: 0,
+            };
+            let pidl = SHBrowseForFolderW(&bi);
+            let result = if pidl.is_null() {
+                Ok(None)
+            } else {
+                let mut path = [0u16; 260];
+                let ok = SHGetPathFromIDListW(pidl, &mut path);
+                CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+                if ok.as_bool() {
+                    let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
+                    let text = String::from_utf16_lossy(&path[..end]);
+                    crate::commands::validate_open_path(&text)
+                        .map(|p| Some(p.display().to_string()))
+                        .map_err(|_| PooError::new("error", "Could not open the folder picker: that folder has no filesystem path."))
+                } else {
+                    Err(PooError::new("error", "Could not open the folder picker: that folder has no filesystem path."))
                 }
-                let modal: IModalWindow = dialog.cast()?;
-                if let Err(e) = modal.Show(None) {
-                    if e.code() == ERROR_CANCELLED.to_hresult() {
-                        return Ok(None);
-                    }
-                    return Err(e);
-                }
-                let item: IShellItem = file_dialog.GetResult()?;
-                let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-                let text = name.to_string().map_err(windows::core::Error::from);
-                CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
-                text.map(Some)
-            })();
+            };
+            drop(title_wide);
             if initialized {
                 CoUninitialize();
             }
-            result.map_err(|e| PooError::new("error", format!("Could not open the folder picker: {e}")))
+            result
         }
     }
 }
@@ -1279,5 +1282,33 @@ b	c")).as_deref(), Some("abc"));
         .success());
         assert!(login_item::test_query(&reg, &key, "Poo").is_err());
         cleanup_key(&reg, &key);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod picker_tests {
+    use super::folder_picker;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+
+    #[test]
+    #[ignore = "opens the real folder picker"]
+    fn picker_cancels_without_crashing() {
+        let closer = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let class: Vec<u16> = "#32770\0".encode_utf16().collect();
+            for _ in 0..50 {
+                if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR(std::ptr::null())) } {
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let res = folder_picker::pick(Some("Poo picker test"));
+        closer.join().unwrap();
+        assert!(res.is_ok(), "{:?}", res.err());
     }
 }

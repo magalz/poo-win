@@ -1612,8 +1612,9 @@ fn real_main(cli: Cli) -> R {
             RootsCmd::Ls => {
                 let (roots, detected) = ctx.cfg.effective_roots();
                 let homes: Vec<_> = ctx.cat.worktree_homes.iter().filter(|h| ops::path_exists(&h.path)).collect();
+                let root_strings: Vec<String> = roots.iter().map(|r| poo::util::display_path(r)).collect();
                 if out.json {
-                    emit(&out, &json!({"roots": roots, "detected": detected, "worktree_homes": homes, "mod_roots": ctx.cat.roots}));
+                    emit(&out, &json!({"roots": root_strings, "detected": detected, "worktree_homes": homes, "mod_roots": ctx.cat.roots}));
                 } else {
                     println!("{}", if detected { "Detected roots (not configured yet; `poo roots add` to pin):" } else { "Roots:" });
                     for r in roots {

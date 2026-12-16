@@ -571,7 +571,14 @@ impl Config {
             return (roots, false);
         }
         // Folders turned down in `poo setup` are in scan.exclude: never walked.
-        let excluded: Vec<PathBuf> = self.scan.exclude.iter().map(|x| expand(x)).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect();
+        let excluded: Vec<PathBuf> = self
+            .scan
+            .exclude
+            .iter()
+            .map(|x| expand(x))
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .map(|p| crate::util::strip_verbatim_path(&p))
+            .collect();
         (detect_roots().into_iter().filter(|r| !excluded.contains(r)).collect(), true)
     }
 
@@ -604,7 +611,7 @@ pub fn detect_roots() -> Vec<PathBuf> {
         }
         let Ok(canon) = std::fs::canonicalize(&p) else { continue };
         // macOS volumes are usually case-insensitive: ~/Code and ~/code are one folder.
-        let lower = PathBuf::from(canon.to_string_lossy().to_lowercase());
+        let lower = PathBuf::from(crate::util::display_path(&canon).to_lowercase());
         let overlaps = out.iter().any(|o| {
             let o = PathBuf::from(o.to_string_lossy().to_lowercase());
             lower.starts_with(&o) || o.starts_with(&lower)
@@ -612,7 +619,7 @@ pub fn detect_roots() -> Vec<PathBuf> {
         if !canon.is_dir() || overlaps {
             continue;
         }
-        out.push(canon);
+        out.push(crate::util::strip_verbatim_path(&canon));
     }
     out
 }

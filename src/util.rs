@@ -172,9 +172,32 @@ pub fn expand_with(path: &str, get: &dyn Fn(&str) -> Option<OsString>) -> PathBu
     }
 }
 
+/// Windows canonical paths carry a `\\?\` prefix; display and JSON use the native form.
+pub fn strip_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix("UNC\\") {
+            return format!(r"\\{}", unc);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
+}
+
+pub fn display_path(path: &Path) -> String {
+    strip_verbatim_prefix(&path.to_string_lossy())
+}
+
+pub fn strip_verbatim_path(path: &Path) -> PathBuf {
+    PathBuf::from(display_path(path))
+}
+
 /// Shortens a path for display by replacing the home prefix with `~`.
 pub fn tilde(path: &Path) -> String {
-    let h = home();
+    let path = strip_verbatim_path(path);
+    let h = strip_verbatim_path(&home());
     if let Ok(rest) = path.strip_prefix(&h) {
         if rest.as_os_str().is_empty() {
             return "~".into();
@@ -1140,5 +1163,12 @@ mod tests {
 
         std::env::set_var("PATH", old);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_is_hidden_in_display_paths() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\Users\me\Projects"), r"C:\Users\me\Projects");
+        assert_eq!(strip_verbatim_prefix(r"\\?\UNC\server\share\dev"), r"\\server\share\dev");
+        assert_eq!(strip_verbatim_prefix(r"C:\Users\me\Projects"), r"C:\Users\me\Projects");
     }
 }

@@ -1965,7 +1965,7 @@ fn build_report(
         scanned_at: now(),
         duration_ms: started.elapsed().as_millis() as u64,
         disk,
-        roots: roots.iter().map(|r| r.to_string_lossy().to_string()).collect(),
+        roots: roots.iter().map(|r| crate::util::display_path(r)).collect(),
         total_bytes: items.iter().filter(|i| !i.report_only).map(|i| i.bytes).sum(),
         buckets,
         plans: vec![],

@@ -1,3 +1,4 @@
+import { cleanPath } from './paths';
 // TypeScript mirror of the poo JSON contract (src/model.rs, app/Sources/Poo/Model.swift).
 // The CLI emits snake_case; unknown fields are ignored and additive fields stay optional.
 
@@ -283,8 +284,10 @@ function normalizeItem(raw: unknown): Item {
   const tier = (TIERS as string[]).includes(str(i.tier)) ? (i.tier as Tier) : 'review';
   return {
     ...(i as unknown as Item),
+    ...(typeof i.project === 'string' ? { project: cleanPath(i.project) } : {}),
+    ...(typeof i.repo === 'string' ? { repo: cleanPath(i.repo) } : {}),
     id: str(i.id),
-    path: str(i.path),
+    path: cleanPath(str(i.path)),
     name: str(i.name),
     rule: str(i.rule),
     bucket: str(i.bucket),
@@ -674,7 +677,7 @@ export function parseCleanResult(value: unknown): CleanResult {
   const rawResults = Array.isArray(value.results) ? value.results : [];
   const results: CleanItemResult[] = rawResults.filter(isRecord).map((raw) => ({
     id: str(raw.id),
-    path: str(raw.path),
+    path: cleanPath(str(raw.path)),
     name: str(raw.name),
     status: str(raw.status),
     bytes: num(raw.bytes),
