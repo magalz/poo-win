@@ -26,8 +26,11 @@ release tag `vX.Y.Z` on the commit records it. Bump `major.minor` in `Cargo.toml
 start a new series.
 
 **Assets.** `poo-<target>.tar.gz` for macOS and Linux (arm64, x86_64), a universal
-`Poo.app.zip`, `latest.json` (read by `install.sh` and `poo update`), `appcast.xml`
-(read by Sparkle) and `SHA256SUMS`.
+`Poo.app.zip`, `poo-x86_64-pc-windows-msvc.zip` (signed Windows CLI), the Tauri NSIS
+installer, `latest.json` (read by `install.sh`, `install.ps1` and `poo update`),
+`appcast.xml` (read by Sparkle) and `SHA256SUMS`. An unsigned Windows CLI is uploaded as
+`poo-x86_64-pc-windows-msvc-unsigned.zip` and deliberately left out of `latest.json`; the
+`windows-cli` job prints a warning when that happens.
 
 ## Secrets
 
@@ -45,6 +48,8 @@ release still publishes, with less in it.
 | `APPLE_APP_PASSWORD` | App-specific password from appleid.apple.com | |
 | `APPLE_API_KEY_P8` / `APPLE_API_KEY_ID` / `APPLE_API_ISSUER` | Instead of the three above: an App Store Connect API key (`.p8`, base64), its key id and issuer id | |
 | `HOMEBREW_TAP_DEPLOY_KEY` | Private SSH key whose public half is a write deploy key on `morajabi/homebrew-tap` (below) | The tap keeps pointing at the previous release |
+| `WINDOWS_CERT_PFX_BASE64` | Authenticode code-signing certificate and key, `.pfx`, base64 | Windows CLI is unsigned, uploaded as `*-unsigned.zip` and kept out of `latest.json` |
+| `WINDOWS_CERT_PASSWORD` | Password of that `.pfx` | |
 
 ## Sparkle key
 

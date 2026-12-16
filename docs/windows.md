@@ -1,0 +1,137 @@
+# Windows
+
+poo runs on Windows 11 x64 with the same engine, CLI, MCP server, TUI and safety rules as the
+macOS build. The desktop app is a Tauri 2 app in `app-win/`.
+
+## Install
+
+**CLI** (per user, no administrator rights):
+
+```powershell
+irm https://poo.morajabi.com/install.ps1 | iex
+```
+
+It installs to `%LOCALAPPDATA%\Programs\poo-cli\bin\poo.exe`, verifies the SHA-256 from
+`latest.json`, and adds that folder to your user `PATH`. Set `POO_INSTALL_DIR` to choose
+another folder.
+
+**Desktop app:** download the NSIS installer (`Poo_<version>_x64-setup.exe`) from the
+releases page. It installs for the current user under `%LOCALAPPDATA%\Programs\Poo`, includes
+its own `poo.exe` sidecar, creates Start Menu and desktop shortcuts and an uninstaller, and
+does not join the machine-wide `PATH`. The app never deletes anything itself: every action
+goes through its bundled CLI so the safety floor, guards and history stay in one place.
+
+Releases without Authenticode keys are marked unsigned and are kept out of `latest.json`, so
+they are never offered as automatic updates.
+
+## Where things live
+
+| What | Location |
+|---|---|
+| Config | `%APPDATA%\poo\config.toml` |
+| Mods | `%APPDATA%\poo\mods\` |
+| State (report cache, history, graveyard, backups, logs) | `%LOCALAPPDATA%\poo\state\` |
+| Standalone CLI | `%LOCALAPPDATA%\Programs\poo-cli\bin\poo.exe` |
+| Desktop app and bundled CLI | `%LOCALAPPDATA%\Programs\Poo\bin\poo.exe` |
+
+`POO_HOME`, `POO_CONFIG_DIR`, `POO_STATE_DIR` override these locations on every platform;
+they are also how tests keep a throwaway profile.
+
+## Safety on Windows
+
+The same floor as macOS, written for Windows paths and never weakenable from config or mods:
+
+- Never cleaned in any mode: drive roots, `%SystemRoot%` and its system directories, Program
+  Files, Program Data, system volume folders, your profile's shell folders (Desktop,
+  Documents, Downloads, Pictures, Videos, Music, ...), OneDrive and known cloud-sync roots,
+  `AppData\Roaming`, `%LOCALAPPDATA%\Packages`, WSL and Docker data, credential folders
+  (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.azure`, `Microsoft\Credentials`, `NTUSER.DAT`), and
+  poo's own config, state and install folders.
+- Cleaned: ordinary folders inside your home or `%TEMP%`, and folders at least two levels
+  below a root you configured (`poo roots add D:\dev`) on a non-boot local volume.
+- Junctions, symbolic links, mount points and cloud placeholders are never followed while
+  measuring or deleting. A cloud file is never forced to download. Deletion uses verified
+  parent handles, refuses an item in use by another process, and only falls back to an
+  in-place erase when a move into poo's graveyard is provably impossible because it is on
+  another volume.
+- Worktree removal and contents-only items stage their data first, with the same recovery
+  and `poo gc` background reaper as macOS. `--trash` uses the real Recycle Bin
+  (`IFileOperation` with `FOFX_RECYCLEONDELETE`); on a volume without a working Recycle Bin
+  the operation fails and the item stays where it is.
+- File identity, sizes and free space come from NTFS/Windows APIs. Long paths (over 260
+  characters) are handled through extended-length paths internally.
+
+`poo doctor` reports the tools, config/state paths and whether the scheduler is installed.
+
+## Rules
+
+The rules know about Windows: caches under `%LOCALAPPDATA%` and `%TEMP%` (npm, pnpm, pip,
+uv, NuGet, .NET/VS caches, JetBrains, browsers' cache folders, Playwright/Cypress, crash dumps
+and more), project outputs already shared with macOS/Linux (`target`, `node_modules`, `obj`,
+`bin`, `dist`, `.next`, virtualenvs), and a conservative `windows.leftovers-local` rule for
+folders of apps that no longer appear in the registry, marked check-first (`review`) and
+kept out of plans. macOS-only rules (Xcode, simulators, Homebrew, Time Machine, `~/Library`
+paths) are scoped out on Windows.
+
+Mods and rules can declare `os = ["windows"]` (or `macos`, `linux`); see
+[docs/mods.md](mods.md#platforms). Environment tokens that `poo` expands on Windows include
+`%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%`, `%USERPROFILE%`, `%PROGRAMDATA%`, `%PROGRAMFILES%`
+and `%SYSTEMROOT%`; an unresolved token never matches.
+
+## Automation
+
+- **Schedules:** per-user Task Scheduler task `\poo\poo-scheduler` runs `poo schedule tick`
+  every 15 minutes while you are logged on. It needs no administrator rights and stores no
+  password. Because Task Scheduler cannot carry another profile's environment, scheduling is
+  refused when `POO_HOME`, `POO_CONFIG_DIR` or `POO_STATE_DIR` is set. `poo schedule install`,
+  `uninstall` and `remove` manage it; `POO_NO_SCHEDULER=1` stops automatic changes. The
+  low-disk guard works with the same presets as macOS. Notifications are a Windows balloon;
+  if Windows hides them, the line goes to `%LOCALAPPDATA%\poo\state\scheduler.log`.
+- **Hooks and agents:** `poo integration install all` discovers Claude Code, Codex,
+  Antigravity, Cursor, OpenCode, Gemini CLI, Windsurf, Claude Desktop and a shared
+  `.agents\skills` folder using their Windows config locations, writes the skill (with
+  Windows wording) and registers the MCP server by full executable path. `poo hooks install`
+  writes the same opt-in hooks; hook commands quote the executable path, and `.cmd`/`.bat`
+  shims are run safely without a free-form shell.
+- **File watching:** `poo watch` uses `ReadDirectoryChangesW` on Windows. Incremental
+  rescans use the NTFS USN change journal when it is readable without elevation; otherwise
+  they fall back to a full scan with the reason recorded by tracing. Nothing requires
+  administrator rights.
+
+## Development
+
+Build and test on Windows 11 with Rust stable and Node 22+/pnpm for the app:
+
+```powershell
+cargo check --all-targets
+cargo test --all-targets
+cargo run --quiet -- mods validate --text
+cargo run --quiet -- mods lint --core --text
+
+cd app-win
+pnpm install
+pnpm test
+pnpm build
+pnpm tauri build --debug --no-bundle
+```
+
+Tests use throwaway `POO_HOME`/temp sandboxes and never touch the real profile. Some
+Windows-only opt-in tests write a real Task Scheduler task or a Recycle Bin entry; run them
+when you mean to and check they were cleaned up:
+
+```powershell
+$env:POO_TEST_TASK_SCHEDULER = '1'; cargo test --lib -- schedule
+$env:POO_TEST_NOTIFY = '1'; cargo test --lib -- notification_when_opted_in
+$env:POO_TEST_RECYCLE_BIN = '1'; cargo test --lib -- recycle_bin
+```
+
+Linux/macOS tests that depend on macOS-only rules or APIs are compiled only on macOS.
+
+## Release
+
+The `windows` CI job runs the full Rust test suite and rule validation. The `windows-cli`
+release job builds `poo-x86_64-pc-windows-msvc.zip` and signs `poo.exe` with Authenticode
+when `WINDOWS_CERT_PFX_BASE64` and `WINDOWS_CERT_PASSWORD` are set; without those secrets the
+zip is uploaded as `poo-x86_64-pc-windows-msvc-unsigned.zip` and left out of `latest.json`.
+The desktop installer and its signed Tauri updater are added in a later phase; see
+`app-win/README.md` for the build steps and `docs/releasing.md` for secrets.
