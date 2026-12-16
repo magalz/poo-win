@@ -233,3 +233,9 @@ publishes a signed installer without `latest-win.json` when updater keys are mis
 release-note warning that automatic updates are not configured), or renames an unsigned
 installer to `Poo_<version>_x64-setup-unsigned.exe` without an updater manifest. See
 `app-win/README.md` for build details and `docs/releasing.md` for the secrets table.
+
+## Acceptance
+
+A clean Windows 11 x64 VM checklist and the automated smoke script
+(`scripts/windows-vm-acceptance.ps1`) are in [windows-acceptance.md](windows-acceptance.md).
+Run it against each release installer; include the JSON report with the release evidence.

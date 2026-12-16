@@ -89,15 +89,17 @@ jobs:
       - name: desktop app shell tests
         working-directory: app-win/src-tauri
         run: cargo test
-      - name: install.ps1 parses
+      - name: PowerShell scripts parse
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'install.ps1'), [ref]$tokens, [ref]$errors) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Host $_.Message }
-            throw 'install.ps1 has syntax errors'
+          foreach ($file in @('install.ps1', 'scripts/windows-vm-acceptance.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Host $_.Message }
+              throw "$file has syntax errors"
+            }
           }
 
   # Unit tests plus tests/core.rs, tests/bulk.rs and tests/incremental.rs (macOS only),
