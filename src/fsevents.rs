@@ -258,14 +258,21 @@ mod win {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::Sender;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_CREATION,
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY,
-        FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, WaitForSingleObject,
     };
 
     const BUFFER_BYTES: usize = 64 * 1024;
@@ -284,32 +291,13 @@ mod win {
         crate::usn::changes_since(roots, cursor, timeout)
     }
 
-    fn comparable(path: &Path) -> String {
-        let s = path.to_string_lossy().replace('/', "\\").to_lowercase();
-        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
-        if stripped.ends_with('\\') && stripped.len() > 3 {
-            stripped.trim_end_matches('\\').to_string()
-        } else {
-            stripped
-        }
-    }
-
     fn dedupe_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         let mut sorted = roots.to_vec();
         sorted.sort_by_key(|p| p.components().count());
         let mut out: Vec<(String, PathBuf)> = Vec::new();
         for r in sorted {
-            let c = comparable(&r);
-            if out.iter().any(|(o, _)| {
-                if c == *o {
-                    return true;
-                }
-                if o.ends_with('\\') {
-                    c.starts_with(o.as_str())
-                } else {
-                    c.starts_with(o.as_str()) && c.as_bytes().get(o.len()) == Some(&b'\\')
-                }
-            }) {
+            let c = crate::scan::path_key(&r);
+            if out.iter().any(|(o, _)| crate::scan::key_under(&c, o)) {
                 continue;
             }
             out.push((c, r));
@@ -326,15 +314,23 @@ mod win {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
             )
         };
         (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(h)
     }
 
-    struct SendHandle(HANDLE);
-    unsafe impl Send for SendHandle {}
+    struct DirHandle(HANDLE);
+    unsafe impl Send for DirHandle {}
+
+    impl Drop for DirHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
 
     fn parse_notifications(buf: &[u8], root: &Path, out: &mut Vec<PathBuf>) {
         let mut off = 0usize;
@@ -361,66 +357,260 @@ mod win {
         }
     }
 
-    fn watch_root(root: PathBuf, handle: SendHandle, tx: Sender<Vec<PathBuf>>) {
-        let handle = handle.0;
-        let mut buf = vec![0u8; BUFFER_BYTES];
-        loop {
-            let mut returned = 0u32;
+    enum ReadDecision {
+        Done(Vec<PathBuf>),
+        Overflow,
+        Failed,
+    }
+
+    fn read_decision(ok: i32, returned: u32, last_error: u32, buf: &[u8], root: &Path) -> ReadDecision {
+        if ok != 0 {
+            if returned == 0 {
+                return ReadDecision::Overflow;
+            }
+            let n = (returned as usize).min(buf.len());
+            let mut batch = Vec::new();
+            parse_notifications(&buf[..n], root, &mut batch);
+            ReadDecision::Done(batch)
+        } else if last_error == ERROR_NOTIFY_ENUM_DIR {
+            ReadDecision::Overflow
+        } else {
+            ReadDecision::Failed
+        }
+    }
+
+    fn watch_buffer() -> Vec<u32> {
+        vec![0u32; BUFFER_BYTES / 4]
+    }
+
+    fn watch_root(root: PathBuf, handle: DirHandle, tx: Sender<Vec<PathBuf>>, halt: Arc<AtomicBool>) {
+        let h = handle.0;
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return;
+        }
+        let mut buf = watch_buffer();
+        'outer: loop {
+            if halt.load(Ordering::Relaxed) {
+                break;
+            }
+            unsafe { ResetEvent(event) };
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = event;
             let ok = unsafe {
                 ReadDirectoryChangesW(
-                    handle,
+                    h,
                     buf.as_mut_ptr() as *mut c_void,
-                    buf.len() as u32,
+                    BUFFER_BYTES as u32,
                     1,
                     FILTER,
-                    &mut returned,
                     std::ptr::null_mut(),
+                    &mut ov,
                     None,
                 )
             };
             if ok == 0 {
                 let code = unsafe { GetLastError() };
-                if code == ERROR_NOTIFY_ENUM_DIR {
-                    if tx.send(vec![root.clone()]).is_err() {
+                match read_decision(0, 0, code, &[], &root) {
+                    ReadDecision::Overflow => {
+                        if tx.send(vec![root.clone()]).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            let mut completed = false;
+            let mut cancelled = false;
+            let mut transferred = 0u32;
+            let mut result_ok = 0i32;
+            let mut result_err = 0u32;
+            loop {
+                let w = unsafe { WaitForSingleObject(event, 100) };
+                if w == WAIT_OBJECT_0 {
+                    let mut got = 0u32;
+                    let gok = unsafe { GetOverlappedResult(h, &ov, &mut got, 1) };
+                    result_ok = gok;
+                    result_err = if gok == 0 { unsafe { GetLastError() } } else { 0 };
+                    transferred = got;
+                    completed = true;
+                    break;
+                } else if w == WAIT_TIMEOUT {
+                    if halt.load(Ordering::Relaxed) {
+                        cancelled = true;
                         break;
                     }
-                    continue;
+                } else {
+                    cancelled = true;
+                    break;
+                }
+            }
+            if cancelled {
+                unsafe { CancelIoEx(h, &ov) };
+                unsafe {
+                    let _ = WaitForSingleObject(event, 5000);
+                    let mut got = 0u32;
+                    let _ = GetOverlappedResult(h, &ov, &mut got, 1);
                 }
                 break;
             }
-            let n = (returned as usize).min(buf.len());
-            let mut batch = Vec::new();
-            parse_notifications(&buf[..n], &root, &mut batch);
-            if !batch.is_empty() && tx.send(batch).is_err() {
+            if !completed {
                 break;
             }
-        }
-        unsafe { CloseHandle(handle) };
-    }
-
-    pub fn watch(roots: &[PathBuf], _latency: f64, tx: Sender<Vec<PathBuf>>) -> bool {
-        let mut opened: Vec<(PathBuf, SendHandle)> = Vec::new();
-        for root in dedupe_roots(roots) {
-            if let Some(h) = open_dir(&root) {
-                opened.push((root, SendHandle(h)));
+            let bytes = if result_ok != 0 { transferred } else { 0 };
+            let n = (bytes as usize).min(BUFFER_BYTES);
+            let slice = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
+            match read_decision(result_ok, bytes, result_err, slice, &root) {
+                ReadDecision::Done(batch) => {
+                    if !batch.is_empty() && tx.send(batch).is_err() {
+                        break 'outer;
+                    }
+                }
+                ReadDecision::Overflow => {
+                    if tx.send(vec![root.clone()]).is_err() {
+                        break 'outer;
+                    }
+                }
+                ReadDecision::Failed => break,
             }
         }
-        if opened.is_empty() {
-            return false;
+        unsafe { CloseHandle(event) };
+    }
+
+    pub struct Watch {
+        halt: Arc<AtomicBool>,
+        threads: Vec<JoinHandle<()>>,
+        opened: Vec<PathBuf>,
+        failed: Vec<PathBuf>,
+    }
+
+    impl Watch {
+        pub fn start(roots: &[PathBuf], _latency: f64, tx: Sender<Vec<PathBuf>>) -> Watch {
+            let halt = Arc::new(AtomicBool::new(false));
+            let mut opened = Vec::new();
+            let mut failed = Vec::new();
+            let mut threads = Vec::new();
+            for root in dedupe_roots(roots) {
+                let Some(h) = open_dir(&root) else {
+                    failed.push(root);
+                    continue;
+                };
+                let tx = tx.clone();
+                let halt = halt.clone();
+                let thread_root = root.clone();
+                let dir = DirHandle(h);
+                match std::thread::Builder::new().name("poo-watch".into()).spawn(move || watch_root(thread_root, dir, tx, halt)) {
+                    Ok(t) => {
+                        opened.push(root);
+                        threads.push(t);
+                    }
+                    Err(_) => {
+                        failed.push(root);
+                    }
+                }
+            }
+            drop(tx);
+            Watch { halt, threads, opened, failed }
         }
-        let mut threads = Vec::new();
-        for (root, h) in opened {
-            let tx = tx.clone();
-            threads.push(std::thread::spawn(move || watch_root(root, h, tx)));
+
+        pub fn opened(&self) -> &[PathBuf] {
+            &self.opened
         }
-        drop(tx);
-        for t in threads {
-            let _ = t.join();
+
+        pub fn failed(&self) -> &[PathBuf] {
+            &self.failed
         }
-        true
+
+        fn join(&mut self) {
+            for t in self.threads.drain(..) {
+                let _ = t.join();
+            }
+        }
+
+        pub fn stop(mut self) {
+            self.halt.store(true, Ordering::SeqCst);
+            self.join();
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            self.halt.store(true, Ordering::SeqCst);
+            self.join();
+        }
+    }
+
+    pub fn watch(roots: &[PathBuf], latency: f64, tx: Sender<Vec<PathBuf>>) -> bool {
+        let mut w = Watch::start(roots, latency, tx);
+        let ok = !w.opened.is_empty();
+        w.join();
+        ok
+    }
+
+    #[cfg(test)]
+    mod win_tests {
+        use super::*;
+
+        fn notification(units: &[u16]) -> Vec<u8> {
+            let mut b = vec![0u8; 12 + units.len() * 2];
+            b[0..4].copy_from_slice(&0u32.to_le_bytes());
+            b[4..8].copy_from_slice(&1u32.to_le_bytes());
+            b[8..12].copy_from_slice(&((units.len() * 2) as u32).to_le_bytes());
+            for (i, u) in units.iter().enumerate() {
+                b[12 + 2 * i..14 + 2 * i].copy_from_slice(&u.to_le_bytes());
+            }
+            b
+        }
+
+        #[test]
+        fn zero_return_and_overflow_are_overflow() {
+            let root = Path::new(r"C:\root");
+            assert!(matches!(read_decision(1, 0, 0, &[], root), ReadDecision::Overflow));
+            assert!(matches!(read_decision(0, 0, ERROR_NOTIFY_ENUM_DIR, &[], root), ReadDecision::Overflow));
+            assert!(matches!(read_decision(0, 0, 5, &[], root), ReadDecision::Failed));
+            assert!(matches!(read_decision(1, 0, 0, &[0u8; 16], root), ReadDecision::Overflow));
+        }
+
+        #[test]
+        fn zero_byte_and_malformed_buffers_parse_to_nothing() {
+            let root = Path::new(r"C:\root");
+            let mut out = Vec::new();
+            parse_notifications(&[], root, &mut out);
+            assert!(out.is_empty());
+            parse_notifications(&[0u8; 16], root, &mut out);
+            assert!(out.is_empty());
+            let mut truncated = notification(&[b'a' as u16]);
+            truncated.truncate(13);
+            parse_notifications(&truncated, root, &mut out);
+            assert!(out.is_empty());
+        }
+
+        #[test]
+        fn parses_notifications_and_keeps_unpaired_surrogates() {
+            let root = Path::new(r"C:\root");
+            let units: Vec<u16> = "a.txt".encode_utf16().collect();
+            let mut out = Vec::new();
+            parse_notifications(&notification(&units), root, &mut out);
+            assert_eq!(out, vec![root.join("a.txt")]);
+            use std::os::windows::ffi::OsStrExt;
+            out.clear();
+            let rogue = [b'a' as u16, 0xD800, b'b' as u16];
+            parse_notifications(&notification(&rogue), root, &mut out);
+            assert_eq!(out.len(), 1);
+            let got: Vec<u16> = out[0].file_name().unwrap().encode_wide().collect();
+            assert_eq!(got, rogue);
+        }
+
+        #[test]
+        fn buffer_is_dword_aligned() {
+            let b = watch_buffer();
+            assert_eq!(b.len() * 4, BUFFER_BYTES);
+            assert_eq!(b.as_ptr() as usize % 4, 0);
+        }
     }
 
 }
 
 #[cfg(windows)]
-pub use win::{changes_since_cursor, snapshot, watch};
+pub use win::{changes_since_cursor, snapshot, watch, Watch};

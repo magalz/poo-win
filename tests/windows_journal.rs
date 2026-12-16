@@ -4,8 +4,10 @@
 use poo::fsevents::{self, Cursor};
 use poo::model::RuleKind;
 use std::collections::HashSet;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -128,7 +130,8 @@ fn read_directory_changes_watcher_reports_create_rename_delete() {
     std::fs::create_dir_all(&root).unwrap();
     let roots = vec![root.clone()];
     let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
-    let handle = std::thread::spawn(move || fsevents::watch(&roots, 0.5, tx));
+    let watcher = fsevents::Watch::start(&roots, 0.5, tx);
+    assert_eq!(watcher.opened().len(), 1, "failed roots: {:?}", watcher.failed());
     std::thread::sleep(Duration::from_millis(250));
 
     let created = root.join("create.txt");
@@ -169,9 +172,9 @@ fn read_directory_changes_watcher_reports_create_rename_delete() {
     assert!(delete_seen, "watcher did not report deleted file; seen={:?}", seen);
 
     drop(rx);
-    std::fs::write(root.join("wake.txt"), b"wake").unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    drop(handle);
+    let stop_started = Instant::now();
+    watcher.stop();
+    assert!(stop_started.elapsed() < Duration::from_secs(3), "watcher did not stop after receiver dropped");
 }
 
 fn sandbox_poo(sandbox: &Path, args: &[&str], envs: &[(&str, &str)]) -> (std::process::Output, String) {
@@ -197,6 +200,8 @@ fn sandbox_poo(sandbox: &Path, args: &[&str], envs: &[(&str, &str)]) -> (std::pr
         "XDG_STATE_HOME",
         "POO_CONFIG_DIR",
         "POO_STATE_DIR",
+        "POO_CANCEL_FILE",
+        "POO_CLEAN_ONLY_UNDER",
         "POO_READ_ONLY",
     ] {
         c.env_remove(k);
@@ -284,4 +289,292 @@ fn incremental_scan_replays_or_falls_back_safely() {
     assert!(paths.iter().any(|p| p.to_lowercase().ends_with("other\\target")), "new other target missing: {:?}", paths);
     assert!(paths.iter().any(|p| p.to_lowercase().starts_with(&root_s)), "unexpected item outside root: {:?}", paths);
     let _ = exists(&root);
+}
+
+fn plain(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
+#[test]
+fn windows_path_forms_and_keys_mix_verbatim_and_plain() {
+    let verbatim = PathBuf::from(r"\\?\C:\Users\Dev\proj");
+    let plain_path = PathBuf::from(r"C:\Users\Dev\proj");
+    assert!(poo::scan::path_forms(&verbatim).iter().any(|p| p == &plain_path));
+    assert!(poo::scan::path_forms(&plain_path).iter().any(|p| p == &verbatim));
+    assert_eq!(poo::scan::path_key(Path::new(r"\\?\C:\Users\Dev\")), poo::scan::path_key(Path::new(r"c:/users/dev/")));
+    assert_eq!(poo::scan::path_key(Path::new(r"\\?\UNC\server\share\Dir\")), poo::scan::path_key(Path::new(r"\\SERVER\share\dir")));
+    let known: HashSet<PathBuf> = [verbatim.clone()].into_iter().collect();
+    assert_eq!(poo::scan::nearest_known(Path::new(r"c:\users\dev\PROJ\target\debug\x"), &known), Some(verbatim.clone()));
+    let known_plain: HashSet<PathBuf> = [plain_path.clone()].into_iter().collect();
+    assert_eq!(poo::scan::nearest_known(Path::new(r"\\?\C:\Users\Dev\proj\target"), &known_plain), Some(plain_path.clone()));
+    assert!(poo::scan::path_under(Path::new(r"c:\users\dev\proj\target\debug"), Path::new(r"\\?\C:\Users\Dev\proj")));
+    assert!(poo::scan::path_under(Path::new(r"\\?\C:\Users\Dev\proj\target"), Path::new(r"C:\Users\Dev\proj")));
+    let state = Path::new(r"C:\Users\Dev\AppData\Local\poo\state");
+    assert!(poo::scan::path_under(Path::new(r"\\?\C:\Users\Dev\AppData\Local\poo\state\index.json"), state));
+    assert!(!poo::scan::path_under(Path::new(r"C:\Users\Dev\AppData\Local\poo\stateful\index.json"), state));
+}
+
+#[test]
+fn watcher_reports_failed_roots_and_stops_cleanly() {
+    let tmp = TempDir::new("watch-partial");
+    let root = tmp.path.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let missing = tmp.path.join("missing");
+    let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+    let watcher = fsevents::Watch::start(&[root.clone(), missing.clone()], 0.5, tx);
+    assert_eq!(watcher.opened().len(), 1, "opened={:?} failed={:?}", watcher.opened(), watcher.failed());
+    assert!(watcher.opened().iter().any(|p| p == &root));
+    assert!(watcher.failed().iter().any(|p| p == &missing));
+    drop(rx);
+    let started = Instant::now();
+    watcher.stop();
+    assert!(started.elapsed() < Duration::from_secs(3), "watcher stop hung: {:?}", started.elapsed());
+
+    let (tx, _rx) = mpsc::channel::<Vec<PathBuf>>();
+    let watcher = fsevents::Watch::start(&[missing.clone()], 0.5, tx);
+    assert!(watcher.opened().is_empty());
+    assert!(watcher.failed().iter().any(|p| p == &missing));
+    let started = Instant::now();
+    watcher.stop();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!fsevents::watch(&[missing], 0.5, mpsc::channel::<Vec<PathBuf>>().0));
+}
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl EnvGuard {
+    fn set(vars: &[(&'static str, String)]) -> EnvGuard {
+        let mut saved = Vec::with_capacity(vars.len());
+        for (k, v) in vars {
+            saved.push((*k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+        EnvGuard { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in self.saved.drain(..) {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn incremental_scan_discovers_new_artifact_folder_from_journal_change() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sandbox = TempDir::new("inject");
+    for d in ["home", "appdata", "localappdata", "poo/config", "tmp", "root"] {
+        std::fs::create_dir_all(sandbox.path.join(d)).unwrap();
+    }
+    let root = std::fs::canonicalize(sandbox.path.join("root")).unwrap();
+    let _env = EnvGuard::set(&[
+        ("HOME", plain(&sandbox.path.join("home"))),
+        ("USERPROFILE", plain(&sandbox.path.join("home"))),
+        ("APPDATA", plain(&sandbox.path.join("appdata"))),
+        ("LOCALAPPDATA", plain(&sandbox.path.join("localappdata"))),
+        ("POO_HOME", plain(&sandbox.path.join("poo"))),
+        ("POO_CONFIG_DIR", plain(&sandbox.path.join("poo/config"))),
+        ("POO_STATE_DIR", plain(&sandbox.path.join("poo/state"))),
+        ("TMPDIR", plain(&sandbox.path.join("tmp"))),
+        ("POO_ISOLATED", "1".into()),
+    ]);
+    let base = poo::config::Config::default();
+    let base_cat = poo::catalog::load(&base);
+    let off: Vec<String> = base_cat
+        .rules
+        .iter()
+        .filter(|r| r.kind == RuleKind::Provider && !r.id.starts_with("git."))
+        .map(|r| format!("{:?}", r.id))
+        .collect();
+    let mut cfg = poo::config::Config::default();
+    cfg.roots = vec![root.to_string_lossy().into_owned()];
+    cfg.disabled_rules = off;
+    cfg.scan.min_item_bytes = 1;
+    let cat = poo::catalog::load(&cfg);
+
+    let proj = root.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"proj\"\n").unwrap();
+    let plain_root = PathBuf::from(plain(&root));
+    let proj2 = plain_root.join("proj2");
+    std::fs::create_dir_all(&proj2).unwrap();
+    std::fs::write(proj2.join("Cargo.toml"), "[package]\nname = \"proj2\"\n").unwrap();
+
+    let full = poo::scan::scan(&cfg, &cat, &poo::scan::ScanOptions { full: true, ..Default::default() });
+    assert!(
+        !full.items.iter().any(|i| i.path.to_lowercase().ends_with("proj\\target") || i.path.to_lowercase().ends_with("proj2\\target")),
+        "full scan must start without target items: {:?}",
+        full.items.iter().map(|i| &i.path).collect::<Vec<_>>()
+    );
+
+    std::fs::create_dir_all(proj.join("target/debug")).unwrap();
+    std::fs::write(proj.join("target/debug/a.bin"), vec![7u8; 64 * 1024]).unwrap();
+    std::fs::create_dir_all(proj2.join("target/debug")).unwrap();
+    std::fs::write(proj2.join("target/debug/b.bin"), vec![5u8; 64 * 1024]).unwrap();
+
+    let changes = poo::fsevents::Changes {
+        paths: vec![proj.join("target"), proj2.join("target")],
+        rescan_dirs: vec![],
+        lost: false,
+        cursor: None,
+    };
+    let inc = poo::scan::scan_incremental_with_changes(&cfg, &cat, &poo::scan::ScanOptions::default(), changes)
+        .expect("injected journal changes should take the incremental path");
+    let paths: Vec<&str> = inc.items.iter().map(|i| i.path.as_str()).collect();
+    assert!(
+        inc.items.iter().any(|i| i.rule == "rust.target" && i.path.to_lowercase().ends_with("proj\\target")),
+        "new artifact folder under a verbatim project root was missed: {:?}",
+        paths
+    );
+    assert!(
+        inc.items.iter().any(|i| i.rule == "rust.target" && i.path.to_lowercase().ends_with("proj2\\target")),
+        "new artifact folder under a plain project path was missed: {:?}",
+        paths
+    );
+    assert!(inc.items.iter().filter(|i| i.rule == "rust.target").all(|i| i.bytes > 0));
+}
+
+fn spawn_watch(sandbox: &Path) -> (Child, mpsc::Receiver<String>, mpsc::Receiver<String>, std::thread::JoinHandle<()>, std::thread::JoinHandle<()>) {
+    let home = plain(&sandbox.join("home"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_poo"));
+    c.args(["watch", "--json", "--debounce", "0.2", "--every", "30"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", plain(&sandbox.join("appdata")))
+        .env("LOCALAPPDATA", plain(&sandbox.join("localappdata")))
+        .env("POO_HOME", plain(&sandbox.join("poo")))
+        .env("POO_CONFIG_DIR", plain(&sandbox.join("poo/config")))
+        .env("POO_STATE_DIR", plain(&sandbox.join("poo/state")))
+        .env("TMP", plain(&sandbox.join("tmp")))
+        .env("TEMP", plain(&sandbox.join("tmp")))
+        .env("TMPDIR", plain(&sandbox.join("tmp")))
+        .env("POO_ISOLATED", "1")
+        .env("POO_NO_UPDATE_CHECK", "1")
+        .env("POO_NO_TELEMETRY", "1")
+        .env("NO_COLOR", "1")
+        .env("POO_AGENT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for k in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "POO_READ_ONLY"] {
+        c.env_remove(k);
+    }
+    let mut child = c.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let out_thread = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let (etx, erx) = mpsc::channel();
+    let err_thread = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = etx.send(line);
+        }
+    });
+    (child, rx, erx, out_thread, err_thread)
+}
+
+#[test]
+fn watch_under_home_reports_changes_and_reports_for_default_dev_root() {
+    let sandbox = TempDir::new("watch-home");
+    for d in ["home/dev/proj/target/debug", "appdata", "localappdata", "poo/config", "tmp"] {
+        std::fs::create_dir_all(sandbox.path.join(d)).unwrap();
+    }
+    let proj = sandbox.path.join("home/dev/proj");
+    std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"proj\"\n").unwrap();
+    std::fs::write(proj.join("target/debug/a.bin"), vec![1u8; 2_000_000]).unwrap();
+
+    let (mut child, rx, erx, out_thread, err_thread) = spawn_watch(&sandbox.path);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    let mut reports = 0usize;
+    let mut first_total: Option<u64> = None;
+    let mut changed_seen = false;
+    let mut written = false;
+    let mut success = false;
+    let mut warnings: Vec<String> = Vec::new();
+    while Instant::now() < deadline {
+        if ready && reports >= 1 && !written {
+            std::fs::write(proj.join("target/debug/b.bin"), vec![2u8; 2_000_000]).unwrap();
+            written = true;
+        }
+        let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
+        match rx.recv_timeout(wait) {
+            Ok(line) => {
+                let v: serde_json::Value = match serde_json::from_str(&line) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                match v["event"].as_str() {
+                    Some("ready") => {
+                        ready = true;
+                        let watching: Vec<String> = v["watching"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                        assert!(!watching.is_empty(), "watch ready with no watched folders: {}", line);
+                    }
+                    Some("report") => {
+                        reports += 1;
+                        if reports == 1 {
+                            first_total = v["total_bytes"].as_u64();
+                        } else if written && changed_seen {
+                            let total = v["total_bytes"].as_u64().unwrap_or(0);
+                            if first_total.map_or(true, |f| total > f) {
+                                success = true;
+                                break;
+                            }
+                        }
+                    }
+                    Some("changed") => {
+                        if written {
+                            changed_seen = true;
+                        }
+                    }
+                    Some("warn") | Some("error") => {
+                        warnings.push(line.clone());
+                    }
+                    _ => {}
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut stderr = String::new();
+    while let Ok(l) = erx.recv_timeout(Duration::from_millis(500)) {
+        stderr.push_str(&l);
+        stderr.push('\n');
+    }
+    let _ = out_thread.join();
+    let _ = err_thread.join();
+    if !success {
+        let mut tail = String::new();
+        while let Ok(l) = rx.recv_timeout(Duration::from_millis(100)) {
+            tail.push_str(&l);
+            tail.push('\n');
+        }
+        panic!(
+            "watch under home did not report change/report after write (ready={}, reports={}, changed={}, written={}); warnings={:?}; stdout_tail={}; stderr={}",
+            ready, reports, changed_seen, written, warnings, tail, stderr
+        );
+    }
 }

@@ -80,9 +80,13 @@ The same floor as macOS, written for Windows paths and never weakenable from con
   in-place erase when a move into poo's graveyard is provably impossible because it is on
   another volume.
 - Worktree removal and contents-only items stage their data first, with the same recovery
-  and `poo gc` background reaper as macOS. `--trash` uses the real Recycle Bin
-  (`IFileOperation` with `FOFX_RECYCLEONDELETE`); on a volume without a working Recycle Bin
-  the operation fails and the item stays where it is.
+  and `poo gc` background reaper as macOS. `--trash` uses `IFileOperation` with recycle-only
+  semantics (`FOF_ALLOWUNDO` without `FOFX_RECYCLEONDELETE`; a progress sink aborts unless
+  the shell marks the item for recycling and verifies a recycled item was created). Before
+  it runs, poo checks that the volume's Recycle Bin exists, is not disabled and can hold the
+  item. Subst drives, UNC/device paths, reparse points, cloud placeholders and paths longer
+  than 259 characters are refused; whenever recycling is not guaranteed the command fails
+  with the item left in place.
 - File identity, sizes and free space come from NTFS/Windows APIs. Long paths (over 260
   characters) are handled through extended-length paths internally.
 
@@ -107,17 +111,23 @@ and `%SYSTEMROOT%`; an unresolved token never matches.
 
 - **Schedules:** per-user Task Scheduler task `\poo\poo-scheduler` runs `poo schedule tick`
   every 15 minutes while you are logged on. It needs no administrator rights and stores no
-  password. Because Task Scheduler cannot carry another profile's environment, scheduling is
-  refused when `POO_HOME`, `POO_CONFIG_DIR` or `POO_STATE_DIR` is set. `poo schedule install`,
-  `uninstall` and `remove` manage it; `POO_NO_SCHEDULER=1` stops automatic changes. The
+  password. Task Scheduler cannot carry another profile's environment, so scheduling is
+  refused when `POO_HOME`, `POO_CONFIG_DIR` or `POO_STATE_DIR` is set, or when any profile
+  selector (`APPDATA`, `LOCALAPPDATA`, `USERPROFILE`, `HOMEDRIVE`/`HOMEPATH` or an effective
+  `HOME`) differs from the real Windows profile. The task description and marker carry a
+  hash of the effective profile and executable; a foreign task, a moved executable or a
+  mismatched action is refused instead of overwritten. `poo schedule install`, `uninstall`
+  and `poo schedule remove` manage it; `POO_NO_SCHEDULER=1` stops automatic changes. The
   low-disk guard works with the same presets as macOS. Notifications are a Windows balloon;
   if Windows hides them, the line goes to `%LOCALAPPDATA%\poo\state\scheduler.log`.
 - **Hooks and agents:** `poo integration install all` discovers Claude Code, Codex,
   Antigravity, Cursor, OpenCode, Gemini CLI, Windsurf, Claude Desktop and a shared
   `.agents\skills` folder using their Windows config locations, writes the skill (with
   Windows wording) and registers the MCP server by full executable path. `poo hooks install`
-  writes the same opt-in hooks; hook commands quote the executable path, and `.cmd`/`.bat`
-  shims are run safely without a free-form shell.
+  writes the same opt-in hooks; on Windows a hook invokes the executable through Windows
+  PowerShell (`-NoProfile -Command "& '...'"`) so paths with spaces and apostrophes work in
+  cmd, PowerShell and Git Bash. `.cmd`/`.bat` tool shims are run safely without a free-form
+  shell, and command-line tools are resolved from `PATH` only, never from the current folder.
 - **File watching:** `poo watch` uses `ReadDirectoryChangesW` on Windows. Incremental
   rescans use the NTFS USN change journal when it is readable without elevation; otherwise
   they fall back to a full scan with the reason recorded by tracing. Nothing requires

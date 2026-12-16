@@ -32,8 +32,20 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
     let (roots, _, _) = scan::scan_roots(&ctx.cfg, &ctx.cat);
     let watched = scan::watch_roots(&roots);
     let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
-    let w = watched.clone();
-    std::thread::spawn(move || crate::fsevents::watch(&w, 0.5, tx));
+    #[cfg(windows)]
+    let (watching, watch_failed, _watcher) = {
+        let w = watched.clone();
+        let watcher = crate::fsevents::Watch::start(&w, 0.5, tx);
+        let watching = watcher.opened().to_vec();
+        let failed = watcher.failed().to_vec();
+        (watching, failed, Some(watcher))
+    };
+    #[cfg(not(windows))]
+    let (watching, watch_failed, _watcher): (Vec<PathBuf>, Vec<PathBuf>, Option<()>) = {
+        let w = watched.clone();
+        std::thread::spawn(move || crate::fsevents::watch(&w, 0.5, tx));
+        (watched.clone(), vec![], None)
+    };
     let parent = crate::platform::parent_pid();
     // Started with a pipe on stdin (the app): leave when it closes, even if the app crashed.
     if crate::platform::stdin_is_pipe() {
@@ -46,8 +58,22 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
     let config_file = crate::config::config_dir().join("config.toml");
     let mut config_mtime = crate::fsutil::mtime(&config_file);
 
-    emit(o.json, json!({"event": "ready", "roots": roots, "watching": watched}), &format!("watching {} folders for changes (Ctrl-C to stop)", watched.len()));
+    emit(o.json, json!({"event": "ready", "roots": roots, "watching": watching}), &format!("watching {} folders for changes (Ctrl-C to stop)", watching.len()));
+    if !watch_failed.is_empty() {
+        let names: Vec<String> = watch_failed.iter().map(|p| p.display().to_string()).collect();
+        let msg = format!("could not watch {} folder(s): {}", watch_failed.len(), names.join(", "));
+        emit(o.json, json!({"event": "warn", "message": msg}), &msg);
+    }
+    let stream_dead_init = watching.is_empty();
+    if stream_dead_init {
+        emit(
+            o.json,
+            json!({"event": "warn", "message": "file watching unavailable; falling back to periodic scans"}),
+            "file watching unavailable; falling back to periodic scans",
+        );
+    }
     let mut known = update(ctx, o, 0);
+    let mut known_lookup = scan::known_keys(&known);
 
     let mut last_update = Instant::now();
     let mut first_dev: Option<Instant> = None;
@@ -55,7 +81,7 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
     let mut other = false;
     let mut changed = 0usize;
     let mut held_since: Option<Instant> = None;
-    let mut stream_dead = false;
+    let mut stream_dead = stream_dead_init;
     loop {
         // Started by the app: leave with it.
         if crate::platform::parent_exited(parent) {
@@ -88,15 +114,17 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
         };
         if let Some(batch) = batch {
             for p in batch {
-                if p.starts_with(&state) || scan::path_forms(&p).iter().any(|f| f.starts_with(&state)) {
+                if scan::path_under(&p, &state) {
                     continue;
                 }
-                let root_marker = watched.iter().any(|w| p == *w);
-                if root_marker || scan::path_forms(&p).iter().any(|f| roots.iter().any(|r| f.starts_with(r))) {
+                let root_marker = scan::path_forms(&p)
+                    .iter()
+                    .any(|f| watching.iter().any(|w| scan::path_key(w) == scan::path_key(f)));
+                if root_marker || roots.iter().any(|r| scan::path_under(&p, r)) {
                     first_dev.get_or_insert_with(Instant::now);
                     last_dev = Instant::now();
                     changed += 1;
-                } else if scan::nearest_known(&p, &known).is_some() {
+                } else if scan::nearest_known_in(&p, &known_lookup).is_some() {
                     other = true;
                     changed += 1;
                 }
@@ -121,6 +149,7 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
                 emit(o.json, json!({"event": "changed", "paths": changed}), &format!("{} folders changed", changed));
             }
             known = update(ctx, o, changed);
+            known_lookup = scan::known_keys(&known);
             last_update = Instant::now();
             first_dev = None;
             other = false;

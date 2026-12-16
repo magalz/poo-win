@@ -54,7 +54,7 @@ pub struct FoundProject {
 
 struct ProjCtx {
     path: PathBuf,
-    ignored: HashSet<PathBuf>,
+    ignored: HashSet<String>,
 }
 
 struct Walker<'a> {
@@ -62,7 +62,7 @@ struct Walker<'a> {
     rules: Vec<&'a Rule>,
     ignored_rule: Option<&'a Rule>,
     ctx: &'a SizeCtx,
-    exclude: HashSet<PathBuf>,
+    exclude: HashSet<String>,
     exclude_globs: globset::GlobSet,
     max_depth: usize,
     items: Mutex<Vec<Raw>>,
@@ -72,7 +72,7 @@ struct Walker<'a> {
     dirs: AtomicUsize,
     current: &'a Mutex<String>,
     /// Projects already in the index (incremental scans).
-    known_projects: HashSet<PathBuf>,
+    known_projects: HashSet<String>,
 }
 
 const DATA_NAMES: &[&str] = &[
@@ -82,7 +82,7 @@ const DATA_NAMES: &[&str] = &[
 
 impl<'a> Walker<'a> {
     fn excluded(&self, p: &Path) -> bool {
-        self.exclude.contains(p) || self.exclude_globs.is_match(p)
+        self.exclude.contains(&path_key(p)) || self.exclude_globs.is_match(p)
     }
 
     fn discover_project(&self, dir: &Path, entries: &[Entry], names: &[String]) -> Option<Arc<ProjCtx>> {
@@ -138,7 +138,7 @@ impl<'a> Walker<'a> {
             }
         }
         let ignored = if self.ignored_rule.is_some() && proj.kind != "orphan" {
-            git::ignored_dirs(dir).into_iter().collect()
+            git::ignored_dirs(dir).into_iter().map(|p| path_key(&p)).collect()
         } else {
             HashSet::new()
         };
@@ -148,7 +148,7 @@ impl<'a> Walker<'a> {
 
     fn label(&self, path: &Path, proj: &Option<Arc<ProjCtx>>) -> String {
         if let Some(p) = proj {
-            if let Ok(rel) = path.strip_prefix(&p.path) {
+            if let Some(rel) = relative_below(path, &p.path) {
                 let pname = p.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 return format!("{}/{}", pname, rel.display());
             }
@@ -211,7 +211,7 @@ impl<'a> Walker<'a> {
             let child = read_entries_lite(&e.path);
             let child_names = names(&child);
             let nested_repo = child_names.iter().any(|n| n == ".git");
-            let is_ignored = proj.as_ref().map_or(false, |p| p.ignored.contains(&e.path));
+            let is_ignored = proj.as_ref().map_or(false, |p| p.ignored.contains(&path_key(&e.path)));
             let matched = if nested_repo {
                 None
             } else {
@@ -220,19 +220,7 @@ impl<'a> Walker<'a> {
                 })
             };
             if let Some(rule) = matched {
-                // Sizing needs private sizes, which the structural read skipped.
-                let (mut s, children) = self.ctx.size_entries(&read_entries(&e.path), dev, &HashSet::new());
-                s.bytes += e.alloc;
-                s.frees += e.alloc;
-                self.items.lock().unwrap().push(Raw {
-                    path: e.path.clone(),
-                    name: self.label(&e.path, &proj),
-                    rule: rule.id.clone(),
-                    sized: Some((s, children)),
-                    project: proj.as_ref().map(|p| p.path.clone()),
-                    origin: "walk".into(),
-                    ..Default::default()
-                });
+                self.push_artifact(rule, &e.path, e.alloc, dev, &proj);
                 continue;
             }
             if depth < self.max_depth {
@@ -290,42 +278,57 @@ impl<'a> Walker<'a> {
         (own, newest)
     }
 
+    fn push_artifact(&self, rule: &Rule, path: &Path, alloc: u64, dev: u64, proj: &Option<Arc<ProjCtx>>) {
+        let (mut s, children) = self.ctx.size_entries(&read_entries(path), dev, &HashSet::new());
+        s.bytes += alloc;
+        s.frees += alloc;
+        self.items.lock().unwrap().push(Raw {
+            path: path.to_path_buf(),
+            name: self.label(path, proj),
+            rule: rule.id.clone(),
+            sized: Some((s, children)),
+            project: proj.as_ref().map(|p| p.path.clone()),
+            origin: "walk".into(),
+            ..Default::default()
+        });
+    }
+
     /// Incremental: look at one changed folder for new build folders or new checkouts,
     /// without descending into unchanged subtrees.
-    fn visit_shallow(&self, dir: &Path, known: &HashSet<PathBuf>, proj: Option<Arc<ProjCtx>>) {
+    fn visit_shallow(&self, dir: &Path, known: &HashSet<String>, proj: Option<Arc<ProjCtx>>) {
         let Some(dev) = crate::fsutil::dev_of(dir) else { return };
         let entries = read_entries_lite(dir);
         let entry_names = names(&entries);
-        if entry_names.iter().any(|n| n == ".git") && !self.known_projects.contains(dir) {
+        if entry_names.iter().any(|n| n == ".git") && !self.known_projects.contains(&path_key(dir)) {
             self.visit(dir, &entries, 0, None, dev);
             return;
         }
+        let dir_name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let parent_entries = dir.parent().map(read_entries_lite).unwrap_or_default();
+        let parent_names = names(&parent_entries);
+        if dir_name != ".git" && !self.excluded(dir) && !known.contains(&path_key(dir)) {
+            let is_ignored = proj.as_ref().map_or(false, |p| p.ignored.contains(&path_key(dir)));
+            if let Some(rule) = self.rules.iter().find(|r| (!r.ignored || is_ignored) && r.matches_artifact(&dir_name, dir, &parent_names, &entry_names)) {
+                let alloc = parent_entries.iter().find(|e| e.name == dir_name && e.is_dir).map_or(0, |e| e.alloc);
+                self.push_artifact(rule, dir, alloc, dev, &proj);
+                return;
+            }
+        }
         for e in &entries {
-            if !e.is_dir || e.is_symlink || e.dev != dev || e.name == ".git" || self.excluded(&e.path) || known.contains(&e.path) {
+            if !e.is_dir || e.is_symlink || e.dev != dev || e.name == ".git" || self.excluded(&e.path) || known.contains(&path_key(&e.path)) {
                 continue;
             }
             let child = read_entries_lite(&e.path);
             let child_names = names(&child);
             if child_names.iter().any(|n| n == ".git") {
-                if !self.known_projects.contains(&e.path) {
+                if !self.known_projects.contains(&path_key(&e.path)) {
                     self.visit(&e.path, &child, 0, None, dev);
                 }
                 continue;
             }
-            let is_ignored = proj.as_ref().map_or(false, |p| p.ignored.contains(&e.path));
+            let is_ignored = proj.as_ref().map_or(false, |p| p.ignored.contains(&path_key(&e.path)));
             if let Some(rule) = self.rules.iter().find(|r| (!r.ignored || is_ignored) && r.matches_artifact(&e.name, &e.path, &entry_names, &child_names)) {
-                let (mut s, children) = self.ctx.size_entries(&read_entries(&e.path), dev, &HashSet::new());
-                s.bytes += e.alloc;
-                s.frees += e.alloc;
-                self.items.lock().unwrap().push(Raw {
-                    path: e.path.clone(),
-                    name: self.label(&e.path, &proj),
-                    rule: rule.id.clone(),
-                    sized: Some((s, children)),
-                    project: proj.as_ref().map(|p| p.path.clone()),
-                    origin: "walk".into(),
-                    ..Default::default()
-                });
+                self.push_artifact(rule, &e.path, e.alloc, dev, &proj);
             }
         }
     }
@@ -681,7 +684,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
             rules: cat.enabled_rules().filter(|r| r.kind == RuleKind::Artifact).collect(),
             ignored_rule: rule_with_provider(cat, "git-ignored").into_iter().next(),
             ctx: &ctx,
-            exclude,
+            exclude: exclude.into_iter().map(|p| path_key(&p)).collect(),
             exclude_globs: gb.build().unwrap_or_else(|_| globset::GlobSet::empty()),
             max_depth: cfg.scan.max_depth,
             items: Mutex::new(vec![]),
@@ -2508,45 +2511,208 @@ pub fn scan_roots(cfg: &Config, cat: &Catalog) -> (Vec<PathBuf>, Vec<(PathBuf, S
 
 /// Folders the file-change journal is read for.
 pub fn watch_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut w = vec![home()];
+    #[cfg(windows)]
+    let home_dir = std::fs::canonicalize(home()).unwrap_or_else(|_| home());
+    #[cfg(not(windows))]
+    let home_dir = home();
+    let mut w = vec![home_dir.clone()];
     if let Ok(t) = std::env::var("TMPDIR") {
         if let Ok(c) = std::fs::canonicalize(t) {
             w.push(c);
         }
     }
     for r in roots {
-        if !r.starts_with(home()) {
+        #[cfg(windows)]
+        let under_home = path_under(r, &home_dir);
+        #[cfg(not(windows))]
+        let under_home = r.starts_with(home());
+        if !under_home {
             w.push(r.clone());
         }
     }
     w
 }
 
-/// FSEvents reports /private/var/...; poo may know the same folder as /var/...
-pub fn path_forms(p: &Path) -> Vec<PathBuf> {
-    let s = p.to_string_lossy();
-    let mut v = vec![p.to_path_buf()];
-    for (a, b) in [("/private/var/", "/var/"), ("/private/tmp/", "/tmp/")] {
-        if let Some(rest) = s.strip_prefix(a) {
-            v.push(PathBuf::from(format!("{}{}", b, rest)));
+/// Comparison key for a path. On Windows the verbatim prefix is dropped for local drives
+/// (`\\?\C:\...`), a verbatim UNC prefix becomes `\\server\share`, separators and trailing
+/// separators are normalized and case is folded. Elsewhere it is the path text without a
+/// trailing separator, so Unix stays case-sensitive.
+pub fn path_key(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let mut s = raw.replace('/', "\\");
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{}", rest);
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
         }
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        s.to_lowercase()
     }
-    v
+    #[cfg(not(windows))]
+    {
+        let mut s = raw.into_owned();
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
 }
 
-pub fn nearest_known(p: &Path, known: &HashSet<PathBuf>) -> Option<PathBuf> {
+/// Whether path key `p` is `root` or lies inside it.
+pub fn key_under(p: &str, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    if p == root {
+        return true;
+    }
+    let Some(rest) = p.strip_prefix(root) else { return false };
+    let root_sep = if cfg!(windows) { '\\' } else { '/' };
+    if root.ends_with(root_sep) {
+        return !rest.is_empty();
+    }
+    rest.starts_with(root_sep)
+}
+
+/// Whether `p` is `root` or inside it, comparing normally (Windows: verbatim prefix and
+/// case ignored).
+pub fn path_under(p: &Path, root: &Path) -> bool {
+    let root_key = path_key(root);
+    path_forms(p).iter().any(|f| key_under(&path_key(f), &root_key))
+}
+
+/// FSEvents reports /private/var/...; poo may know the same folder as /var/...
+/// On Windows, also returns the non-verbatim and verbatim forms of the same path.
+pub fn path_forms(p: &Path) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let raw = p.to_string_lossy();
+        let mut normal = raw.replace('/', "\\");
+        if let Some(rest) = normal.strip_prefix(r"\\?\UNC\") {
+            normal = format!(r"\\{}", rest);
+        } else if let Some(rest) = normal.strip_prefix(r"\\?\") {
+            normal = rest.to_string();
+        }
+        let mut v: Vec<PathBuf> = Vec::new();
+        let mut push = |q: PathBuf| {
+            if !v.contains(&q) {
+                v.push(q);
+            }
+        };
+        push(p.to_path_buf());
+        push(PathBuf::from(&normal));
+        let drive_or_unc = (normal.len() >= 2 && normal.as_bytes()[1] == b':' && normal.as_bytes()[0].is_ascii_alphabetic())
+            || normal.starts_with(r"\\");
+        if drive_or_unc {
+            let verbatim = if normal.starts_with(r"\\") {
+                format!(r"\\?\UNC\{}", normal.trim_start_matches(r"\\"))
+            } else {
+                format!(r"\\?\{}", normal)
+            };
+            push(PathBuf::from(verbatim));
+        }
+        v
+    }
+    #[cfg(not(windows))]
+    {
+        let s = p.to_string_lossy();
+        let mut v = vec![p.to_path_buf()];
+        for (a, b) in [("/private/var/", "/var/"), ("/private/tmp/", "/tmp/")] {
+            if let Some(rest) = s.strip_prefix(a) {
+                v.push(PathBuf::from(format!("{}{}", b, rest)));
+            }
+        }
+        v
+    }
+}
+
+/// `p` relative to `root` when inside it, comparing Windows paths case-insensitively and
+/// ignoring verbatim prefixes; the result keeps `root`'s style so paths compare with
+/// siblings read from disk.
+pub fn relative_below(p: &Path, root: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let normalize = |q: &Path| -> PathBuf {
+            let raw = q.to_string_lossy();
+            let mut s = raw.replace('/', "\\");
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                s = format!(r"\\{}", rest);
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                s = rest.to_string();
+            }
+            PathBuf::from(s)
+        };
+        let pn = normalize(p);
+        let rn = normalize(root);
+        let pc: Vec<Component> = pn.components().collect();
+        let rc: Vec<Component> = rn.components().collect();
+        if rc.is_empty() || rc.len() > pc.len() {
+            return None;
+        }
+        for (a, b) in pc.iter().zip(rc.iter()) {
+            if a.as_os_str().to_string_lossy().to_lowercase() != b.as_os_str().to_string_lossy().to_lowercase() {
+                return None;
+            }
+        }
+        let mut out = PathBuf::new();
+        for c in &pc[rc.len()..] {
+            out.push(c.as_os_str());
+        }
+        Some(out)
+    }
+    #[cfg(not(windows))]
+    {
+        for form in path_forms(p) {
+            if let Ok(rel) = form.strip_prefix(root) {
+                return Some(rel.to_path_buf());
+            }
+        }
+        None
+    }
+}
+
+/// Builds the key lookup used by [`nearest_known_in`].
+pub fn known_keys(known: &HashSet<PathBuf>) -> HashMap<String, PathBuf> {
+    known.iter().map(|k| (path_key(k), k.clone())).collect()
+}
+
+/// Nearest known item at or above `p`, matching by path key.
+pub fn nearest_known_in(p: &Path, known: &HashMap<String, PathBuf>) -> Option<PathBuf> {
     for form in path_forms(p) {
         for a in form.ancestors() {
-            if known.contains(a) {
-                return Some(a.to_path_buf());
+            if let Some(k) = known.get(&path_key(a)) {
+                return Some(k.clone());
             }
         }
     }
     None
 }
 
+pub fn nearest_known(p: &Path, known: &HashSet<PathBuf>) -> Option<PathBuf> {
+    nearest_known_in(p, &known_keys(known))
+}
+
+fn changed_outside_state(paths: Vec<PathBuf>, state: &Path) -> Vec<PathBuf> {
+    paths.into_iter().filter(|p| !path_under(p, state)).collect()
+}
+
 /// Rescans using the index and the FSEvents journal. None when a full scan is needed.
 pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Option<Report> {
+    scan_incremental_inner(cfg, cat, opts, None)
+}
+
+/// Internal seam for tests: replays a supplied journal change set instead of asking the OS.
+#[doc(hidden)]
+pub fn scan_incremental_with_changes(cfg: &Config, cat: &Catalog, opts: &ScanOptions, changes: crate::fsevents::Changes) -> Option<Report> {
+    scan_incremental_inner(cfg, cat, opts, Some(changes))
+}
+
+fn scan_incremental_inner(cfg: &Config, cat: &Catalog, opts: &ScanOptions, injected: Option<crate::fsevents::Changes>) -> Option<Report> {
     let started = Instant::now();
     if opts.roots.is_some() || opts.no_providers || opts.roots_only {
         return full_walk_because(&started, "partial scan (roots or providers chosen)".into());
@@ -2567,23 +2733,29 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         return full_walk_because(&started, format!("settings changed: {}", what));
     }
     trace(&started, "load");
-    let since_cursor = match idx.cursor.clone() {
-        Some(c) => c,
-        None => match crate::fsevents::legacy_cursor(idx.event_id) {
+    let since_cursor = if injected.is_some() {
+        crate::fsevents::Cursor::default()
+    } else {
+        match idx.cursor.clone() {
             Some(c) => c,
-            None => return full_walk_because(&started, "no file-change journal cursor".into()),
-        },
+            None => match crate::fsevents::legacy_cursor(idx.event_id) {
+                Some(c) => c,
+                None => return full_walk_because(&started, "no file-change journal cursor".into()),
+            },
+        }
     };
-    // The journal replay mostly waits on fseventsd: meanwhile, do the work that does not
-    // depend on what changed.
     let wroots = watch_roots(&roots);
-    let (changes, all_candidates, cheap_base, procs_list) = std::thread::scope(|s| {
-        let replay = s.spawn(|| crate::fsevents::changes_since_cursor(&wroots, &since_cursor, std::time::Duration::from_secs(20)));
-        let candidates = path_candidates(cat);
-        let cheap = cheap_providers_except_simulators(cat);
-        let procs_list = procs::list();
-        (replay.join().ok().flatten(), candidates, cheap, procs_list)
-    });
+    let (changes, all_candidates, cheap_base, procs_list) = if let Some(injected) = injected {
+        (Some(injected), path_candidates(cat), cheap_providers_except_simulators(cat), procs::list())
+    } else {
+        std::thread::scope(|s| {
+            let replay = s.spawn(|| crate::fsevents::changes_since_cursor(&wroots, &since_cursor, std::time::Duration::from_secs(20)));
+            let candidates = path_candidates(cat);
+            let cheap = cheap_providers_except_simulators(cat);
+            let procs_list = procs::list();
+            (replay.join().ok().flatten(), candidates, cheap, procs_list)
+        })
+    };
     let Some(changes) = changes else {
         return full_walk_because(&started, "file-change journal unavailable or did not answer in time".into());
     };
@@ -2594,8 +2766,8 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let new_id = new_cursor.as_ref().map_or(0, |c| c.event_id);
     trace(&started, "replay");
     let state = state_dir();
-    let changed: Vec<PathBuf> = changes.paths.into_iter().filter(|p| !p.starts_with(&state)).collect();
-    if let Some(d) = changes.rescan_dirs.iter().find(|d| roots.iter().any(|r| d.starts_with(r) || r.starts_with(d))) {
+    let changed: Vec<PathBuf> = changed_outside_state(changes.paths, &state);
+    if let Some(d) = changes.rescan_dirs.iter().find(|d| roots.iter().any(|r| path_under(d, r) || path_under(r, d))) {
         return full_walk_because(&started, format!("file-change journal asks to rescan {}", d.display()));
     }
     if let Some(cb) = &opts.on_progress {
@@ -2617,7 +2789,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let refresh_slow = now() - idx.slow_at > SLOW_TTL || gained_access;
     let sim_root = home().join("Library/Developer/CoreSimulator");
     let sim_rules: HashSet<String> = rule_with_provider(cat, "simulator-devices").iter().map(|r| r.id.clone()).collect();
-    let refresh_sims = !sim_rules.is_empty() && (refresh_slow || changed.iter().any(|c| c.starts_with(&sim_root)));
+    let refresh_sims = !sim_rules.is_empty() && (refresh_slow || changed.iter().any(|c| path_under(c, &sim_root)));
     let needs_simctl = refresh_sims || (refresh_slow && !rule_with_provider(cat, "simulator-runtimes").is_empty());
     // Homebrew's answer only changes with what is installed.
     let brew_sig = if refresh_slow { brew_signature() } else { String::new() };
@@ -2627,25 +2799,28 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let mut projects = idx.projects;
     // Gone items drop out. A removed folder shows up as a change in one of its ancestors,
     // so only items below a changed folder need a look.
-    let changed_set: HashSet<PathBuf> = changed.iter().flat_map(|c| path_forms(c)).collect();
+    let changed_set: HashSet<String> = changed.iter().flat_map(|c| path_forms(c)).map(|f| path_key(&f)).collect();
     let maybe_gone: Vec<bool> = raws
         .par_iter()
-        .map(|r| !r.is_virtual && r.path.ancestors().any(|a| changed_set.contains(a)) && std::fs::symlink_metadata(&r.path).is_err())
+        .map(|r| !r.is_virtual && r.path.ancestors().any(|a| changed_set.contains(&path_key(a))) && std::fs::symlink_metadata(&r.path).is_err())
         .collect();
     let mut gone_iter = maybe_gone.into_iter();
     raws.retain(|_| !gone_iter.next().unwrap_or(false));
     trace(&started, "retain gone");
     let known: HashSet<PathBuf> = raws.iter().filter(|r| !r.is_virtual).map(|r| r.path.clone()).collect();
+    let known_lookup: HashMap<String, PathBuf> = known_keys(&known);
+    let known_key_set: HashSet<String> = known_lookup.keys().cloned().collect();
     let project_paths: HashSet<PathBuf> = projects.iter().map(|p| p.path.clone()).collect();
+    let project_keys: HashSet<String> = project_paths.iter().map(|p| path_key(p)).collect();
 
     // Folders the journal could not itemize (outside dev roots): measure what is inside afresh.
     let rescan: Vec<PathBuf> = changes.rescan_dirs.iter().flat_map(|d| path_forms(d)).collect();
-    let fresh: HashSet<PathBuf> = known.iter().filter(|k| rescan.iter().any(|d| k.starts_with(d) || d.starts_with(k))).cloned().collect();
+    let fresh: HashSet<PathBuf> = known.iter().filter(|k| rescan.iter().any(|d| path_under(k, d) || path_under(d, k))).cloned().collect();
     // Changes inside an item make it dirty; others are structural.
     let mut dirty: HashSet<PathBuf> = fresh.clone();
     let mut outside: Vec<PathBuf> = vec![];
     for c in &changed {
-        match nearest_known(c, &known) {
+        match nearest_known_in(c, &known_lookup) {
             Some(k) => {
                 dirty.insert(k);
             }
@@ -2665,8 +2840,8 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     trace(&started, "dirty sets");
     let mut changed_in: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     for c in &changed {
-        if let Some(k) = nearest_known(c, &known) {
-            let form = path_forms(c).into_iter().find(|f| f.starts_with(&k)).unwrap_or_else(|| c.clone());
+        if let Some(k) = nearest_known_in(c, &known_lookup) {
+            let form = relative_below(c, &k).map(|rel| if rel.as_os_str().is_empty() { k.clone() } else { k.join(rel) }).unwrap_or_else(|| c.clone());
             changed_in.entry(k).or_default().push(form);
         }
     }
@@ -2708,7 +2883,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         rules: cat.enabled_rules().filter(|r| r.kind == RuleKind::Artifact).collect(),
         ignored_rule: rule_with_provider(cat, "git-ignored").into_iter().next(),
         ctx: &ctx,
-        exclude,
+        exclude: exclude.into_iter().map(|p| path_key(&p)).collect(),
         exclude_globs: gb.build().unwrap_or_else(|_| globset::GlobSet::empty()),
         max_depth: cfg.scan.max_depth,
         items: Mutex::new(vec![]),
@@ -2717,21 +2892,24 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         homes: homes.clone(),
         dirs: AtomicUsize::new(0),
         current: &current,
-        known_projects: project_paths.clone(),
+        known_projects: project_keys.clone(),
     };
     let mut proj_sorted: Vec<PathBuf> = project_paths.iter().cloned().collect();
     proj_sorted.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
     let mut ctx_cache: HashMap<PathBuf, Arc<ProjCtx>> = HashMap::new();
     let mut touched_projects: HashMap<PathBuf, (i64, bool)> = HashMap::new();
-    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
     for d in &outside {
-        let d = path_forms(d).into_iter().find(|f| roots.iter().any(|r| f.starts_with(r))).unwrap_or_else(|| d.clone());
-        if !roots.iter().any(|r| d.starts_with(r)) || !seen_dirs.insert(d.clone()) {
+        let d = roots
+            .iter()
+            .find_map(|r| relative_below(d, r).map(|rel| if rel.as_os_str().is_empty() { r.clone() } else { r.join(rel) }))
+            .unwrap_or_else(|| d.clone());
+        if !roots.iter().any(|r| path_under(&d, r)) || !seen_dirs.insert(path_key(&d)) {
             continue;
         }
-        let proj = proj_sorted.iter().find(|p| d.starts_with(p)).cloned();
+        let proj = proj_sorted.iter().find(|p| path_under(&d, p)).cloned();
         if let Some(p) = &proj {
-            let in_git = d.strip_prefix(p).map_or(false, |rel| rel.components().next().map_or(false, |c| c.as_os_str() == ".git"));
+            let in_git = relative_below(&d, p).map_or(false, |rel| rel.components().next().map_or(false, |c| c.as_os_str() == ".git"));
             // Edits count as activity, deletions do not: newest file here, not the folder's mtime.
             let newest_file = read_entries_lite(&d).iter().filter(|e| !e.is_dir && e.name != ".DS_Store").map(|e| e.mtime).max().unwrap_or(0);
             let e = touched_projects.entry(p.clone()).or_insert((0, false));
@@ -2748,25 +2926,27 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
             ctx_cache
                 .entry(p.clone())
                 .or_insert_with(|| {
-                    let ignored = if walker.ignored_rule.is_some() { git::ignored_dirs(&p).into_iter().collect() } else { HashSet::new() };
+                    let ignored = if walker.ignored_rule.is_some() { git::ignored_dirs(&p).into_iter().map(|p| path_key(&p)).collect() } else { HashSet::new() };
                     Arc::new(ProjCtx { path: p.clone(), ignored })
                 })
                 .clone()
         });
-        walker.visit_shallow(&d, &known, pctx);
+        walker.visit_shallow(&d, &known_key_set, pctx);
     }
     let new_raws = walker.items.into_inner().unwrap();
     let new_projects = walker.projects.into_inner().unwrap();
     // Several changed folders can lead to the same new checkout: keep the first sighting.
-    let mut added: HashSet<PathBuf> = HashSet::new();
+    let mut added: HashSet<String> = HashSet::new();
     for r in new_raws {
-        if !known.contains(&r.path) && added.insert(r.path.clone()) {
+        let key = path_key(&r.path);
+        if !known_key_set.contains(&key) && added.insert(key) {
             raws.push(r);
         }
     }
-    let mut added: HashSet<PathBuf> = HashSet::new();
+    let mut added: HashSet<String> = HashSet::new();
     for p in new_projects {
-        if !project_paths.contains(&p.path) && added.insert(p.path.clone()) {
+        let key = path_key(&p.path);
+        if !project_keys.contains(&key) && added.insert(key) {
             projects.push(p);
         }
     }
@@ -3127,5 +3307,56 @@ mod tool_keeps_tests {
         tool_keeps(&kept(t), 50_000_000, t, &mut tier, &mut reasons, &mut risks);
         assert_eq!(tier, Tier::Review);
         assert!(risks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod journal_path_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn path_forms_and_keys_normalize_windows_paths() {
+        let verbatim = PathBuf::from(r"\\?\C:\Users\Dev\proj");
+        let plain = PathBuf::from(r"C:\Users\Dev\proj");
+        assert!(path_forms(&verbatim).contains(&plain));
+        assert!(path_forms(&plain).contains(&verbatim));
+        assert!(path_forms(&PathBuf::from(r"\\?\UNC\server\share\dir")).contains(&PathBuf::from(r"\\server\share\dir")));
+        assert_eq!(path_key(Path::new(r"\\?\C:\Users\Dev\")), path_key(Path::new(r"c:/users/dev")));
+        assert_eq!(path_key(Path::new(r"\\?\UNC\server\share\Dir\")), path_key(Path::new(r"\\SERVER\share\dir")));
+        assert!(path_under(Path::new(r"c:\users\dev\proj\target"), Path::new(r"\\?\C:\Users\Dev\proj")));
+        assert!(!path_under(Path::new(r"C:\Users\Dev\proj2"), Path::new(r"C:\Users\Dev\proj")));
+        assert!(path_under(Path::new(r"C:\Users\Dev\proj"), Path::new(r"\\?\C:\Users\Dev\proj")));
+        let known: HashSet<PathBuf> = [verbatim.clone()].into_iter().collect();
+        assert_eq!(nearest_known(Path::new(r"c:\users\dev\PROJ\target\debug\x"), &known), Some(verbatim.clone()));
+        let known_plain: HashSet<PathBuf> = [plain.clone()].into_iter().collect();
+        assert_eq!(nearest_known(Path::new(r"\\?\C:\Users\Dev\proj\target"), &known_plain), Some(plain.clone()));
+        let state = PathBuf::from(r"C:\Users\Dev\AppData\Local\poo\state");
+        assert!(path_under(Path::new(r"\\?\C:\Users\Dev\AppData\Local\poo\state\index.json"), &state));
+        assert!(!path_under(Path::new(r"C:\Users\Dev\AppData\Local\poo\stateful\index.json"), &state));
+        let rel = relative_below(Path::new(r"c:\users\dev\proj\target\debug\x"), Path::new(r"\\?\C:\Users\Dev\proj")).unwrap();
+        assert_eq!(rel, PathBuf::from(r"target\debug\x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn state_filter_handles_verbatim_paths() {
+        let state = PathBuf::from(r"C:\Users\Dev\AppData\Local\poo\state");
+        let paths = vec![
+            PathBuf::from(r"\\?\C:\Users\Dev\AppData\Local\poo\state\index.json"),
+            PathBuf::from(r"\\?\C:\Users\Dev\AppData\Local\poo\state"),
+            PathBuf::from(r"C:\Users\Dev\dev\proj\target\debug"),
+        ];
+        assert_eq!(changed_outside_state(paths, &state), vec![PathBuf::from(r"C:\Users\Dev\dev\proj\target\debug")]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn path_forms_and_keys_keep_unix_behaviour() {
+        let known: HashSet<PathBuf> = [PathBuf::from("/private/var/x")].into_iter().collect();
+        assert_eq!(nearest_known(Path::new("/var/x/a"), &known), Some(PathBuf::from("/private/var/x")));
+        assert!(!path_under(Path::new("/private/var/x/a"), Path::new("/private/var/x2")));
+        assert_eq!(path_key(Path::new("/private/var/x/")), "/private/var/x");
+        assert!(relative_below(Path::new("/private/var/x/a"), Path::new("/private/var/x")).is_some());
     }
 }

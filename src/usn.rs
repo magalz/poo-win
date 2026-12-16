@@ -3,6 +3,8 @@
 //! volume is not NTFS, callers fall back to a full walk.
 
 use crate::fsevents::VolumeCursor;
+use std::ffi::OsString;
+use std::path::Path;
 
 pub const USN_REASON_DATA_OVERWRITE: u32 = 0x0000_0001;
 pub const USN_REASON_DATA_EXTEND: u32 = 0x0000_0002;
@@ -52,7 +54,7 @@ pub struct UsnRecord {
     pub source_info: u32,
     pub security_id: u32,
     pub attributes: u32,
-    pub name: String,
+    pub name: OsString,
     pub record_len: usize,
 }
 
@@ -68,6 +70,7 @@ pub enum ParseError {
     MalformedLength,
     MalformedRecord,
     UnsupportedVersion(u16),
+    InvalidName,
 }
 
 impl std::fmt::Display for ParseError {
@@ -77,6 +80,7 @@ impl std::fmt::Display for ParseError {
             ParseError::MalformedLength => write!(f, "malformed USN record length"),
             ParseError::MalformedRecord => write!(f, "malformed USN record"),
             ParseError::UnsupportedVersion(v) => write!(f, "unsupported USN record version {}", v),
+            ParseError::InvalidName => write!(f, "invalid USN record name"),
         }
     }
 }
@@ -106,6 +110,50 @@ fn i64_at(buf: &[u8], off: usize) -> Option<i64> {
 fn file_id_128(buf: &[u8], off: usize) -> Option<FileId> {
     let bytes: [u8; 16] = buf.get(off..off + 16)?.try_into().ok()?;
     Some(FileId::Id128(bytes))
+}
+
+fn validate_name(units: &[u16]) -> Result<(), ParseError> {
+    let dot = b'.' as u16;
+    let slash = b'/' as u16;
+    let backslash = b'\\' as u16;
+    if units.is_empty() || units == [dot] || units == [dot, dot] {
+        return Err(ParseError::InvalidName);
+    }
+    if units[0] == slash || units[0] == backslash {
+        return Err(ParseError::InvalidName);
+    }
+    if units.iter().any(|&u| u == 0 || u == slash || u == backslash) {
+        return Err(ParseError::InvalidName);
+    }
+    if units.len() >= 2 && units[1] == b':' as u16 && units[0] < 128 && (units[0] as u8 as char).is_ascii_alphabetic() {
+        return Err(ParseError::InvalidName);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn decode_name(units: &[u16]) -> Result<OsString, ParseError> {
+    use std::os::windows::ffi::OsStringExt;
+    validate_name(units)?;
+    Ok(OsString::from_wide(units))
+}
+
+#[cfg(not(windows))]
+fn decode_name(units: &[u16]) -> Result<OsString, ParseError> {
+    validate_name(units)?;
+    String::from_utf16(units).map(OsString::from).map_err(|_| ParseError::InvalidName)
+}
+
+fn lexical_key(path: &Path) -> Option<String> {
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    Some(crate::scan::path_key(path))
+}
+
+fn under_root_keys(path: &Path, roots: &[String]) -> bool {
+    let Some(p) = lexical_key(path) else { return false };
+    roots.iter().any(|r| crate::scan::key_under(&p, r))
 }
 
 /// Parses the output of `FSCTL_READ_USN_JOURNAL`: an 8-byte next-USN header
@@ -192,7 +240,7 @@ pub fn parse_usn_records(buf: &[u8]) -> Result<Vec<UsnRecord>, ParseError> {
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        let name = String::from_utf16_lossy(&units);
+        let name = decode_name(&units)?;
         out.push(UsnRecord {
             major,
             minor,
@@ -309,42 +357,69 @@ mod win {
         std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn drive_key(s: &str) -> Option<String> {
-        let b = s.as_bytes();
-        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-            return Some(format!("{}:", (b[0] as char).to_ascii_uppercase()));
+    fn mount_root_key(mount: &str) -> Option<String> {
+        let b = mount.as_bytes();
+        if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+            Some(format!("{}:", (b[0] as char).to_ascii_uppercase()))
+        } else {
+            None
         }
-        None
+    }
+
+    fn guid_key(name: &str) -> Option<String> {
+        let s = name.trim_end_matches('\0').trim_end_matches('\\');
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    }
+
+    fn volume_open_path(key: &str) -> String {
+        let b = key.as_bytes();
+        if b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            format!(r"\\.\{}", key)
+        } else if key.starts_with(r"\\?\") {
+            if key.ends_with('\\') {
+                key.to_string()
+            } else {
+                format!("{}\\", key)
+            }
+        } else {
+            key.to_string()
+        }
     }
 
     fn mount_volume_key(path: &Path) -> Option<String> {
         let w = wide(&path.to_string_lossy());
         let mut buf = vec![0u16; 1024];
-        let n = unsafe { GetVolumePathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-        if n == 0 {
+        let ok = unsafe { GetVolumePathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if ok == 0 {
             return None;
         }
-        let mount = OsString::from_wide(&buf[..n as usize]).to_string_lossy().to_string();
-        if let Some(key) = drive_key(&mount) {
-            if mount.len() <= 3 {
-                return Some(key);
-            }
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        let mut mount = OsString::from_wide(&buf[..end]).to_string_lossy().to_string();
+        if let Some(rest) = mount.strip_prefix(r"\\?\UNC\") {
+            mount = format!(r"\\{}", rest);
+        } else if let Some(rest) = mount.strip_prefix(r"\\?\") {
+            mount = rest.to_string();
         }
-        let wm = wide(&mount);
+        if let Some(key) = mount_root_key(&mount) {
+            return Some(key);
+        }
+        let mut mp = mount;
+        if !mp.ends_with('\\') && !mp.ends_with('/') {
+            mp.push('\\');
+        }
+        let wm = wide(&mp);
         let mut name = vec![0u16; 1024];
         let ok = unsafe { GetVolumeNameForVolumeMountPointW(wm.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
         if ok == 0 {
-            return drive_key(&mount);
+            return None;
         }
-        let mut guid = OsString::from_wide(&name[..]).to_string_lossy().to_string();
-        while guid.ends_with('\0') || guid.ends_with('\\') {
-            guid.pop();
-        }
-        if guid.is_empty() {
-            None
-        } else {
-            Some(guid)
-        }
+        let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+        let guid = OsString::from_wide(&name[..end]).to_string_lossy().to_string();
+        guid_key(&guid)
     }
 
     fn volume_key_for_root(root: &Path) -> Option<String> {
@@ -356,11 +431,11 @@ mod win {
         if let Some(key) = mount_volume_key(root) {
             return Some(key);
         }
-        drive_key(stripped)
+        mount_volume_key(Path::new(stripped))
     }
 
     fn open_volume(key: &str) -> Option<Volume> {
-        let open = if key.len() == 2 && key.ends_with(':') { format!(r"\\.\{}", key) } else { key.to_string() };
+        let open = volume_open_path(key);
         let w = wide(&open);
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         let access = [GENERIC_READ, FILE_READ_DATA | FILE_READ_ATTRIBUTES];
@@ -394,36 +469,12 @@ mod win {
         Some(JournalInfo { journal_id: data.UsnJournalID, first_usn: data.FirstUsn, next_usn: data.NextUsn })
     }
 
-    fn comparable(path: &Path) -> String {
-        let s = path.to_string_lossy().replace('/', "\\").to_lowercase();
-        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
-        if stripped.ends_with('\\') && stripped.len() > 3 {
-            stripped.trim_end_matches('\\').to_string()
-        } else {
-            stripped
-        }
-    }
-
-    fn under_roots(path: &Path, roots: &[String]) -> bool {
-        let p = comparable(path);
-        roots.iter().any(|r| {
-            if p == *r {
-                return true;
-            }
-            if r.ends_with('\\') {
-                p.starts_with(r.as_str())
-            } else {
-                p.starts_with(r.as_str()) && p.as_bytes().get(r.len()) == Some(&b'\\')
-            }
-        })
-    }
-
     fn group_roots(roots: &[PathBuf]) -> Option<Vec<(String, Vec<PathBuf>, Vec<String>)>> {
         let mut groups: Vec<(String, Vec<PathBuf>, Vec<String>)> = Vec::new();
         for root in roots {
             let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
             let key = volume_key_for_root(&canonical).or_else(|| volume_key_for_root(root))?;
-            let comp = comparable(&canonical);
+            let comp = lexical_key(&canonical)?;
             if let Some(g) = groups.iter_mut().find(|g| g.0 == key) {
                 g.1.push(canonical);
                 g.2.push(comp);
@@ -507,6 +558,9 @@ mod win {
         fn path_for(&mut self, rec: &UsnRecord) -> Option<PathBuf> {
             let mut p = self.parent_path(&rec.parent_id)?;
             p.push(&rec.name);
+            if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return None;
+            }
             Some(p)
         }
     }
@@ -585,7 +639,7 @@ mod win {
                 let Some(path) = resolver.path_for(rec) else {
                     return ReadOutcome::Lost;
                 };
-                if under_roots(&path, roots) {
+                if under_root_keys(&path, roots) {
                     paths.push(path);
                     if paths.len() > MAX_CHANGED_PATHS {
                         return ReadOutcome::Timeout;
@@ -640,6 +694,40 @@ mod win {
             cursor: Some(Cursor { event_id: 0, volumes: new_volumes }),
         })
     }
+
+    #[cfg(test)]
+    mod win_tests {
+        use super::*;
+
+        #[test]
+        fn volume_key_conversion() {
+            assert_eq!(mount_root_key(r"C:\"), Some("C:".into()));
+            assert_eq!(mount_root_key(r"d:\"), Some("D:".into()));
+            assert_eq!(mount_root_key(r"C:/"), Some("C:".into()));
+            assert_eq!(mount_root_key(r"C:\mnt\"), None);
+            assert_eq!(mount_root_key(r"C:\mnt"), None);
+            assert_eq!(mount_root_key(r"\\server\share\"), None);
+            let guid = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}";
+            assert_eq!(guid_key(&format!("{}\\", guid)), Some(guid.to_string()));
+            assert_eq!(guid_key(&format!("{}\0\0", guid)), Some(guid.to_string()));
+            assert_eq!(guid_key(r"\\?\Volume{x}\"), Some(r"\\?\Volume{x}".into()));
+            assert_eq!(guid_key(""), None);
+        }
+
+        #[test]
+        fn volume_open_path_shapes() {
+            assert_eq!(volume_open_path("C:"), r"\\.\C:");
+            let guid = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}";
+            assert_eq!(volume_open_path(guid), format!("{}\\", guid));
+            assert_eq!(volume_open_path(&format!("{}\\", guid)), format!("{}\\", guid));
+        }
+
+        #[test]
+        fn mount_path_for_drive_root() {
+            assert_eq!(mount_volume_key(Path::new(r"C:\")), Some("C:".into()));
+            assert_eq!(volume_key_for_root(Path::new(r"\\?\C:\")), Some("C:".into()));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -650,8 +738,7 @@ mod tests {
     use super::*;
     use crate::fsevents::Cursor;
 
-    fn v2_record(file_id: u64, parent_id: u64, usn: i64, reason: u32, name: &str) -> Vec<u8> {
-        let units: Vec<u16> = name.encode_utf16().collect();
+    fn v2_record_units(file_id: u64, parent_id: u64, usn: i64, reason: u32, units: &[u16]) -> Vec<u8> {
         let name_len = units.len() * 2;
         let raw = V2_HEADER_LEN + name_len;
         let len = (raw + 7) & !7;
@@ -673,6 +760,11 @@ mod tests {
             b[60 + 2 * i..62 + 2 * i].copy_from_slice(&u.to_le_bytes());
         }
         b
+    }
+
+    fn v2_record(file_id: u64, parent_id: u64, usn: i64, reason: u32, name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        v2_record_units(file_id, parent_id, usn, reason, &units)
     }
 
     fn v3_record(file_id: [u8; 16], parent_id: [u8; 16], usn: i64, reason: u32, name: &str) -> Vec<u8> {
@@ -827,6 +919,60 @@ mod tests {
         ] {
             assert!(relevant_reason(r), "reason {:#x}", r);
         }
+    }
+
+    #[test]
+    fn rejects_malicious_record_names() {
+        let bad: Vec<Vec<u16>> = vec![
+            vec![],
+            ".".encode_utf16().collect(),
+            "..".encode_utf16().collect(),
+            "a/b".encode_utf16().collect(),
+            "a\\b".encode_utf16().collect(),
+            vec![b'a' as u16, 0, b'b' as u16],
+            "C:evil".encode_utf16().collect(),
+            "\\evil".encode_utf16().collect(),
+            "/evil".encode_utf16().collect(),
+        ];
+        for units in bad {
+            let r = v2_record_units(1, 5, 10, USN_REASON_FILE_CREATE, &units);
+            assert_eq!(parse_usn_records(&r), Err(ParseError::InvalidName), "units {:?}", units);
+        }
+        for good in [".hidden", "..data", "a b", "target"] {
+            let r = v2_record(1, 5, 10, USN_REASON_FILE_CREATE, good);
+            let batch = parse_usn_records(&r).unwrap();
+            assert_eq!(batch[0].name, OsString::from(good));
+        }
+    }
+
+    #[test]
+    fn preserves_unpaired_surrogates_or_rejects() {
+        let units = [b'a' as u16, 0xD800, b'b' as u16];
+        let r = v2_record_units(1, 5, 10, USN_REASON_FILE_CREATE, &units);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let batch = parse_usn_records(&r).unwrap();
+            let got: Vec<u16> = batch[0].name.encode_wide().collect();
+            assert_eq!(got, units);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(parse_usn_records(&r), Err(ParseError::InvalidName));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn roots_check_normalizes_and_rejects_parent_components() {
+        let roots = vec![crate::scan::path_key(Path::new(r"C:\Users\Dev\proj"))];
+        assert!(under_root_keys(Path::new(r"\\?\C:\Users\Dev\proj\target\debug\a.bin"), &roots));
+        assert!(under_root_keys(Path::new(r"c:\users\dev\PROJ"), &roots));
+        assert!(!under_root_keys(Path::new(r"C:\Users\Dev\proj2\x"), &roots));
+        assert!(!under_root_keys(Path::new(r"C:\Users\Dev\proj\..\..\secret"), &roots));
+        let verbatim = vec![crate::scan::path_key(Path::new(r"\\?\C:\Users\Dev\proj"))];
+        assert!(under_root_keys(Path::new(r"C:\Users\Dev\proj\a"), &verbatim));
+        assert!(!under_root_keys(Path::new(r"C:\Users\Dev\proj\..\other"), &verbatim));
     }
 
     fn vc(volume: &str, journal_id: u64, next_usn: i64) -> VolumeCursor {
