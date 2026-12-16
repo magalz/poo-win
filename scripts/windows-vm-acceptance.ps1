@@ -102,10 +102,12 @@ Step 'bundled CLI in an isolated profile' {
     Assert ($doctor.json.rules -gt 100) "unexpected rule count in doctor: $($doctor.json.rules)"
 
     $scan = Invoke-PooJson $cli @('scan', '--root', (Join-Path $tmp 'sandbox'), '--json')
-    Assert ($scan.code -eq 0) 'scan failed'
+    Assert ($scan.code -eq 0) "scan failed: $($scan.text)"
     $ls = Invoke-PooJson $cli @('ls', '--json')
-    Assert ($ls.code -eq 0 -and $ls.json.count -ge 1) 'sandbox item was not found by poo'
-    $item = @($ls.json.items)[0]
+    Assert ($ls.code -eq 0 -and $null -ne $ls.json) "ls failed: $($ls.text)"
+    $items = @($ls.json.items)
+    Assert ($items.Count -ge 1) "sandbox item was not found by poo: $($ls.text)"
+    $item = $items[0]
     Assert ($item.rule -eq 'rust.target') "unexpected rule for sandbox item: $($item.rule)"
 
     $dry = Invoke-PooJson $cli @('clean', $item.id, '--yes', '--dry-run', '--json')
@@ -119,18 +121,22 @@ Step 'bundled CLI in an isolated profile' {
     Assert ($gc.code -eq 0) 'poo gc failed'
 
     $secondItem = Join-Path $sb 'target'
-    New-Item -ItemType Directory -Force -Path $secondItem | Out-Null
-    Set-Content -LiteralPath (Join-Path $secondItem 'x') -Value 'x' -Encoding ASCII
+    New-Item -ItemType Directory -Force -Path (Join-Path $secondItem 'debug') | Out-Null
+    Set-Content -LiteralPath (Join-Path $secondItem '.rustc_info.json') -Value '{}' -Encoding ASCII
+    [IO.File]::WriteAllBytes((Join-Path $secondItem 'debugig.bin'), (New-Object byte[] 2000000))
+    Get-ChildItem -LiteralPath $secondItem -Recurse -Force | ForEach-Object { $_.LastWriteTime = $old }
     (Get-Item -LiteralPath $secondItem).LastWriteTime = $old
     $scan2 = Invoke-PooJson $cli @('scan', '--root', (Join-Path $tmp 'sandbox'), '--json')
-    Assert ($scan2.code -eq 0) 'second scan failed'
+    Assert ($scan2.code -eq 0) "second scan failed: $($scan2.text)"
     $cancel = Join-Path $tmp 'acceptance.cancel'
     Set-Content -LiteralPath $cancel -Value 'stop' -Encoding ASCII
     $env:POO_CANCEL_FILE = $cancel
     $ls2 = Invoke-PooJson $cli @('ls', '--json')
-    $cid = @($ls2.json.items)[0].id
+    $items2 = @($ls2.json.items)
+    Assert ($items2.Count -ge 1) "cancel test item was not found: $($ls2.text)"
+    $cid = $items2[0].id
     $cancelRes = Invoke-PooJson $cli @('clean', $cid, '--yes', '--json')
-    Assert ($cancelRes.code -eq 0 -and $cancelRes.json.cancelled -eq $true) 'cancel file did not cancel the clean'
+    Assert ($cancelRes.code -eq 0 -and $cancelRes.json.cancelled -eq $true) "cancel file did not cancel the clean: $($cancelRes.text)"
     Assert (Test-Path -LiteralPath $secondItem) 'cancel file clean touched the item'
     Remove-Item Env:POO_CANCEL_FILE
     Remove-Item -LiteralPath $cancel -Force
