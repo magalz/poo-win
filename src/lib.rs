@@ -33,6 +33,7 @@ pub mod task_scheduler;
 pub mod telemetry;
 pub mod tui;
 pub mod update;
+pub mod usn;
 pub mod util;
 pub mod watch;
 

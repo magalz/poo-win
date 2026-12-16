@@ -603,7 +603,8 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
     let done = std::sync::atomic::AtomicBool::new(false);
     let procs_list: Vec<Proc> = procs::list();
     // Journal position before walking: changes during the walk replay next time.
-    let event_id = crate::fsevents::current_id();
+    let journal_cursor = crate::fsevents::snapshot(&watch_roots(&roots));
+    let event_id = journal_cursor.as_ref().map_or(0, |c| c.event_id);
 
     let report_progress = |final_tick: bool| {
         if let Some(cb) = &opts.on_progress {
@@ -788,6 +789,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
                 full_reason: FULL_REASON.lock().unwrap().take().unwrap_or_else(|| "full scan asked for".into()),
                 brew_sig,
                 event_id,
+                cursor: journal_cursor,
                 full_at: now(),
                 updated_at: now(),
                 roots: roots.clone(),
@@ -2355,6 +2357,10 @@ pub struct Index {
     pub version: u32,
     pub fingerprint: String,
     pub event_id: u64,
+    /// File-change journal position after the last scan (Windows USN cursors; macOS
+    /// keeps its event id in `event_id`, and this field carries it too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<crate::fsevents::Cursor>,
     pub full_at: i64,
     pub updated_at: i64,
     pub roots: Vec<PathBuf>,
@@ -2561,24 +2567,31 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         return full_walk_because(&started, format!("settings changed: {}", what));
     }
     trace(&started, "load");
-    let new_id = crate::fsevents::current_id();
+    let since_cursor = match idx.cursor.clone() {
+        Some(c) => c,
+        None => match crate::fsevents::legacy_cursor(idx.event_id) {
+            Some(c) => c,
+            None => return full_walk_because(&started, "no file-change journal cursor".into()),
+        },
+    };
     // The journal replay mostly waits on fseventsd: meanwhile, do the work that does not
     // depend on what changed.
-    let since = idx.event_id;
     let wroots = watch_roots(&roots);
     let (changes, all_candidates, cheap_base, procs_list) = std::thread::scope(|s| {
-        let replay = s.spawn(|| crate::fsevents::changes_since(&wroots, since, new_id, std::time::Duration::from_secs(20)));
+        let replay = s.spawn(|| crate::fsevents::changes_since_cursor(&wroots, &since_cursor, std::time::Duration::from_secs(20)));
         let candidates = path_candidates(cat);
         let cheap = cheap_providers_except_simulators(cat);
         let procs_list = procs::list();
         (replay.join().ok().flatten(), candidates, cheap, procs_list)
     });
     let Some(changes) = changes else {
-        return full_walk_because(&started, "file-change journal did not answer in time".into());
+        return full_walk_because(&started, "file-change journal unavailable or did not answer in time".into());
     };
     if changes.lost {
         return full_walk_because(&started, "file-change journal lost events".into());
     }
+    let new_cursor = changes.cursor.clone().or_else(|| crate::fsevents::snapshot(&wroots));
+    let new_id = new_cursor.as_ref().map_or(0, |c| c.event_id);
     trace(&started, "replay");
     let state = state_dir();
     let changed: Vec<PathBuf> = changes.paths.into_iter().filter(|p| !p.starts_with(&state)).collect();
@@ -2917,6 +2930,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         full_reason: idx.full_reason,
         brew_sig: brew_sig_now,
         event_id: new_id,
+        cursor: new_cursor,
         full_at: idx.full_at,
         updated_at: now(),
         roots: roots.clone(),

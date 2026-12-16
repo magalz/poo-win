@@ -1,9 +1,41 @@
 //! FSEvents: the macOS file-change journal. Replaying it ("which folders changed since
 //! event N?") lets a rescan re-measure only what changed, even across reboots.
 
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Where the file-change journal stood. macOS keeps the FSEvents id in `event_id`;
+/// Windows keeps one USN cursor per volume.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Cursor {
+    #[serde(default)]
+    pub event_id: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeCursor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VolumeCursor {
+    pub volume: String,
+    pub journal_id: u64,
+    pub next_usn: i64,
+}
+
+pub struct Changes {
+    /// Folders whose contents changed.
+    pub paths: Vec<PathBuf>,
+    /// Folders the journal says to rescan entirely.
+    pub rescan_dirs: Vec<PathBuf>,
+    /// The journal lost events (dropped, wrapped, root moved): do a full scan.
+    pub lost: bool,
+    /// Position to resume from next time.
+    pub cursor: Option<Cursor>,
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     #![allow(non_upper_case_globals, non_snake_case, non_camel_case_types)]
+    use super::{Changes, Cursor};
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::path::PathBuf;
     use std::sync::mpsc::Sender;
@@ -124,15 +156,6 @@ mod imp {
         }
     }
 
-    pub struct Changes {
-        /// Folders whose contents changed.
-        pub paths: Vec<PathBuf>,
-        /// Folders the journal says to rescan entirely.
-        pub rescan_dirs: Vec<PathBuf>,
-        /// The journal lost events (dropped, wrapped, root moved): do a full scan.
-        pub lost: bool,
-    }
-
     /// Changed folders under `roots` between events `since` and `until`. None when the
     /// replay does not finish in time. Live events past `until` are skipped: the caller
     /// replays from `until` next time, and a burst of them (the reaper erasing the
@@ -157,7 +180,12 @@ mod imp {
         }
         st.paths.sort();
         st.paths.dedup();
-        Some(Changes { paths: st.paths, rescan_dirs: st.rescan_dirs, lost: st.lost })
+        Some(Changes {
+            paths: st.paths,
+            rescan_dirs: st.rescan_dirs,
+            lost: st.lost,
+            cursor: Some(Cursor { event_id: until, volumes: vec![] }),
+        })
     }
 
     /// Streams batches of changed folders forever (until the process exits).
@@ -175,13 +203,22 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{changes_since, current_id, watch, Changes};
+pub use imp::{changes_since, current_id, watch};
 
-#[cfg(not(target_os = "macos"))]
-pub struct Changes {
-    pub paths: Vec<std::path::PathBuf>,
-    pub rescan_dirs: Vec<std::path::PathBuf>,
-    pub lost: bool,
+#[cfg(target_os = "macos")]
+pub fn snapshot(_roots: &[PathBuf]) -> Option<Cursor> {
+    Some(Cursor { event_id: current_id(), volumes: vec![] })
+}
+
+#[cfg(target_os = "macos")]
+pub fn changes_since_cursor(roots: &[PathBuf], cursor: &Cursor, timeout: std::time::Duration) -> Option<Changes> {
+    let until = current_id();
+    changes_since(roots, cursor.event_id, until, timeout)
+}
+
+#[cfg(target_os = "macos")]
+pub fn legacy_cursor(event_id: u64) -> Option<Cursor> {
+    Some(Cursor { event_id, volumes: vec![] })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -195,6 +232,195 @@ pub fn changes_since(_: &[std::path::PathBuf], _: u64, _: u64, _: std::time::Dur
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn legacy_cursor(_: u64) -> Option<Cursor> {
+    None
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+pub fn snapshot(_: &[PathBuf]) -> Option<Cursor> {
+    None
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+pub fn changes_since_cursor(_: &[PathBuf], _: &Cursor, _: std::time::Duration) -> Option<Changes> {
+    None
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 pub fn watch(_: &[std::path::PathBuf], _: f64, _: std::sync::mpsc::Sender<Vec<std::path::PathBuf>>) -> bool {
     false
 }
+
+#[cfg(windows)]
+mod win {
+    use super::{Changes, Cursor};
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::Sender;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_CREATION,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    const BUFFER_BYTES: usize = 64 * 1024;
+    const FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_LAST_WRITE
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_CREATION
+        | FILE_NOTIFY_CHANGE_SECURITY;
+
+    pub fn snapshot(roots: &[PathBuf]) -> Option<Cursor> {
+        crate::usn::snapshot(roots)
+    }
+
+    pub fn changes_since_cursor(roots: &[PathBuf], cursor: &Cursor, timeout: Duration) -> Option<Changes> {
+        crate::usn::changes_since(roots, cursor, timeout)
+    }
+
+    fn comparable(path: &Path) -> String {
+        let s = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+        if stripped.ends_with('\\') && stripped.len() > 3 {
+            stripped.trim_end_matches('\\').to_string()
+        } else {
+            stripped
+        }
+    }
+
+    fn dedupe_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut sorted = roots.to_vec();
+        sorted.sort_by_key(|p| p.components().count());
+        let mut out: Vec<(String, PathBuf)> = Vec::new();
+        for r in sorted {
+            let c = comparable(&r);
+            if out.iter().any(|(o, _)| {
+                if c == *o {
+                    return true;
+                }
+                if o.ends_with('\\') {
+                    c.starts_with(o.as_str())
+                } else {
+                    c.starts_with(o.as_str()) && c.as_bytes().get(o.len()) == Some(&b'\\')
+                }
+            }) {
+                continue;
+            }
+            out.push((c, r));
+        }
+        out.into_iter().map(|(_, p)| p).collect()
+    }
+
+    fn open_dir(path: &Path) -> Option<HANDLE> {
+        let w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(h)
+    }
+
+    struct SendHandle(HANDLE);
+    unsafe impl Send for SendHandle {}
+
+    fn parse_notifications(buf: &[u8], root: &Path, out: &mut Vec<PathBuf>) {
+        let mut off = 0usize;
+        while off + 12 <= buf.len() {
+            let next = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let name_len = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap()) as usize;
+            let name_start = off + 12;
+            let Some(name_end) = name_start.checked_add(name_len) else { break };
+            if name_len % 2 != 0 || name_end > buf.len() {
+                break;
+            }
+            let units: Vec<u16> = buf[name_start..name_end].chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect();
+            if !units.is_empty() {
+                let name = OsString::from_wide(&units);
+                out.push(root.join(name));
+            }
+            if next == 0 {
+                break;
+            }
+            match off.checked_add(next) {
+                Some(n) if n > off && n < buf.len() => off = n,
+                _ => break,
+            }
+        }
+    }
+
+    fn watch_root(root: PathBuf, handle: SendHandle, tx: Sender<Vec<PathBuf>>) {
+        let handle = handle.0;
+        let mut buf = vec![0u8; BUFFER_BYTES];
+        loop {
+            let mut returned = 0u32;
+            let ok = unsafe {
+                ReadDirectoryChangesW(
+                    handle,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    1,
+                    FILTER,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                    None,
+                )
+            };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NOTIFY_ENUM_DIR {
+                    if tx.send(vec![root.clone()]).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            let n = (returned as usize).min(buf.len());
+            let mut batch = Vec::new();
+            parse_notifications(&buf[..n], &root, &mut batch);
+            if !batch.is_empty() && tx.send(batch).is_err() {
+                break;
+            }
+        }
+        unsafe { CloseHandle(handle) };
+    }
+
+    pub fn watch(roots: &[PathBuf], _latency: f64, tx: Sender<Vec<PathBuf>>) -> bool {
+        let mut opened: Vec<(PathBuf, SendHandle)> = Vec::new();
+        for root in dedupe_roots(roots) {
+            if let Some(h) = open_dir(&root) {
+                opened.push((root, SendHandle(h)));
+            }
+        }
+        if opened.is_empty() {
+            return false;
+        }
+        let mut threads = Vec::new();
+        for (root, h) in opened {
+            let tx = tx.clone();
+            threads.push(std::thread::spawn(move || watch_root(root, h, tx)));
+        }
+        drop(tx);
+        for t in threads {
+            let _ = t.join();
+        }
+        true
+    }
+
+}
+
+#[cfg(windows)]
+pub use win::{changes_since_cursor, snapshot, watch};

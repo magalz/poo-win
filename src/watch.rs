@@ -55,31 +55,51 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
     let mut other = false;
     let mut changed = 0usize;
     let mut held_since: Option<Instant> = None;
+    let mut stream_dead = false;
     loop {
         // Started by the app: leave with it.
         if crate::platform::parent_exited(parent) {
             return Ok(());
         }
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(batch) => {
-                for p in batch {
-                    if p.starts_with(&state) || scan::path_forms(&p).iter().any(|f| f.starts_with(&state)) {
-                        continue;
-                    }
-                    if scan::path_forms(&p).iter().any(|f| roots.iter().any(|r| f.starts_with(r))) {
-                        first_dev.get_or_insert_with(Instant::now);
-                        last_dev = Instant::now();
-                        changed += 1;
-                    } else if scan::nearest_known(&p, &known).is_some() {
-                        other = true;
-                        changed += 1;
+        let batch = if stream_dead {
+            std::thread::sleep(Duration::from_millis(500));
+            None
+        } else {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(batch) => Some(batch),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if cfg!(windows) {
+                        if !stream_dead {
+                            stream_dead = true;
+                            emit(
+                                o.json,
+                                json!({"event": "warn", "message": "file watching unavailable; falling back to periodic scans"}),
+                                "file watching unavailable; falling back to periodic scans",
+                            );
+                        }
+                        None
+                    } else {
+                        emit(o.json, json!({"event": "error", "message": "the file-change stream stopped"}), "the file-change stream stopped");
+                        anyhow::bail!("the file-change stream stopped");
                     }
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                emit(o.json, json!({"event": "error", "message": "the file-change stream stopped"}), "the file-change stream stopped");
-                anyhow::bail!("the file-change stream stopped");
+        };
+        if let Some(batch) = batch {
+            for p in batch {
+                if p.starts_with(&state) || scan::path_forms(&p).iter().any(|f| f.starts_with(&state)) {
+                    continue;
+                }
+                let root_marker = watched.iter().any(|w| p == *w);
+                if root_marker || scan::path_forms(&p).iter().any(|f| roots.iter().any(|r| f.starts_with(r))) {
+                    first_dev.get_or_insert_with(Instant::now);
+                    last_dev = Instant::now();
+                    changed += 1;
+                } else if scan::nearest_known(&p, &known).is_some() {
+                    other = true;
+                    changed += 1;
+                }
             }
         }
         let config_now = crate::fsutil::mtime(&config_file);
