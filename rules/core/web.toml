@@ -407,6 +407,7 @@ description = "Package manager binaries fetched by corepack."
 
 [[rule]]
 id = "browsers.playwright"
+os = ["macos"]
 name = "Playwright browsers"
 bucket = "caches"
 group = "Test browsers"
@@ -437,6 +438,7 @@ description = "Chrome builds downloaded by Puppeteer."
 
 [[rule]]
 id = "browsers.cypress"
+os = ["macos"]
 name = "Cypress binaries"
 bucket = "caches"
 group = "Test browsers"
@@ -467,6 +469,7 @@ description = "Electron binaries and builder tools."
 
 [[rule]]
 id = "typescript.cache"
+os = ["macos"]
 name = "TypeScript types cache"
 bucket = "caches"
 group = "Node"
@@ -481,6 +484,7 @@ description = "Type definitions fetched by tsserver for automatic type acquisiti
 
 [[rule]]
 id = "turbo.global"
+os = ["macos"]
 name = "Turborepo global cache"
 bucket = "caches"
 group = "Node"

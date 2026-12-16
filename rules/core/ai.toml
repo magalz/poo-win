@@ -75,6 +75,7 @@ recommend = "Check `which claude` and your shell aliases first: if they point in
 
 [[rule]]
 id = "claude.desktop-code-versions"
+os = ["macos"]
 name = "Claude app's bundled Claude Code"
 bucket = "ai"
 group = "Agent CLIs"
@@ -133,6 +134,7 @@ description = "Shell snapshots, debug logs, todo files, unsent telemetry and upd
 
 [[rule]]
 id = "claude.mcp-logs"
+os = ["macos"]
 name = "Claude Code MCP logs"
 bucket = "junk"
 group = "Logs"
@@ -176,6 +178,7 @@ description = "Installed plugin payloads per marketplace, including versions tha
 
 [[rule]]
 id = "desktop.claude"
+os = ["macos"]
 name = "Claude app caches"
 bucket = "ai"
 group = "AI apps"
@@ -201,6 +204,7 @@ description = "Chromium caches and crash reports of the Claude desktop app."
 
 [[rule]]
 id = "desktop.claude-logs"
+os = ["macos"]
 name = "Claude app logs"
 bucket = "junk"
 group = "Logs"
@@ -214,6 +218,7 @@ description = "Main and MCP server logs of the Claude desktop app."
 
 [[rule]]
 id = "desktop.claude-vm"
+os = ["macos"]
 name = "Claude app VM bundles"
 bucket = "ai"
 group = "AI apps"
@@ -230,6 +235,7 @@ description = "Sandbox VM images the Claude app downloads for code execution."
 
 [[rule]]
 id = "desktop.claude-sessions"
+os = ["macos"]
 name = "Claude app agent sessions"
 bucket = "ai"
 group = "Agent history"
@@ -264,6 +270,7 @@ description = "Superseded Codex app-server daemon releases; the current one and 
 
 [[rule]]
 id = "codex.artifact-runtimes"
+os = ["macos"]
 name = "Old Codex artifact runtimes"
 bucket = "ai"
 group = "Agent CLIs"
@@ -393,6 +400,7 @@ description = "Plugin downloads Codex staged before installing them; its app upd
 
 [[rule]]
 id = "desktop.codex"
+os = ["macos"]
 name = "Codex app caches"
 bucket = "ai"
 group = "AI apps"
@@ -415,6 +423,7 @@ description = "HTTP, component and GPU caches of the Codex desktop app."
 
 [[rule]]
 id = "desktop.ai-apps"
+os = ["macos"]
 name = "ChatGPT app caches"
 bucket = "ai"
 group = "AI apps"
@@ -709,6 +718,7 @@ description = "Logs of the Continue extension and CLI."
 
 [[rule]]
 id = "cline.tasks"
+os = ["macos"]
 name = "Cline, Roo and Kilo tasks"
 bucket = "ai"
 group = "Agent history"
@@ -820,6 +830,7 @@ description = "Hermes agent sessions and the memories it keeps between them."
 
 [[rule]]
 id = "openclaw.cache"
+os = ["macos"]
 name = "OpenClaw caches"
 bucket = "ai"
 group = "Agent caches"
@@ -847,6 +858,7 @@ description = "Browsers and profiles that MCP servers and agents drive; deleting
 
 [[rule]]
 id = "conductor.caches"
+os = ["macos"]
 name = "Conductor app caches"
 bucket = "ai"
 group = "AI apps"
@@ -866,6 +878,7 @@ description = "HTTP and WebView caches of the Conductor app; its workspaces are 
 
 [[rule]]
 id = "editor.vscode-caches"
+os = ["macos"]
 name = "VS Code caches"
 bucket = "ai"
 group = "Editors"
@@ -892,6 +905,7 @@ description = "VS Code's Chromium caches, compiled code caches of old builds, do
 
 [[rule]]
 id = "editor.vscode-insiders-caches"
+os = ["macos"]
 name = "VS Code Insiders caches"
 bucket = "ai"
 group = "Editors"
@@ -916,6 +930,7 @@ description = "VS Code Insiders' Chromium caches, compiled code caches of old bu
 
 [[rule]]
 id = "editor.vscodium-caches"
+os = ["macos"]
 name = "VSCodium caches"
 bucket = "ai"
 group = "Editors"
@@ -939,6 +954,7 @@ description = "VSCodium's Chromium caches, compiled code caches of old builds, d
 
 [[rule]]
 id = "editor.positron-caches"
+os = ["macos"]
 name = "Positron caches"
 bucket = "ai"
 group = "Editors"
@@ -961,6 +977,7 @@ description = "Positron's Chromium caches, compiled code caches of old builds, d
 
 [[rule]]
 id = "editor.cursor-caches"
+os = ["macos"]
 name = "Cursor caches"
 bucket = "ai"
 group = "Editors"
@@ -987,6 +1004,7 @@ description = "Cursor's Chromium caches, compiled code caches of old builds, dow
 
 [[rule]]
 id = "editor.windsurf-caches"
+os = ["macos"]
 name = "Windsurf caches"
 bucket = "ai"
 group = "Editors"
@@ -1024,6 +1042,7 @@ description = "Cascade conversations, memories, code tracking and indexes Windsu
 
 [[rule]]
 id = "editor.kiro-caches"
+os = ["macos"]
 name = "Kiro caches"
 bucket = "ai"
 group = "Editors"
@@ -1046,6 +1065,7 @@ description = "Kiro's Chromium caches, compiled code caches of old builds, downl
 
 [[rule]]
 id = "editor.trae-caches"
+os = ["macos"]
 name = "Trae caches"
 bucket = "ai"
 group = "Editors"
@@ -1068,6 +1088,7 @@ description = "Trae's Chromium caches, compiled code caches of old builds, downl
 
 [[rule]]
 id = "editor.antigravity-caches"
+os = ["macos"]
 name = "Antigravity caches"
 bucket = "ai"
 group = "Editors"
@@ -1091,6 +1112,7 @@ description = "Antigravity's Chromium caches, compiled code caches of old builds
 
 [[rule]]
 id = "editor.workspace-storage"
+os = ["macos"]
 name = "Editor workspace storage"
 bucket = "ai"
 group = "Editors"
@@ -1115,6 +1137,7 @@ description = "Per-workspace editor state, including AI chat history in Cursor a
 
 [[rule]]
 id = "editor.local-history"
+os = ["macos"]
 name = "Editor local history"
 bucket = "ai"
 group = "Editors"
@@ -1138,6 +1161,7 @@ description = "Local file history (Timeline) VS Code-family editors keep for eve
 
 [[rule]]
 id = "editor.extensions"
+os = ["macos", "linux"]
 name = "Editor extensions"
 bucket = "ai"
 group = "Editors"
@@ -1194,6 +1218,7 @@ description = "VS Code server builds the `code tunnel` and serve-web CLI downloa
 
 [[rule]]
 id = "editor.zed"
+os = ["macos"]
 name = "Zed caches"
 bucket = "ai"
 group = "Editors"
@@ -1208,6 +1233,7 @@ description = "Zed caches, logs and its npm cache; Zed's db folder is left alone
 
 [[rule]]
 id = "zed.downloads"
+os = ["macos"]
 name = "Zed language servers"
 bucket = "ai"
 group = "Editors"
@@ -1223,6 +1249,7 @@ description = "Language servers, the Node runtime and extension work folders Zed
 
 [[rule]]
 id = "zed.threads"
+os = ["macos"]
 name = "Zed agent threads"
 bucket = "ai"
 group = "Agent history"

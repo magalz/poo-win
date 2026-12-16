@@ -68,6 +68,7 @@ cost = "none"
             "POO_HOME",
             "POO_STATE_DIR",
             "POO_CONFIG_DIR",
+            "POO_CANCEL_FILE",
             "POO_NO_TELEMETRY",
             "POO_READ_ONLY",
             "POO_CLEAN_ONLY_UNDER",
@@ -76,6 +77,7 @@ cost = "none"
         std::env::set_var("POO_HOME", base.join("poo-home"));
         std::env::set_var("POO_STATE_DIR", base.join("poo-state"));
         std::env::remove_var("POO_CONFIG_DIR");
+        std::env::remove_var("POO_CANCEL_FILE");
         std::env::set_var("POO_NO_TELEMETRY", "1");
         std::env::remove_var("POO_READ_ONLY");
         std::env::remove_var("POO_CLEAN_ONLY_UNDER");
@@ -314,4 +316,34 @@ fn device_of_reports_same_volume_for_files_on_temp_volume() {
     let db = clean::device_of(&b).expect("device id for b");
     assert_eq!(da, db, "two files on the temp volume share a volume identity");
     assert_eq!(da, poo::fsutil::dev_of(&a).expect("fsutil device id"));
+}
+
+#[test]
+fn cancel_file_stops_before_the_next_item_and_leaves_it_intact() {
+    let sb = Sandbox::new("cancel");
+    let first = sb.path("work-one/cache");
+    let second = sb.path("work-two/cache");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::write(first.join("a.bin"), vec![0u8; 1024]).unwrap();
+    fs::write(second.join("b.bin"), vec![0u8; 1024]).unwrap();
+    let cat = sb.catalog();
+    let cancel = sb.path("cancel.request");
+    fs::write(&cancel, b"stop").unwrap();
+    std::env::set_var("POO_CANCEL_FILE", &cancel);
+
+    let res = clean::clean(
+        &[item(&first, "fake.cache", 1024), item(&second, "fake.cache", 1024)],
+        &cat,
+        &opts(),
+    );
+    assert!(res.cancelled);
+    assert_eq!(res.cleaned, 0);
+    assert!(first.exists() && second.exists(), "no item may be touched once cancel was requested");
+
+    fs::remove_file(&cancel).unwrap();
+    let res = clean::clean(&[item(&first, "fake.cache", 1024)], &cat, &opts());
+    assert!(!res.cancelled);
+    assert_eq!(res.cleaned, 1);
+    assert!(!first.exists());
 }

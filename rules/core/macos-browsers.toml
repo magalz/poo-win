@@ -1,3 +1,5 @@
+os = ["macos"]
+
 # Web browsers on macOS: HTTP, code, GPU/shader and service worker caches per browser,
 # downloaded browser components, on-device AI models and superseded framework versions.
 # Cookies, Local Storage, IndexedDB, history, bookmarks and passwords are never matched.

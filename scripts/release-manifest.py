@@ -13,6 +13,8 @@ assets, sums = {}, {}
 for f in sorted(folder.iterdir()):
     if f.name.startswith("poo-") and f.name.endswith(".tar.gz"):
         key = "cli-" + f.name[len("poo-"):-len(".tar.gz")]
+    elif f.name.startswith("poo-") and f.name.endswith(".zip") and "unsigned" not in f.name:
+        key = "cli-" + f.name[len("poo-"):-len(".zip")]
     elif f.name == "Poo.app.zip":
         key = "app-macos"
     else:

@@ -52,6 +52,7 @@ description = "API responses and workflow run logs the gh CLI caches."
 
 [[rule]]
 id = "github-desktop.caches"
+os = ["macos"]
 name = "GitHub Desktop caches"
 bucket = "system"
 group = "Git clients"
@@ -80,6 +81,7 @@ description = "Caches and logs of GitKraken; profiles and workspaces in ~/.gitkr
 
 [[rule]]
 id = "tower.caches"
+os = ["macos"]
 name = "Tower caches"
 bucket = "system"
 group = "Git clients"
@@ -94,6 +96,7 @@ description = "Caches of the Tower git client."
 
 [[rule]]
 id = "fork.caches"
+os = ["macos"]
 name = "Fork caches"
 bucket = "system"
 group = "Git clients"
@@ -108,6 +111,7 @@ description = "Caches of the Fork git client."
 
 [[rule]]
 id = "sourcetree.caches"
+os = ["macos"]
 name = "Sourcetree caches"
 bucket = "system"
 group = "Git clients"
@@ -122,6 +126,7 @@ description = "Caches of Sourcetree; its bookmarks in Application Support stay."
 
 [[rule]]
 id = "sublime-merge.caches"
+os = ["macos"]
 name = "Sublime Merge caches"
 bucket = "system"
 group = "Git clients"
@@ -136,6 +141,7 @@ description = "Caches of Sublime Merge."
 
 [[rule]]
 id = "gitbutler.caches"
+os = ["macos"]
 name = "GitButler caches"
 bucket = "system"
 group = "Git clients"

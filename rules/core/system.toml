@@ -9,6 +9,7 @@
 
 [[rule]]
 id = "system.homebrew-cache"
+os = ["macos"]
 name = "Homebrew downloads"
 bucket = "caches"
 group = "Homebrew"
@@ -24,6 +25,7 @@ recommend = "poo runs `brew cleanup --prune=14`, which keeps the last two weeks 
 
 [[rule]]
 id = "system.homebrew-old"
+os = ["macos"]
 name = "Old Homebrew versions"
 bucket = "caches"
 group = "Homebrew"
@@ -36,6 +38,7 @@ description = "Superseded formula and cask versions that `brew cleanup` removes.
 
 [[rule]]
 id = "system.homebrew-cask-installers"
+os = ["macos"]
 name = "Kept cask installer packages"
 bucket = "caches"
 group = "Homebrew"
@@ -55,6 +58,7 @@ recommend = "Only the .pkg files are listed, never Caskroom binaries or apps. Un
 
 [[rule]]
 id = "system.app-caches"
+os = ["macos"]
 name = "App caches"
 bucket = "system"
 group = "App caches"
@@ -93,6 +97,7 @@ recommend = "Caches untouched for a month are the easy win. Apple, password mana
 
 [[rule]]
 id = "system.sandbox-caches"
+os = ["macos"]
 name = "Sandboxed app caches"
 bucket = "system"
 group = "App caches"
@@ -110,6 +115,7 @@ recommend = "When you turn this on, check that no password manager or VPN contai
 
 [[rule]]
 id = "system.chromium-app-caches"
+os = ["macos"]
 name = "Electron and Chromium app caches"
 bucket = "system"
 group = "App caches"
@@ -130,6 +136,7 @@ recommend = "Per-app rules (app.*) add running-app checks for the common ones; p
 
 [[rule]]
 id = "system.saved-state"
+os = ["macos"]
 name = "Saved window state"
 bucket = "system"
 group = "macOS"
@@ -145,6 +152,7 @@ description = "Window restoration state of apps you have not opened in a month."
 
 [[rule]]
 id = "system.quicklook"
+os = ["macos"]
 name = "macOS caches"
 bucket = "system"
 group = "macOS"
@@ -171,6 +179,7 @@ description = "Quick Look thumbnails, your icon cache, Maps tiles, Help, Spotlig
 
 [[rule]]
 id = "system.messages-previews"
+os = ["macos"]
 name = "Messages preview caches"
 bucket = "system"
 group = "macOS"
@@ -186,6 +195,7 @@ description = "Thumbnail and sticker caches of Messages; real attachments are ne
 
 [[rule]]
 id = "system.mail-downloads"
+os = ["macos"]
 name = "Mail attachment copies"
 bucket = "junk"
 group = "Mail"
@@ -205,6 +215,7 @@ description = "Copies of attachments you opened from Mail; the originals stay in
 
 [[rule]]
 id = "junk.user-logs"
+os = ["macos"]
 name = "App logs"
 bucket = "junk"
 group = "Logs"
@@ -249,6 +260,7 @@ description = "Log folders that chat apps, launchers and games keep next to thei
 
 [[rule]]
 id = "junk.crash-reports"
+os = ["macos"]
 name = "Crash reports"
 bucket = "junk"
 group = "Logs"
@@ -270,6 +282,7 @@ description = "Crash and hang reports, including Chromium and Electron Crashpad 
 
 [[rule]]
 id = "browser.crashpad"
+os = ["macos"]
 name = "Browser crash reports"
 bucket = "junk"
 group = "Logs"
@@ -283,6 +296,7 @@ description = "Crash reports browsers already uploaded; inside browser profiles,
 
 [[rule]]
 id = "junk.homebrew-logs"
+os = ["macos"]
 name = "Homebrew service logs"
 bucket = "junk"
 group = "Logs"
@@ -303,6 +317,7 @@ description = "Logs of brew services (postgres, redis...) older than a week."
 
 [[rule]]
 id = "junk.temp"
+os = ["macos"]
 name = "Temp files"
 bucket = "junk"
 group = "Temp"
@@ -352,6 +367,7 @@ description = "Browser downloads that never finished."
 
 [[rule]]
 id = "junk.installers"
+os = ["macos"]
 name = "Installers in Downloads"
 bucket = "junk"
 group = "Installers"
@@ -368,6 +384,7 @@ description = "Disk images, installer packages and firmware files at the top of 
 
 [[rule]]
 id = "junk.macos-installers"
+os = ["macos"]
 name = "Old macOS installers"
 bucket = "junk"
 group = "Installers"
@@ -383,6 +400,7 @@ description = "Full macOS installer apps of 12 GB or more."
 
 [[rule]]
 id = "junk.trash"
+os = ["macos"]
 name = "Trash"
 bucket = "junk"
 group = "Trash"

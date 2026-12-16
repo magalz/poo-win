@@ -29,6 +29,7 @@ markers = ["fastlane", "Fastfile"]
 
 [[rule]]
 id = "xcode.derived-data"
+os = ["macos"]
 name = "Xcode DerivedData"
 bucket = "xcode"
 group = "DerivedData"
@@ -47,6 +48,7 @@ recommend = "Orphaned entries (project folder gone) are always safe. Agents that
 
 [[rule]]
 id = "xcode.custom-derived-data"
+os = ["macos"]
 name = "Custom DerivedData folders"
 bucket = "xcode"
 group = "DerivedData in projects"
@@ -67,6 +69,7 @@ params.workspace = "xcode"
 
 [[rule]]
 id = "xcode.module-cache"
+os = ["macos"]
 name = "Xcode module cache"
 bucket = "xcode"
 group = "Shared compiler caches"
@@ -81,6 +84,7 @@ description = "Clang and Swift module caches shared by every project."
 
 [[rule]]
 id = "xcode.clang-module-cache"
+os = ["macos"]
 name = "Clang and Swift module cache (command line)"
 bucket = "xcode"
 group = "Shared compiler caches"
@@ -96,6 +100,7 @@ description = "Implicit module cache in the per-user cache folder (/var/folders/
 
 [[rule]]
 id = "xcode.compilation-cache"
+os = ["macos"]
 name = "Xcode compilation cache"
 bucket = "xcode"
 group = "Shared compiler caches"
@@ -110,6 +115,7 @@ description = "Content-addressed compilation cache. Grows without bound when cac
 
 [[rule]]
 id = "xcode.symbol-cache"
+os = ["macos"]
 name = "Xcode symbol and stat caches"
 bucket = "xcode"
 group = "Shared compiler caches"
@@ -124,6 +130,7 @@ description = "Small caches Xcode recreates on demand."
 
 [[rule]]
 id = "xcode.legacy-build"
+os = ["macos"]
 name = "Xcode build folders"
 bucket = "build"
 group = "Xcode"
@@ -139,6 +146,7 @@ description = "Old-style build/ folders next to an Xcode project."
 
 [[rule]]
 id = "xcode.xcresults"
+os = ["macos"]
 name = "Test result bundles in projects"
 bucket = "build"
 group = "Test output"
@@ -152,6 +160,7 @@ description = "xcresult bundles from xcodebuild -resultBundlePath or fastlane sc
 
 [[rule]]
 id = "xcode.project-archives"
+os = ["macos"]
 name = "Archives exported into projects"
 bucket = "build"
 group = "Xcode"
@@ -201,6 +210,7 @@ description = "Downloaded package repositories, manifests and prebuilt artifacts
 
 [[rule]]
 id = "swift.toolchains"
+os = ["macos"]
 name = "Swift toolchains"
 bucket = "xcode"
 group = "Toolchains"
@@ -217,6 +227,7 @@ recommend = "Keep the toolchain a .swift-version file or your TOOLCHAINS setting
 
 [[rule]]
 id = "swift.lint-caches"
+os = ["macos"]
 name = "SwiftLint and SwiftFormat caches"
 bucket = "caches"
 group = "Swift"
@@ -235,6 +246,7 @@ description = "Per-file result caches of SwiftLint and SwiftFormat."
 
 [[rule]]
 id = "xcode.old-installs"
+os = ["macos"]
 name = "Older Xcode installs"
 bucket = "xcode"
 group = "Xcode versions"
@@ -256,6 +268,7 @@ recommend = "Moved to the Trash so you can put one back. Keep the Xcode your CI 
 
 [[rule]]
 id = "xcode.xip-downloads"
+os = ["macos"]
 name = "Xcode .xip downloads"
 bucket = "junk"
 group = "Installers"
@@ -270,6 +283,7 @@ description = "Xcode installers Xcodes kept after expanding them."
 
 [[rule]]
 id = "xcode.archives"
+os = ["macos"]
 name = "Xcode archives"
 bucket = "xcode"
 group = "Archives"
@@ -285,6 +299,7 @@ recommend = "Keep archives of versions still in users' hands. Old betas and dev 
 
 [[rule]]
 id = "xcode.device-support"
+os = ["macos"]
 name = "Device support for older OS versions"
 bucket = "xcode"
 group = "Device support"
@@ -303,6 +318,7 @@ description = "Symbols Xcode copied from each device OS version you connected, o
 
 [[rule]]
 id = "xcode.device-support-caches"
+os = ["macos"]
 name = "Device support symbol caches"
 bucket = "xcode"
 group = "Device support"
@@ -318,6 +334,7 @@ description = "The dyld shared cache copies inside each device support folder, t
 
 [[rule]]
 id = "xcode.device-logs"
+os = ["macos"]
 name = "iOS device logs"
 bucket = "junk"
 group = "Logs"
@@ -331,6 +348,7 @@ description = "Device logs Xcode pulled from connected devices."
 
 [[rule]]
 id = "xcode.previews"
+os = ["macos"]
 name = "SwiftUI preview simulators"
 bucket = "xcode"
 group = "Previews"
@@ -345,6 +363,7 @@ description = "Simulator devices and build products for SwiftUI previews."
 
 [[rule]]
 id = "xcode.ib-support"
+os = ["macos"]
 name = "Interface Builder support"
 bucket = "xcode"
 group = "Previews"
@@ -359,6 +378,7 @@ description = "Simulator devices and caches Interface Builder uses to render sto
 
 [[rule]]
 id = "xcode.playground-devices"
+os = ["macos"]
 name = "Playground simulators"
 bucket = "xcode"
 group = "Previews"
@@ -373,6 +393,7 @@ description = "Simulators created for Swift playgrounds."
 
 [[rule]]
 id = "xcode.xctest-devices"
+os = ["macos"]
 name = "Parallel testing clones"
 bucket = "xcode"
 group = "Simulators"
@@ -388,6 +409,7 @@ description = "Simulator clones Xcode makes for parallel testing. Interrupted ru
 
 [[rule]]
 id = "xcode.documentation"
+os = ["macos"]
 name = "Xcode documentation cache"
 bucket = "xcode"
 group = "Documentation"
@@ -402,6 +424,7 @@ description = "Downloaded documentation and its search index."
 
 [[rule]]
 id = "xcode.app-caches"
+os = ["macos"]
 name = "Xcode app caches"
 bucket = "xcode"
 group = "Xcode caches"
@@ -416,6 +439,7 @@ description = "Xcode's own caches."
 
 [[rule]]
 id = "xcode.downloads"
+os = ["macos"]
 name = "Xcode component downloads"
 bucket = "xcode"
 group = "Xcode caches"
@@ -429,6 +453,7 @@ description = "Installers for platforms and components Xcode already installed."
 
 [[rule]]
 id = "xcode.products"
+os = ["macos"]
 name = "Xcode Organizer products"
 bucket = "xcode"
 group = "Archives"
@@ -446,6 +471,7 @@ description = "Exported products from the Organizer."
 
 [[rule]]
 id = "simulator.devices"
+os = ["macos"]
 name = "Simulator devices"
 bucket = "xcode"
 group = "Simulators"
@@ -461,6 +487,7 @@ recommend = "Delete simulators for runtimes you no longer target and devices nev
 
 [[rule]]
 id = "simulator.runtimes"
+os = ["macos"]
 name = "Simulator runtimes"
 bucket = "xcode"
 group = "Simulator runtimes"
@@ -476,6 +503,7 @@ recommend = "Keep the runtime you test on; old betas and duplicate builds can go
 
 [[rule]]
 id = "simulator.caches"
+os = ["macos"]
 name = "CoreSimulator caches"
 bucket = "xcode"
 group = "Simulators"
@@ -490,6 +518,7 @@ description = "dyld shared caches CoreSimulator builds for each runtime."
 
 [[rule]]
 id = "simulator.logs"
+os = ["macos"]
 name = "Simulator logs"
 bucket = "junk"
 group = "Logs"
@@ -507,6 +536,7 @@ description = "Logs written by simulators."
 
 [[rule]]
 id = "cocoapods.pods"
+os = ["macos"]
 name = "CocoaPods Pods"
 bucket = "deps"
 group = "CocoaPods"
@@ -521,6 +551,7 @@ description = "Installed pods in an iOS project."
 
 [[rule]]
 id = "cocoapods.cache"
+os = ["macos"]
 name = "CocoaPods cache"
 bucket = "caches"
 group = "CocoaPods"
@@ -535,6 +566,7 @@ description = "Pod downloads and spec repos. The old master spec repo alone can 
 
 [[rule]]
 id = "carthage.checkouts"
+os = ["macos"]
 name = "Carthage build and checkouts"
 bucket = "deps"
 group = "Carthage"
@@ -550,6 +582,7 @@ description = "Carthage dependencies and built frameworks."
 
 [[rule]]
 id = "carthage.cache"
+os = ["macos"]
 name = "Carthage cache"
 bucket = "caches"
 group = "Carthage"
@@ -564,6 +597,7 @@ description = "Carthage downloads and its DerivedData."
 
 [[rule]]
 id = "tuist.cache"
+os = ["macos"]
 name = "Tuist cache"
 bucket = "caches"
 group = "Swift"
@@ -578,6 +612,7 @@ description = "Tuist binary and manifest caches."
 
 [[rule]]
 id = "tuist.derived"
+os = ["macos"]
 name = "Tuist Derived folders"
 bucket = "build"
 group = "Xcode"
@@ -611,6 +646,7 @@ description = "Reports and result bundles fastlane scan writes. Only when git ig
 
 [[rule]]
 id = "xcode.ios-updates"
+os = ["macos"]
 name = "iOS firmware downloads"
 bucket = "junk"
 group = "Installers"
@@ -625,6 +661,7 @@ description = "IPSW firmware files downloaded by Finder or iTunes."
 
 [[rule]]
 id = "xcode.ios-backups"
+os = ["macos"]
 name = "iOS device backups"
 bucket = "system"
 group = "Device backups"
@@ -657,6 +694,7 @@ description = "Swift SDKs for cross compiling (Static Linux, WebAssembly, Androi
 
 [[rule]]
 id = "simulator.device-tmp"
+os = ["macos"]
 name = "Simulator device temp folders"
 bucket = "xcode"
 group = "Simulators"

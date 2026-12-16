@@ -11,6 +11,7 @@
 
 [[rule]]
 id = "iterm2.caches"
+os = ["macos"]
 name = "iTerm2 caches"
 bucket = "system"
 group = "Terminals"
@@ -25,6 +26,7 @@ description = "Caches of iTerm2."
 
 [[rule]]
 id = "iterm2.python-runtimes"
+os = ["macos"]
 name = "iTerm2 Python runtimes"
 bucket = "system"
 group = "Terminals"
@@ -40,6 +42,7 @@ description = "Python runtimes iTerm2 downloads for its scripting API, one per v
 
 [[rule]]
 id = "iterm2.saved-state"
+os = ["macos"]
 name = "iTerm2 restorable sessions"
 bucket = "system"
 group = "Terminals"
@@ -81,6 +84,7 @@ description = "Per-process log files the WezTerm GUI and mux server leave in ~/.
 
 [[rule]]
 id = "warp.caches"
+os = ["macos"]
 name = "Warp caches"
 bucket = "system"
 group = "Terminals"
@@ -95,6 +99,7 @@ description = "Caches of the Warp terminal."
 
 [[rule]]
 id = "warp.data"
+os = ["macos"]
 name = "Warp history and state"
 bucket = "system"
 group = "Terminals"
@@ -112,6 +117,7 @@ description = "Warp's database of command blocks, history, AI conversations and 
 
 [[rule]]
 id = "raycast.node-runtimes"
+os = ["macos"]
 name = "Old Raycast Node runtimes"
 bucket = "system"
 group = "Launchers"
@@ -128,6 +134,7 @@ description = "Node.js runtimes Raycast downloaded for extensions; it only runs 
 
 [[rule]]
 id = "dash.docsets"
+os = ["macos"]
 name = "Dash docsets"
 bucket = "system"
 group = "Dev utilities"
@@ -148,6 +155,7 @@ description = "Offline documentation sets downloaded in Dash, one item per docse
 
 [[rule]]
 id = "postman.logs"
+os = ["macos"]
 name = "Postman logs"
 bucket = "junk"
 group = "Logs"
@@ -161,6 +169,7 @@ description = "Postman's app and renderer logs; collections and environments sta
 
 [[rule]]
 id = "proxyman.caches"
+os = ["macos"]
 name = "Proxyman caches"
 bucket = "system"
 group = "Dev utilities"
@@ -175,6 +184,7 @@ description = "Caches of Proxyman; saved sessions and certificates stay."
 
 [[rule]]
 id = "charles.caches"
+os = ["macos"]
 name = "Charles caches"
 bucket = "system"
 group = "Dev utilities"
@@ -193,6 +203,7 @@ description = "Caches of the Charles proxy; saved sessions stay."
 
 [[rule]]
 id = "tableplus.caches"
+os = ["macos"]
 name = "TablePlus caches"
 bucket = "system"
 group = "Dev utilities"
@@ -207,6 +218,7 @@ description = "Caches of TablePlus; saved connections and their passwords stay."
 
 [[rule]]
 id = "dbeaver.drivers"
+os = ["macos"]
 name = "DBeaver drivers"
 bucket = "caches"
 group = "Dev utilities"
@@ -222,6 +234,7 @@ description = "JDBC drivers DBeaver downloaded from Maven; saved connections in 
 
 [[rule]]
 id = "dbeaver.logs"
+os = ["macos"]
 name = "DBeaver logs"
 bucket = "junk"
 group = "Logs"
@@ -234,6 +247,7 @@ description = "DBeaver's workspace error log and debug log, which grow without b
 
 [[rule]]
 id = "sequel-ace.caches"
+os = ["macos"]
 name = "Sequel Ace caches"
 bucket = "system"
 group = "Dev utilities"

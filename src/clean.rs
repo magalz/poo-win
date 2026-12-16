@@ -99,6 +99,16 @@ pub struct ItemResult {
 /// Set by SIGTERM/SIGINT: finish the item in flight, then stop.
 pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The file an app writes to ask a running clean to stop between items.
+pub fn cancel_file() -> Option<PathBuf> {
+    std::env::var_os("POO_CANCEL_FILE").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Whether a clean was asked to stop, by signal, console event or the app's cancel file.
+pub fn cancel_requested() -> bool {
+    CANCEL.load(std::sync::atomic::Ordering::SeqCst) || cancel_file().is_some_and(|p| p.exists())
+}
+
 #[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -114,9 +124,22 @@ pub fn install_cancel_handler() {
 }
 
 /// Lets a running clean stop between items when the app presses Cancel or you hit ^C.
-/// No signal handler is installed on Windows yet.
 #[cfg(windows)]
-pub fn install_cancel_handler() {}
+pub fn install_cancel_handler() {
+    use windows_sys::Win32::Foundation::TRUE;
+    use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT};
+
+    unsafe extern "system" fn on_console(ctrl: u32) -> i32 {
+        if matches!(ctrl, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
+            CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+            return TRUE;
+        }
+        0
+    }
+    unsafe {
+        SetConsoleCtrlHandler(Some(on_console), 1);
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CleanProgress {
@@ -1666,7 +1689,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
     let mut ordered: Vec<&Item> = items.iter().collect();
     ordered.sort_by_key(|i| (i.action.kind == ActionKind::WorktreeRemove, std::cmp::Reverse(i.path.len())));
     for item in ordered {
-        if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+        if cancel_requested() {
             cancelled = true;
             break;
         }

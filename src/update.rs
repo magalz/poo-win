@@ -84,6 +84,9 @@ pub fn managed_by(exe: &Path) -> Option<String> {
     if lower.contains("\\chocolatey\\") {
         return Some("choco upgrade poo".into());
     }
+    if lower.contains("\\programs\\poo\\") {
+        return Some("the Poo app: its updates replace the app and its bundled CLI together".into());
+    }
     // A cargo build is a developer's binary: replacing it with a release would hide their changes.
     if is_cargo_build(&s) {
         return Some("cargo build (this is a development binary)".into());
@@ -155,9 +158,9 @@ fn install(m: &Manifest, force: bool) -> Result<String> {
     if !is_release_build() {
         bail!("{} is a development build of poo; it does not replace itself with a release. Build it again, or install a release (see the README)", exe.display());
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        bail!("updating poo in place is not supported on Windows yet; download the release from GitHub and replace the binary");
+        install_windows(m, &exe)
     }
     #[cfg(unix)]
     {
@@ -193,6 +196,119 @@ fn install(m: &Manifest, force: bool) -> Result<String> {
         let _ = write_stamp(&Stamp { checked_at: now(), latest: m.version.clone(), updated_from: Some(VERSION.into()) });
         Ok(m.version.clone())
     }
+}
+
+/// Downloads and swaps the Windows CLI. The running executable is renamed aside first; the
+/// new copy takes its place, and a detached copy of the new binary deletes the old one once
+/// this process has exited.
+#[cfg(windows)]
+fn install_windows(m: &Manifest, exe: &Path) -> Result<String> {
+    let key = target_key();
+    let url = m.assets.get(&key).with_context(|| format!("no release asset for {}", key))?;
+    let want = m.sha256.get(&key).with_context(|| format!("no checksum for {}", key))?;
+    let data = fetch(url)?;
+    let got = crate::util::sha256_hex(&data);
+    if !got.eq_ignore_ascii_case(want) {
+        bail!("checksum mismatch for {} (expected {}, got {})", key, want, got);
+    }
+    let dir = exe.parent().context("binary has no parent folder")?;
+    let staging = dir.join(format!(".poo-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let res = (|| -> Result<()> {
+        std::fs::create_dir_all(&staging).context("could not write next to the poo binary")?;
+        let new_bin = staging.join("poo.exe");
+        extract_poo_exe(&data, &new_bin)?;
+        let old = staging.join("old-poo.exe");
+        std::fs::rename(exe, &old).context("could not move the running poo aside (permissions?)")?;
+        if let Err(e) = std::fs::rename(&new_bin, exe) {
+            let _ = std::fs::rename(&old, exe);
+            return Err(e).context("could not replace the poo binary");
+        }
+        spawn_cleanup(&old, &staging);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    res?;
+    let _ = write_stamp(&Stamp { checked_at: now(), latest: m.version.clone(), updated_from: Some(VERSION.into()) });
+    Ok(m.version.clone())
+}
+
+#[cfg(windows)]
+fn spawn_cleanup(old: &Path, staging: &Path) {
+    let Ok(current) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(current);
+    cmd.arg("__update-cleanup")
+        .arg(std::process::id().to_string())
+        .arg(old)
+        .arg(staging)
+        .env("POO_NO_UPDATE_CHECK", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    detach(&mut cmd);
+    let _ = cmd.spawn();
+}
+
+/// Removes the previous binary and the update folder once the process that ran it is gone.
+#[cfg(windows)]
+pub fn cleanup_old_from_args() {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    if args.len() != 3 {
+        return;
+    }
+    let Ok(pid) = args[0].parse::<u32>() else { return };
+    wait_for_exit(pid, std::time::Duration::from_secs(60));
+    for _ in 0..20 {
+        if std::fs::remove_file(&args[1]).is_ok() || !Path::new(&args[1]).exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let _ = std::fs::remove_dir_all(&args[2]);
+}
+
+#[cfg(not(windows))]
+pub fn cleanup_old_from_args() {}
+
+#[cfg(windows)]
+fn wait_for_exit(pid: u32, limit: std::time::Duration) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    let h = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if h.is_null() {
+        return;
+    }
+    let ms = limit.as_millis().min(u32::MAX as u128) as u32;
+    let r = unsafe { WaitForSingleObject(h, ms) };
+    unsafe { CloseHandle(h) };
+    if r != WAIT_OBJECT_0 {
+        std::thread::sleep(limit.min(std::time::Duration::from_secs(2)));
+    }
+}
+
+#[cfg(windows)]
+fn extract_poo_exe(data: &[u8], dest: &Path) -> Result<()> {
+    use std::io::Cursor;
+    let mut zip = zip::ZipArchive::new(Cursor::new(data)).context("update archive is not a zip")?;
+    let idx = (0..zip.len())
+        .find(|&i| zip.by_index(i).ok().is_some_and(|e| entry_is_poo_exe(e.name())))
+        .context("update archive has no poo.exe")?;
+    let mut entry = zip.by_index(idx)?;
+    if entry.size() > 300 * 1024 * 1024 {
+        bail!("update archive's poo.exe is too large");
+    }
+    let mut out = std::fs::File::create(dest)?;
+    std::io::copy(&mut entry, &mut out)?;
+    drop(out);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn entry_is_poo_exe(name: &str) -> bool {
+    name.replace('\\', "/").rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("poo.exe"))
 }
 
 #[cfg(unix)]
@@ -303,7 +419,7 @@ pub fn background(auto: bool) -> Option<String> {
     match managed_by(&exe) {
         Some(mgr) => Some(format!("poo {} is available (you have {}). Update with {}.", st.latest, VERSION, mgr)),
         // The background run installs it, unless it can't write next to the binary.
-        None if auto && !cfg!(windows) && exe.parent().is_some_and(writable) => None,
+        None if auto && exe.parent().is_some_and(writable) => None,
         None if auto => Some(format!("poo {} is available (you have {}). {}", st.latest, VERSION, update_hint(true))),
         None => Some(format!("poo {} is available (you have {}). {}", st.latest, VERSION, update_hint(false))),
     }
@@ -311,9 +427,7 @@ pub fn background(auto: bool) -> Option<String> {
 
 /// How to get a newer poo where it cannot replace itself.
 fn update_hint(auto: bool) -> &'static str {
-    if cfg!(windows) {
-        "Updating in place is not supported on Windows yet; download the release from GitHub."
-    } else if auto {
+    if auto && !cfg!(windows) {
         "Run `sudo poo update`."
     } else {
         "Run `poo update`."
@@ -363,14 +477,7 @@ pub fn background_run(auto: bool) -> Result<Option<String>> {
     if !auto || !newer(&m.version, VERSION) || manager().is_some() {
         return Ok(None);
     }
-    #[cfg(not(unix))]
-    {
-        Ok(None)
-    }
-    #[cfg(unix)]
-    {
-        install(&m, false).map(Some)
-    }
+    install(&m, false).map(Some)
 }
 
 #[cfg(test)]
@@ -412,5 +519,45 @@ mod tests {
         assert!(managed_by(Path::new(r"C:\Users\me\dev\poo\target\debug\poo.exe")).unwrap().contains("cargo"));
         assert!(managed_by(Path::new(r"C:\Users\me\scoop\apps\poo\current\poo.exe")).unwrap().contains("scoop"));
         assert!(managed_by(Path::new(r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\poo\poo.exe")).unwrap().contains("winget"));
+        assert!(managed_by(Path::new(r"C:\Users\me\AppData\Local\Programs\Poo\bin\poo.exe")).unwrap().contains("Poo app"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_zip_extracts_only_the_poo_binary() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        assert!(entry_is_poo_exe("poo/poo.exe"));
+        assert!(entry_is_poo_exe("poo\\POO.EXE"));
+        assert!(!entry_is_poo_exe("poo/README.md"));
+        assert!(!entry_is_poo_exe("poo/notpoo.exe"));
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            w.start_file("poo/README.md", opts).unwrap();
+            w.write_all(b"readme").unwrap();
+            w.start_file("poo/poo.exe", opts).unwrap();
+            w.write_all(b"MZ-new-binary").unwrap();
+            w.finish().unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("poo-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("poo.exe");
+        extract_poo_exe(buf.get_ref(), &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"MZ-new-binary");
+
+        let mut empty = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut empty);
+            w.start_file("poo/README.md", SimpleFileOptions::default()).unwrap();
+            w.write_all(b"readme").unwrap();
+            w.finish().unwrap();
+        }
+        assert!(extract_poo_exe(empty.get_ref(), &dest).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -229,13 +229,76 @@ jobs:
             dist/poo-*-apple-darwin.tar.gz
           if-no-files-found: error
 
+  # Windows CLI (x64). Signed with Authenticode when the certificate secrets exist; an
+  # unsigned build is uploaded for manual testing but is kept out of latest.json.
+  windows-cli:
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+      - run: scripts/stamp-version.sh "${{ needs.version.outputs.version }}"
+      - run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: sign the CLI
+        id: sign
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target/x86_64-pc-windows-msvc/release/poo.exe'
+          $signed = '0'
+          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'windows-cert.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe |
+              Where-Object { $_.FullName -match 'x64\\signtool\.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw 'signtool.exe was not found in the Windows SDK' }
+            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $exe
+            if ($LASTEXITCODE -ne 0) { throw 'signtool failed' }
+            Remove-Item $pfx -Force
+            $signed = '1'
+          } else {
+            Write-Warning 'Windows signing secrets are not set: publishing an unsigned CLI artifact only.'
+          }
+          "signed=$signed" >> $env:GITHUB_OUTPUT
+      - name: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'target/x86_64-pc-windows-msvc/release/poo.exe'
+          & $bin --version | Select-String -SimpleMatch "poo $env:VERSION" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'version mismatch' }
+          New-Item -ItemType Directory -Force -Path out/poo | Out-Null
+          Copy-Item $bin out/poo/poo.exe
+          Copy-Item README.md, LICENSE out/poo/
+          Compress-Archive -Path out/poo -DestinationPath 'poo-x86_64-pc-windows-msvc.zip' -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-x86_64-pc-windows-msvc
+          path: poo-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
+
   publish:
-    needs: [version, cli, app]
+    needs: [version, cli, app, windows-cli]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       VERSION: ${{ needs.version.outputs.version }}
       SIGNING: ${{ needs.app.outputs.signing }}
+      WINDOWS_SIGNED: ${{ needs.windows-cli.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -251,18 +314,28 @@ jobs:
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}"
           prev="$(git tag --sort=-v:refname | grep -v "^v${VERSION}$" | head -n1 || true)"
           changes="$(git log --no-merges --format='- %s' ${prev:+$prev..}HEAD | grep -v -e '\[skip release\]' -e '^- docs:' -e '^- chore:' -e '^- site:' | head -n 30 || true)"
+          if [ "$WINDOWS_SIGNED" = "1" ]; then
+            win_note='**Windows CLI (x64)**: `poo-x86_64-pc-windows-msvc.zip`, or `irm https://poo.morajabi.com/install.ps1 | iex`. Signed.'
+          else
+            if [ -f artifacts/poo-x86_64-pc-windows-msvc.zip ]; then
+              mv artifacts/poo-x86_64-pc-windows-msvc.zip artifacts/poo-x86_64-pc-windows-msvc-unsigned.zip
+            fi
+            win_note='**Windows CLI (x64)**: unsigned preview build (`poo-x86_64-pc-windows-msvc-unsigned.zip`), left out of the updater until signing keys are configured.'
+            echo "::warning::Windows signing secrets are missing: the Windows CLI is not in latest.json"
+          fi
           cat > notes.md <<NOTES
           Poo finds and safely frees the disk space your dev work eats: build output, caches, simulators and agent worktrees. Menu bar app, CLI and MCP server. [What it does](https://github.com/${GITHUB_REPOSITORY}#readme).
 
           **Poo.app** (macOS 15+, universal): [Poo.app.zip](${base}/Poo.app.zip). ${SIGNING}. Updates itself. To use the CLI from Terminal too: Poo menu › Install Command-Line Tool.
 
           **CLI only**: \`curl -fsSL poo.morajabi.com/install | sh\`, or a tarball below. Checksums in \`SHA256SUMS\`.
+          ${win_note}
 
           ### Changes
           ${changes:-- Maintenance}
           NOTES
           python3 scripts/release-manifest.py "$VERSION" "$base" artifacts > artifacts/latest.json
-          (cd artifacts && sha256sum *.tar.gz Poo.app.zip latest.json $(ls appcast.xml 2>/dev/null) > SHA256SUMS)
+          (cd artifacts && sha256sum *.tar.gz *.zip latest.json $(ls appcast.xml 2>/dev/null) > SHA256SUMS)
           cat artifacts/latest.json artifacts/SHA256SUMS
           [ -f artifacts/appcast.xml ] || echo "::warning::no appcast.xml in this release (SPARKLE_PRIVATE_KEY missing)"
       - name: publish the release
@@ -272,7 +345,7 @@ jobs:
           SHA: ${{ needs.version.outputs.sha }}
         run: |
           set -eu
-          files="$(ls artifacts/*.tar.gz artifacts/Poo.app.zip artifacts/latest.json artifacts/SHA256SUMS $(ls artifacts/appcast.xml 2>/dev/null))"
+          files="$(ls artifacts/*.tar.gz artifacts/*.zip artifacts/latest.json artifacts/SHA256SUMS $(ls artifacts/appcast.xml 2>/dev/null))"
           # The releases API sometimes answers 403 for a moment; retry before giving up.
           for i in 1 2 3 4 5; do
             if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

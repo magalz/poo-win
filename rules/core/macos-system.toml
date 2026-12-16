@@ -1,3 +1,5 @@
+os = ["macos"]
+
 # macOS-level caches beyond ~/Library/Caches: GPU shader caches in your private cache
 # folder, WebKit caches of apps, device firmware, Apple app containers and the system-wide
 # /Library folders. Rules that would make macOS ask for permission, or that need admin

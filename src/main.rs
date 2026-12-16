@@ -37,6 +37,9 @@ struct Cli {
     /// Interactive UI without motion (also POO_NO_ANIMATION or macOS Reduce Motion).
     #[arg(long, global = true)]
     no_animation: bool,
+    /// File whose creation asks a running clean to stop between items (used by the app).
+    #[arg(long, global = true, hide = true)]
+    cancel_file: Option<std::path::PathBuf>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -1226,7 +1229,7 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
                 status: "waiting".into(),
             });
         };
-        let stop = || clean::CANCEL.load(std::sync::atomic::Ordering::SeqCst);
+        let stop = clean::cancel_requested;
         match poo::schedule::RunLock::acquire_wait(&opts.actor, lock_wait(), &waiting, &stop) {
             Ok(l) => Some(l),
             // Cancel pressed while waiting: a cancelled clean that did nothing.
@@ -2688,6 +2691,10 @@ fn main() -> ExitCode {
         poo::telemetry::flush();
         return ExitCode::SUCCESS;
     }
+    if std::env::args().nth(1).as_deref() == Some("__update-cleanup") {
+        poo::update::cleanup_old_from_args();
+        return ExitCode::SUCCESS;
+    }
     poo::telemetry::install_panic_hook();
     let matches = cli_command().get_matches();
     let command = matches.subcommand_name().unwrap_or("overview").to_string();
@@ -2695,6 +2702,9 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => e.exit(),
     };
+    if let Some(p) = &cli.cancel_file {
+        std::env::set_var("POO_CANCEL_FILE", p);
+    }
     let json_errors = cli.json || (!cli.text && !is_tty(1));
     if !json_errors && is_tty(2) && command != "ui" && cli.cmd.is_some() {
         if let Some(n) = poo::telemetry::notice_once() {
