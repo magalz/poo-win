@@ -621,6 +621,7 @@ pub fn tool_dirs() -> Vec<PathBuf> {
 
 /// The `bin` folder of nvm's default node: the version `~/.nvm/alias/default` names when it
 /// is installed as such, else the newest installed one. nvm adds it to PATH only in a shell.
+#[cfg(not(windows))]
 fn nvm_default_bin(home: &Path) -> Option<PathBuf> {
     let versions = home.join(".nvm/versions/node");
     let named = std::fs::read_to_string(home.join(".nvm/alias/default")).ok().map(|s| s.trim().to_string());
