@@ -58,6 +58,10 @@ pub fn new_folder(label: &str) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir(), std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    {
+        crate::platform::restrict_dir_to_current_user(&dir())?;
+    }
     let base = format!("{}-{}", time, safe);
     for n in 1u32.. {
         let path = if n == 1 { parent.join(&base) } else { parent.join(format!("{}-{}", base, n)) };

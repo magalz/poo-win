@@ -87,6 +87,10 @@ pub fn configure_detached(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
+pub fn spawn_captured(command: &mut Command) -> std::io::Result<Child> {
+    command.spawn()
+}
+
 pub fn wait_until(child: &mut Child, deadline: Instant) -> WaitOutcome {
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -141,6 +145,8 @@ fn stop_group(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+pub fn release_group(_pid: u32) {}
 
 pub fn kill_group(pid: u32) {
     unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };

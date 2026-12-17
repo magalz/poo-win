@@ -942,6 +942,7 @@ pub fn notify(title: &str, body: &str) {
 /// Poo.app's executable: the app this CLI is bundled in, else one in an Applications folder.
 /// Only an app whose Info.plist says it takes `--notify`: an older one would start a second
 /// copy of itself instead.
+#[cfg(unix)]
 fn app_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
     let bundled = exe.as_deref().and_then(app_of_bundled_cli);
@@ -949,6 +950,7 @@ fn app_binary() -> Option<PathBuf> {
     bundled.into_iter().chain(installed).find(|app| takes_notify(app)).map(|app| app.join("Contents/MacOS/Poo"))
 }
 
+#[cfg(any(unix, test))]
 fn takes_notify(app: &std::path::Path) -> bool {
     app.join("Contents/MacOS/Poo").is_file()
         && plist::Value::from_file(app.join("Contents/Info.plist"))
@@ -958,6 +960,7 @@ fn takes_notify(app: &std::path::Path) -> bool {
 }
 
 /// `<X>.app/Contents/Resources/bin/poo` -> `<X>.app`.
+#[cfg(any(unix, test))]
 fn app_of_bundled_cli(exe: &std::path::Path) -> Option<PathBuf> {
     let app = exe.parent()?.parent()?.parent()?.parent()?;
     (exe.parent()?.ends_with("Contents/Resources/bin") && app.extension().is_some_and(|e| e == "app")).then(|| app.to_path_buf())
@@ -965,6 +968,7 @@ fn app_of_bundled_cli(exe: &std::path::Path) -> Option<PathBuf> {
 
 /// Runs `Poo --notify`, which posts and exits (see app/Sources/Poo/NotifyCommand.swift).
 /// False when the app could not run or say what happened, so the caller can fall back.
+#[cfg(unix)]
 fn notify_via_app(app: &std::path::Path, title: &str, body: &str) -> bool {
     use std::process::{Command, Stdio};
     let Ok(mut child) = Command::new(app)

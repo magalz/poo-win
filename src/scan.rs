@@ -3469,10 +3469,8 @@ const SCAN_LOCK_OFFSET: u64 = 1 << 30;
 #[cfg(windows)]
 fn scan_ov() -> windows_sys::Win32::System::IO::OVERLAPPED {
     let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
-    unsafe {
-        ov.Anonymous.Anonymous.Offset = SCAN_LOCK_OFFSET as u32;
-        ov.Anonymous.Anonymous.OffsetHigh = (SCAN_LOCK_OFFSET >> 32) as u32;
-    }
+    ov.Anonymous.Anonymous.Offset = SCAN_LOCK_OFFSET as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (SCAN_LOCK_OFFSET >> 32) as u32;
     ov
 }
 
