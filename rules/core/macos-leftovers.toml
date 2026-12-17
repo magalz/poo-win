@@ -1,4 +1,4 @@
-os = ["macos"]
+os = ["macos", "linux"]
 
 # Leftovers of apps that are no longer installed. The app-leftovers provider lists entries
 # named like a bundle id (com.vendor.App) that no app in /Applications, ~/Applications,

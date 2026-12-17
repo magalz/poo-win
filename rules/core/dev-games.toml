@@ -3,7 +3,7 @@
 
 [[rule]]
 id = "unity.package-cache"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Unity package cache"
 bucket = "caches"
 group = "Game engines"
@@ -18,7 +18,7 @@ description = "Unity Package Manager's global cache of registry, git and npm pac
 
 [[rule]]
 id = "unity.asset-store"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Unity Asset Store downloads"
 bucket = "caches"
 group = "Game engines"
@@ -34,7 +34,7 @@ description = "Asset Store packages you downloaded, one folder per publisher. Al
 
 [[rule]]
 id = "unity.logs"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Unity and Unity Hub logs"
 bucket = "junk"
 group = "Logs"
@@ -48,7 +48,7 @@ description = "Editor, player and Hub logs."
 
 [[rule]]
 id = "unity.editors"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Old Unity editor versions"
 bucket = "caches"
 group = "Game engines"
@@ -111,7 +111,7 @@ description = "Saved/Logs and Saved/Crashes of a project. Autosaves and Saved/Co
 
 [[rule]]
 id = "unreal.shared-ddc"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Unreal shared derived data cache"
 bucket = "caches"
 group = "Game engines"
@@ -126,7 +126,7 @@ description = "The local DDC every Unreal project on this Mac shares: compiled s
 
 [[rule]]
 id = "unreal.engines"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Old Unreal Engine versions"
 bucket = "caches"
 group = "Game engines"
@@ -147,7 +147,7 @@ recommend = "Keep the EngineAssociation versions of your .uproject files."
 
 [[rule]]
 id = "godot.editor-cache"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Godot editor cache"
 bucket = "caches"
 group = "Game engines"
@@ -162,7 +162,7 @@ description = "Godot's editor shader cache and resource thumbnails."
 
 [[rule]]
 id = "godot.export-templates"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Godot export templates"
 bucket = "caches"
 group = "Game engines"

@@ -1,4 +1,4 @@
-os = ["macos"]
+os = ["macos", "linux"]
 
 # Web browsers on macOS: HTTP, code and GPU/shader caches per browser,
 # downloaded browser components, on-device AI models and superseded framework versions.

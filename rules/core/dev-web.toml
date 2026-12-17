@@ -410,7 +410,7 @@ description = "Packages pnpm dlx and pnpx installed to run once, one item per in
 
 [[rule]]
 id = "pnpm.tools"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "pnpm self-installed versions"
 bucket = "caches"
 group = "Node"
@@ -425,7 +425,7 @@ description = "pnpm versions pnpm downloaded to honour packageManager fields."
 
 [[rule]]
 id = "bun.transpiler-cache"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Bun transpiler cache"
 bucket = "caches"
 group = "Node"

@@ -1,4 +1,4 @@
-os = ["macos"]
+os = ["macos", "linux"]
 
 # Per-app caches for common macOS apps: chat and meetings, mail and office, media and
 # design, games, notes, cloud sync and app updaters. Specific paths here win over the

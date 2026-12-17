@@ -75,7 +75,7 @@ description = "Background symbol indexes clangd (.cache/clangd) and ccls keep in
 
 [[rule]]
 id = "cpp.clangd-global"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "clangd global index"
 bucket = "caches"
 group = "C / C++"
@@ -197,7 +197,7 @@ description = "Packages xmake installed for your projects and its download cache
 
 [[rule]]
 id = "bazel.output-bases"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Bazel output bases"
 bucket = "build"
 group = "Bazel"

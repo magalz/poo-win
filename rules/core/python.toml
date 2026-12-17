@@ -242,7 +242,7 @@ description = "Poetry downloads. Its virtualenvs are listed separately (poetry.v
 
 [[rule]]
 id = "poetry.virtualenvs"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Poetry virtualenvs"
 bucket = "deps"
 group = "Python envs outside projects"
@@ -318,7 +318,7 @@ description = "Logs pipx writes on every install."
 
 [[rule]]
 id = "hatch.envs"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Hatch environments"
 bucket = "deps"
 group = "Python envs outside projects"
@@ -334,7 +334,7 @@ description = "Hatch's environments, one folder per project. hatch run recreates
 
 [[rule]]
 id = "hatch.cache"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Hatch and PDM caches"
 bucket = "caches"
 group = "Python"
@@ -349,7 +349,7 @@ description = "Download and wheel caches of Hatch and PDM."
 
 [[rule]]
 id = "pdm.venvs"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "PDM virtualenvs"
 bucket = "deps"
 group = "Python envs outside projects"
@@ -379,7 +379,7 @@ description = "pip, setuptools and wheel copies virtualenv seeds new environment
 
 [[rule]]
 id = "python.formatter-caches"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Black and pip-tools caches"
 bucket = "caches"
 group = "Python"
@@ -497,7 +497,7 @@ recommend = "pre-commit gc removes environments no config references."
 
 [[rule]]
 id = "jupyter.runtime"
-os = ["macos"]
+os = ["macos", "linux"]
 name = "Jupyter runtime files"
 bucket = "junk"
 group = "Temp"
