@@ -266,7 +266,18 @@ fn sequence_name(gd: &Path) -> Option<&'static str> {
         std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(gd.join("sequencer/todo")).ok()?
     };
     #[cfg(windows)]
-    let mut todo = std::fs::File::open(gd.join("sequencer/todo")).ok()?;
+    let mut todo = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = gd.join("sequencer/todo");
+        if crate::platform::is_reparse_or_cloud(&path) {
+            return None;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?
+    };
     if !todo.metadata().ok()?.is_file() {
         return None;
     }

@@ -21,7 +21,10 @@ use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+};
 use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -163,6 +166,41 @@ pub fn os_str_bytes(s: &OsStr) -> Cow<'_, [u8]> {
     Cow::Owned(s.to_string_lossy().into_owned().into_bytes())
 }
 
+/// Restricts a folder to the current user (plus SYSTEM and Administrators), like 0700.
+/// Uses icacls with explicit grants so inherited users or groups cannot read backups.
+pub fn restrict_dir_to_current_user(path: &Path) -> std::io::Result<()> {
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let icacls = root.join("System32").join("icacls.exe");
+    let user = std::env::var("USERNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "USERNAME is not set"))?;
+    let account = match std::env::var("USERDOMAIN").ok().filter(|v| !v.trim().is_empty()) {
+        Some(domain) => format!("{domain}\\{user}"),
+        None => user,
+    };
+    let grants = [
+        format!("{account}:(OI)(CI)F"),
+        "*S-1-5-18:(OI)(CI)F".to_string(),
+        "*S-1-5-32-544:(OI)(CI)F".to_string(),
+    ];
+    let output = Command::new(&icacls)
+        .arg(path)
+        .arg("/inheritance:r")
+        .args(grants.iter().flat_map(|g| ["/grant:r".to_string(), g.clone()]))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("icacls failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
+        ));
+    }
+    Ok(())
+}
+
 pub fn configure_capture(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
@@ -171,17 +209,58 @@ pub fn configure_detached(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
 }
 
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Associates the child with a job object so a timeout can terminate everything it started.
+/// Assignment happens just after spawn; processes that escaped before it are still killed by
+/// the direct-child fallback.
+fn job_for_child(child: &Child) -> Option<JobHandle> {
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return None;
+        }
+        let job = JobHandle(raw);
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, child.id());
+        if process.is_null() {
+            return None;
+        }
+        let assigned = AssignProcessToJobObject(job.0, process) != 0;
+        CloseHandle(process);
+        assigned.then_some(job)
+    }
+}
+
 pub fn wait_until(child: &mut Child, deadline: Instant) -> WaitOutcome {
+    let job = job_for_child(child);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return WaitOutcome::Exited(status),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
+                if let Some(job) = &job {
+                    unsafe {
+                        TerminateJobObject(job.0, 1);
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return WaitOutcome::TimedOut;
             }
             Err(e) => {
+                if let Some(job) = &job {
+                    unsafe {
+                        TerminateJobObject(job.0, 1);
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return WaitOutcome::Failed(e.to_string());
@@ -285,4 +364,24 @@ pub fn open_url(url: &str) -> std::io::Result<bool> {
 
 pub fn open_with(app: &str, path: &Path) -> std::io::Result<bool> {
     run_shell(&open_with_request(app, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_for_child_assigns_the_spawned_process() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "ping", "-n", "2", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        configure_capture(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let assigned = job_for_child(&child).is_some();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(assigned, "Windows job object assignment failed");
+    }
 }
