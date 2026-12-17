@@ -840,16 +840,16 @@ mod terminal_cli {
             {
                 TerminalCliStatus {
                     state: "installed".into(),
-                    path: Some(bundled.display().to_string()),
+                    path: Some(native_path(&bundled.display().to_string())),
                 }
             }
             (Some(found), _) => TerminalCliStatus {
                 state: "separate".into(),
-                path: Some(found.display().to_string()),
+                path: Some(native_path(&found.display().to_string())),
             },
             (None, Some(bundled)) => TerminalCliStatus {
                 state: "not_installed".into(),
-                path: Some(bundled.display().to_string()),
+                path: Some(native_path(&bundled.display().to_string())),
             },
             (None, None) => TerminalCliStatus {
                 state: "unavailable".into(),
