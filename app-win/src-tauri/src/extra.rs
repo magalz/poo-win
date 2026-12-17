@@ -1045,9 +1045,9 @@ mod terminal_cli {
         #[test]
         fn expand_environment_expands_known_variables_and_keeps_unknown() {
             std::env::set_var("POO_TEST_EXPAND", "Value");
-            let expanded = expand_environment(r"%POO_TEST_EXPAND%in;%POO_TEST_MISSING%");
+            let expanded = expand_environment(r"%POO_TEST_EXPAND%\bin;%POO_TEST_MISSING%");
             std::env::remove_var("POO_TEST_EXPAND");
-            assert_eq!(expanded, r"Valuein;%POO_TEST_MISSING%");
+            assert_eq!(expanded, r"Value\bin;%POO_TEST_MISSING%");
         }
 
         #[test]
