@@ -1,5 +1,6 @@
 use super::{FileMeta, WaitOutcome};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::Metadata;
 use std::os::windows::ffi::OsStrExt;
@@ -7,6 +8,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, SYSTEMTIME};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -23,7 +25,8 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    OpenProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS, PROCESS_SUSPEND_RESUME,
+    PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
 use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -210,6 +213,7 @@ pub fn configure_detached(cmd: &mut Command) {
 }
 
 struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+unsafe impl Send for JobHandle {}
 
 impl Drop for JobHandle {
     fn drop(&mut self) {
@@ -219,48 +223,99 @@ impl Drop for JobHandle {
     }
 }
 
-/// Associates the child with a job object so a timeout can terminate everything it started.
-/// Assignment happens just after spawn; processes that escaped before it are still killed by
-/// the direct-child fallback.
-fn job_for_child(child: &Child) -> Option<JobHandle> {
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtResumeProcess(process_handle: windows_sys::Win32::Foundation::HANDLE) -> i32;
+}
+
+static JOBS: OnceLock<Mutex<HashMap<u32, JobHandle>>> = OnceLock::new();
+
+fn jobs() -> &'static Mutex<HashMap<u32, JobHandle>> {
+    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_job(pid: u32, job: JobHandle) {
+    jobs().lock().unwrap_or_else(|e| e.into_inner()).insert(pid, job);
+}
+
+fn take_job(pid: u32) -> Option<JobHandle> {
+    jobs().lock().unwrap_or_else(|e| e.into_inner()).remove(&pid)
+}
+
+fn resume(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    unsafe { NtResumeProcess(handle) >= 0 }
+}
+
+fn resume_pid(pid: u32) -> bool {
     unsafe {
-        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if raw.is_null() {
-            return None;
-        }
-        let job = JobHandle(raw);
-        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, child.id());
+        let process = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
         if process.is_null() {
-            return None;
+            return false;
         }
-        let assigned = AssignProcessToJobObject(job.0, process) != 0;
+        let ok = resume(process);
         CloseHandle(process);
-        assigned.then_some(job)
+        ok
     }
 }
 
+/// Spawns a child suspended, assigns it to a job object, then resumes it. The suspension
+/// closes the race where a fast descendant starts before its parent is in the job. The job
+/// stays registered until the pipe readers finish, so a descendant holding stdout/stderr can
+/// be terminated by `kill_group` after the direct child exits.
+pub fn spawn_captured(cmd: &mut Command) -> std::io::Result<Child> {
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let process = unsafe {
+        OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME, 0, pid)
+    };
+    if process.is_null() {
+        if !resume_pid(pid) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(child);
+    }
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        let resumed = resume(process);
+        unsafe { CloseHandle(process) };
+        if !resumed {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(child);
+    }
+    let job = JobHandle(raw);
+    let assigned = unsafe { AssignProcessToJobObject(job.0, process) != 0 };
+    let resumed = resume(process);
+    unsafe { CloseHandle(process) };
+    if !resumed {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::last_os_error());
+    }
+    if assigned {
+        register_job(pid, job);
+    }
+    Ok(child)
+}
+
 pub fn wait_until(child: &mut Child, deadline: Instant) -> WaitOutcome {
-    let job = job_for_child(child);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return WaitOutcome::Exited(status),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
-                if let Some(job) = &job {
-                    unsafe {
-                        TerminateJobObject(job.0, 1);
-                    }
-                }
+                kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return WaitOutcome::TimedOut;
             }
             Err(e) => {
-                if let Some(job) = &job {
-                    unsafe {
-                        TerminateJobObject(job.0, 1);
-                    }
-                }
+                kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return WaitOutcome::Failed(e.to_string());
@@ -269,7 +324,21 @@ pub fn wait_until(child: &mut Child, deadline: Instant) -> WaitOutcome {
     }
 }
 
-pub fn kill_group(_pid: u32) {}
+/// Terminates the process tree registered for a spawned child, if it still exists.
+pub fn kill_group(pid: u32) {
+    if let Some(job) = take_job(pid) {
+        unsafe {
+            TerminateJobObject(job.0, 1);
+        }
+    }
+}
+
+/// Drops the job handle after every pipe has been drained. A still-running descendant is left
+/// alone at this point: this mirrors the Unix path, which only kills a group when a pipe stays
+/// open past its deadline.
+pub fn release_group(pid: u32) {
+    drop(take_job(pid));
+}
 
 pub fn try_lock_exclusive(file: &std::fs::File) -> bool {
     let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -371,17 +440,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn job_for_child_assigns_the_spawned_process() {
+    fn timeout_kills_a_descendant_that_holds_the_pipes() {
+        let dir = std::env::temp_dir().join(format!("poo-job-descendant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker.txt");
+        let parent = dir.join("parent.cmd");
+        let script = format!(
+            "@echo off\r\nstart \"\" /b powershell -NoProfile -Command \"Start-Sleep -Seconds 2; Set-Content -LiteralPath '{}' -Value alive\"\r\nexit /b 0\r\n",
+            marker.display()
+        );
+        std::fs::write(&parent, script).unwrap();
+        let argv = vec!["cmd.exe".to_string(), "/C".to_string(), parent.to_string_lossy().into_owned()];
+        let probe = crate::util::run_probe(&argv, None, 1);
+        std::thread::sleep(Duration::from_millis(2600));
+        let survived = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!survived, "descendant survived the timeout and wrote its marker; probe={probe:?}");
+    }
+
+    #[test]
+    fn spawn_captured_registers_a_job_for_the_child() {
         let mut cmd = Command::new("cmd.exe");
         cmd.args(["/C", "ping", "-n", "2", "127.0.0.1"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        configure_capture(&mut cmd);
-        let mut child = cmd.spawn().unwrap();
-        let assigned = job_for_child(&child).is_some();
+        let mut child = spawn_captured(&mut cmd).unwrap();
+        let pid = child.id();
+        assert!(take_job(pid).is_some(), "Windows job object was not registered");
         let _ = child.kill();
         let _ = child.wait();
-        assert!(assigned, "Windows job object assignment failed");
     }
 }

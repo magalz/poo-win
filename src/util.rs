@@ -451,7 +451,7 @@ fn run_reading(mut command: std::process::Command, timeout_secs: u64, stderr: bo
         .stdout(Stdio::piped())
         .stderr(if stderr { Stdio::piped() } else { Stdio::null() });
     crate::platform::configure_capture(&mut command);
-    let mut child = command.spawn().ok()?;
+    let mut child = crate::platform::spawn_captured(&mut command).ok()?;
     background_child(child.id());
     // Each pipe is read on its own thread, so a full one never blocks the child.
     fn read(mut r: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Option<Vec<u8>>> {
@@ -472,6 +472,7 @@ fn run_reading(mut command: std::process::Command, timeout_secs: u64, stderr: bo
                 Some(rx) => finish_reading(&child, &rx, deadline)?,
                 None => vec![],
             };
+            crate::platform::release_group(child.id());
             Some((status, out, err))
         }
         crate::platform::WaitOutcome::TimedOut | crate::platform::WaitOutcome::Failed(_) => None,
@@ -533,7 +534,7 @@ pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Pr
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::platform::configure_capture(&mut c);
-    let spawned = c.spawn();
+    let spawned = crate::platform::spawn_captured(&mut c);
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Probe::Unknown(format!("`{}` is not installed", name)),
@@ -565,6 +566,7 @@ pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Pr
     match crate::platform::wait_until(&mut child, deadline) {
         crate::platform::WaitOutcome::Exited(status) => {
             let (out, err) = finish_reading(&child, &rx, deadline);
+            crate::platform::release_group(child.id());
             // A failing tool says why on stderr, usually last ("Removing: ..." on stdout is
             // progress, not the reason). Only a tool silent on stderr is quoted from stdout.
             let last = |t: &str| t.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(String::from);
