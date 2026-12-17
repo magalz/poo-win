@@ -43,7 +43,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "resources/bin/poo.exe": "bin/poo.exe"
+      "resources/bin/poo.exe": "bin/poo.exe",
+      "nsis/remove-terminal-path.ps1": "remove-terminal-path.ps1"
     },
     "windows": {
       "webviewInstallMode": {
