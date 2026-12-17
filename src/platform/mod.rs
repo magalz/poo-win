@@ -126,6 +126,11 @@ mod tests {
         let icacls = PathBuf::from(root).join("System32").join("icacls.exe");
         let out = std::process::Command::new(icacls).arg(&d).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("(I)"),
+            "inherited ACEs remain: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 
