@@ -461,16 +461,17 @@ fn ends_sep(v: &str) -> bool {
 fn path_starts_with(child: &Path, parent: &Path) -> bool {
     #[cfg(windows)]
     {
-        let child = crate::util::strip_verbatim_path(child);
-        let parent = crate::util::strip_verbatim_path(parent);
-        let mut c = child.components();
-        for p in parent.components() {
-            let Some(x) = c.next() else { return false };
-            if !x.as_os_str().to_string_lossy().to_ascii_lowercase().eq(&p.as_os_str().to_string_lossy().to_ascii_lowercase()) {
-                return false;
-            }
+        fn normalized(path: &Path) -> String {
+            let native = crate::util::display_path(path).replace('/', "\\");
+            native.trim_end_matches('\\').to_ascii_lowercase()
         }
-        true
+        let child = normalized(child);
+        let parent = normalized(parent);
+        if parent.is_empty() {
+            return child.is_empty();
+        }
+        child == parent
+            || (child.starts_with(&parent) && child.as_bytes().get(parent.len()) == Some(&b'\\'))
     }
     #[cfg(not(windows))]
     {
@@ -1426,8 +1427,22 @@ mod windows_impl {
                 continue;
             }
             let known = wants_args(&name);
-            let info = inspect(entry.pid, known);
-            if unreadable_known_build_tool_is_unknown(&name, info.cwd.is_some(), info.args.is_some()) {
+            let needs_env = matches!(name.as_str(), "cargo" | "cargo-nextest");
+            let readable = |info: &Inspection| {
+                !known
+                    || (info.cwd.is_some() && info.args.is_some() && (!needs_env || info.env.is_some()))
+            };
+            let mut info = inspect(entry.pid, known);
+            // A vanishing process, or one whose PEB is briefly unreadable, must not turn the
+            // whole process list into "unknown"; retry a couple of times before failing closed.
+            for _ in 0..2 {
+                if readable(&info) || !process_alive(entry.pid) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                info = inspect(entry.pid, known);
+            }
+            if !readable(&info) {
                 if !process_alive(entry.pid) {
                     continue;
                 }
@@ -1446,7 +1461,6 @@ mod windows_impl {
                     }
                     return None;
                 };
-                let needs_env = matches!(name.as_str(), "cargo" | "cargo-nextest");
                 let env = match info.env {
                     Some(e) => e,
                     None if needs_env => {
@@ -1937,6 +1951,33 @@ mod windows_tests {
         assert!(name_matches("codex", "Codex"));
         assert!(name_matches("cursor", "Cursor.exe"));
         assert!(!name_matches("chrome", "Chromium"));
+    }
+
+    #[test]
+    fn a_running_wow64_interpreter_does_not_make_the_process_list_unknown() {
+        let exe = Path::new(r"C:\Windows\SysWOW64\WindowsPowerShell
+1.0\powershell.exe");
+        if !exe.is_file() {
+            return;
+        }
+        let mut child = std::process::Command::new(exe)
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 3"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let listed = try_list();
+        let pid = child.id();
+        let _ = child.kill();
+        let _ = child.wait();
+        let listed = listed.expect("a readable 32-bit interpreter must not make the process list unknown");
+        let entry = listed
+            .iter()
+            .find(|p| p.pid as u32 == pid)
+            .expect("the 32-bit interpreter was not listed");
+        assert!(entry.works_in(&std::env::current_dir().unwrap()), "its cwd was not read");
     }
 
     #[test]
