@@ -585,7 +585,7 @@ mod terminal_cli {
 
     const ENV_KEY: &str = "Environment";
     const PATH_VALUE: &str = "Path";
-    const POO_NAMES: [&str; 4] = ["poo.exe", "poo.cmd", "poo.bat", "poo"];
+    const POO_NAMES: [&str; 3] = ["poo.exe", "poo.cmd", "poo.bat"];
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -771,10 +771,20 @@ mod terminal_cli {
         out
     }
 
+    fn native_path(path: &str) -> String {
+        let raw = path.trim();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+
     fn comparable(path: &str) -> String {
         let trimmed = path.trim().trim_matches('"');
-        let native = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-        native
+        native_path(trimmed)
             .trim_end_matches(['\\', '/'])
             .replace('/', "\\")
             .to_lowercase()
@@ -789,7 +799,7 @@ mod terminal_cli {
         if path_has_dir(raw_path, dir) {
             return raw_path.to_string();
         }
-        let entry = dir.display().to_string();
+        let entry = native_path(&dir.display().to_string());
         let trimmed = raw_path.trim_end();
         if trimmed.is_empty() {
             entry
@@ -943,6 +953,11 @@ mod terminal_cli {
             );
             let already = format!(r"C:\Windows;c:\users\me\appdata\local\programs\poo\bin\");
             assert_eq!(append_user_path(&already, dir), already);
+            let verbatim = Path::new(r"\\?\C:\Users\me\AppData\Local\Programs\Poo\bin\poo.exe");
+            assert_eq!(
+                append_user_path(r"C:\Windows", verbatim.parent().unwrap()),
+                format!(r"C:\Windows;{entry}")
+            );
             let quoted = format!(r#""C:\Windows";"C:\Users\me\AppData\Local\Programs\Poo\bin""#);
             assert_eq!(append_user_path(&quoted, dir), quoted);
         }
