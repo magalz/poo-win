@@ -587,6 +587,27 @@ mod terminal_cli {
     const PATH_VALUE: &str = "Path";
     const POO_NAMES: [&str; 3] = ["poo.exe", "poo.cmd", "poo.bat"];
 
+    #[cfg(test)]
+    thread_local! {
+        static TEST_ENV: std::cell::RefCell<Option<(String, String, OsString)>> = std::cell::RefCell::new(None);
+    }
+
+    fn env_location() -> (String, String) {
+        #[cfg(test)]
+        if let Some((key, value, _)) = TEST_ENV.with(|cell| cell.borrow().clone()) {
+            return (key, value);
+        }
+        (ENV_KEY.to_string(), PATH_VALUE.to_string())
+    }
+
+    fn process_path() -> OsString {
+        #[cfg(test)]
+        if let Some((_, _, path)) = TEST_ENV.with(|cell| cell.borrow().clone()) {
+            return path;
+        }
+        std::env::var_os("PATH").unwrap_or_default()
+    }
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -718,6 +739,7 @@ mod terminal_cli {
         Ok(())
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     fn broadcast_environment_change() {
         let environment = wide("Environment");
         unsafe {
@@ -870,8 +892,9 @@ mod terminal_cli {
     }
 
     pub fn status(bundled: Option<&Path>) -> Result<TerminalCliStatus, PooError> {
-        let process_path = std::env::var_os("PATH").unwrap_or_default();
-        let raw_user_path = read_path_value(ENV_KEY, PATH_VALUE)?
+        let process_path = process_path();
+        let (key, value) = env_location();
+        let raw_user_path = read_path_value(&key, &value)?
             .map(|(value, _)| value)
             .unwrap_or_default();
         let search = combined_search_path(&process_path, &expand_environment(&raw_user_path));
@@ -889,11 +912,13 @@ mod terminal_cli {
         let dir = bundled
             .parent()
             .ok_or_else(|| PooError::new("error", "The bundled CLI has no folder."))?;
-        let (raw, kind) = read_path_value(ENV_KEY, PATH_VALUE)?
+        let (key, value) = env_location();
+        let (raw, kind) = read_path_value(&key, &value)?
             .unwrap_or_else(|| (String::new(), REG_EXPAND_SZ));
         let updated = append_user_path(&raw, dir);
         if updated != raw {
-            write_path_value(ENV_KEY, PATH_VALUE, &updated, kind)?;
+            write_path_value(&key, &value, &updated, kind)?;
+            #[cfg(not(test))]
             broadcast_environment_change();
         }
         status(Some(bundled))
@@ -903,6 +928,30 @@ mod terminal_cli {
     mod tests {
         use super::*;
         use std::ffi::OsString;
+        use std::path::PathBuf;
+
+        struct RegCleanup {
+            reg: PathBuf,
+            full_key: String,
+        }
+        impl Drop for RegCleanup {
+            fn drop(&mut self) {
+                let _ = super::super::login_item::test_reg(&self.reg, &["delete", &self.full_key, "/f"]);
+            }
+        }
+
+        struct TestOverride;
+        impl Drop for TestOverride {
+            fn drop(&mut self) {
+                TEST_ENV.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        fn use_test_env(key: &str, value: &str, path: &str) -> TestOverride {
+            TEST_ENV.with(|cell| {
+                *cell.borrow_mut() = Some((key.to_string(), value.to_string(), OsString::from(path)));
+            });
+            TestOverride
+        }
 
         fn c(path: &str) -> String {
             comparable(path)
@@ -967,6 +1016,7 @@ mod terminal_cli {
             let reg = super::super::login_item::test_reg_exe();
             let key = format!(r"Software\poo-test-terminal-cli-{}", std::process::id());
             let full_key = format!(r"HKCU\{key}");
+            let _reg_cleanup = RegCleanup { reg: reg.clone(), full_key: full_key.clone() };
             let _ = super::super::login_item::test_reg(&reg, &["delete", &full_key, "/f"]);
             assert!(super::super::login_item::test_reg(&reg, &["add", &full_key, "/f"])
                 .unwrap()
@@ -990,7 +1040,48 @@ mod terminal_cli {
             let (round_trip, kind_after) = read_path_value(&key, "Path").unwrap().unwrap();
             assert_eq!(round_trip, updated);
             assert_eq!(kind_after, kind);
+        }
+
+        #[test]
+        fn expand_environment_expands_known_variables_and_keeps_unknown() {
+            std::env::set_var("POO_TEST_EXPAND", "Value");
+            let expanded = expand_environment(r"%POO_TEST_EXPAND%in;%POO_TEST_MISSING%");
+            std::env::remove_var("POO_TEST_EXPAND");
+            assert_eq!(expanded, r"Valuein;%POO_TEST_MISSING%");
+        }
+
+        #[test]
+        fn install_appends_the_bundled_cli_once_and_reports_installed() {
+            let reg = super::super::login_item::test_reg_exe();
+            let key = format!(r"Software\poo-test-terminal-install-{}", std::process::id());
+            let full_key = format!(r"HKCU\{key}");
+            let _reg_cleanup = RegCleanup { reg: reg.clone(), full_key: full_key.clone() };
             let _ = super::super::login_item::test_reg(&reg, &["delete", &full_key, "/f"]);
+            assert!(super::super::login_item::test_reg(&reg, &["add", &full_key, "/f"])
+                .unwrap()
+                .status
+                .success());
+
+            let base = std::env::temp_dir().join(format!("poo-terminal-install-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let bin = base.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let bundled = bin.join("poo.exe");
+            std::fs::write(&bundled, b"MZ").unwrap();
+            let _override = use_test_env(&key, "Path", r"C:\Windows");
+
+            let first = install(Some(&bundled)).unwrap();
+            assert_eq!(first.state, "installed");
+            assert_eq!(first.path.as_deref(), Some(bundled.display().to_string().as_str()));
+            let (raw, kind) = read_path_value(&key, "Path").unwrap().unwrap();
+            assert_eq!(kind, REG_EXPAND_SZ);
+            assert!(path_has_dir(&raw, &bin), "{raw}");
+
+            let second = install(Some(&bundled)).unwrap();
+            assert_eq!(second.state, "installed");
+            let (raw_after, _) = read_path_value(&key, "Path").unwrap().unwrap();
+            assert_eq!(raw_after, raw, "second install must not duplicate the entry");
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }

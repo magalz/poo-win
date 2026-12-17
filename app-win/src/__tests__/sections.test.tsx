@@ -678,6 +678,47 @@ describe('Settings', () => {
     expect(screen.queryByRole('button', { name: 'Install command-line tool' })).toBeNull();
   });
 
+  it('shows an already-installed terminal CLI without the install button', async () => {
+    const user = userEvent.setup();
+    mockedApi.terminalCliStatus.mockResolvedValue({ state: 'installed', path: 'C:/Poo/bin/poo.exe' });
+    await openView(user, 'Settings');
+    expect(await screen.findByText('Installed. Open a new terminal and type poo.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Install command-line tool' })).toBeNull();
+  });
+
+  it('explains when the build has no bundled CLI', async () => {
+    const user = userEvent.setup();
+    mockedApi.terminalCliStatus.mockResolvedValue({ state: 'unavailable', path: null });
+    await openView(user, 'Settings');
+    expect(await screen.findByText('This build has no bundled CLI.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Install command-line tool' })).toBeNull();
+  });
+
+  it('keeps the install button available after an install error', async () => {
+    const user = userEvent.setup();
+    mockedApi.installTerminalCli.mockRejectedValueOnce(new PooError({ kind: 'error', message: 'install failed' }));
+    await openView(user, 'Settings');
+    await user.click(await screen.findByRole('button', { name: 'Install command-line tool' }));
+    expect(await screen.findByText('install failed')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Install command-line tool' })).toBeTruthy();
+  });
+
+  it('disables the install button while the install is running', async () => {
+    const user = userEvent.setup();
+    let resolveInstall: (value: { state: 'installed'; path: string }) => void = () => {};
+    mockedApi.installTerminalCli.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveInstall = resolve;
+      }),
+    );
+    await openView(user, 'Settings');
+    await user.click(await screen.findByRole('button', { name: 'Install command-line tool' }));
+    const working = await screen.findByRole('button', { name: 'Working…' });
+    expect((working as HTMLButtonElement).disabled).toBe(true);
+    resolveInstall({ state: 'installed', path: 'C:/Poo/bin/poo.exe' });
+    expect(await screen.findByText('Installed. Open a new terminal and type poo.')).toBeTruthy();
+  });
+
   it('confirms cleaning settings and safety list changes', async () => {
     const user = userEvent.setup();
     await openView(user, 'Settings');
