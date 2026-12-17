@@ -9,7 +9,7 @@
 
 [[rule]]
 id = "jetbrains.old-config-intellij"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old IntelliJ IDEA settings"
 bucket = "system"
 group = "IDEs"
@@ -27,7 +27,7 @@ description = "IntelliJ IDEA settings, plugins and scratches from versions you u
 
 [[rule]]
 id = "jetbrains.old-config-intellij-community"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old IntelliJ IDEA Community settings"
 bucket = "system"
 group = "IDEs"
@@ -45,7 +45,7 @@ description = "IntelliJ IDEA Community settings, plugins and scratches from vers
 
 [[rule]]
 id = "jetbrains.old-config-pycharm"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old PyCharm settings"
 bucket = "system"
 group = "IDEs"
@@ -63,7 +63,7 @@ description = "PyCharm settings, plugins and scratches from versions you upgrade
 
 [[rule]]
 id = "jetbrains.old-config-pycharm-community"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old PyCharm Community settings"
 bucket = "system"
 group = "IDEs"
@@ -81,7 +81,7 @@ description = "PyCharm Community settings, plugins and scratches from versions y
 
 [[rule]]
 id = "jetbrains.old-config-webstorm"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old WebStorm settings"
 bucket = "system"
 group = "IDEs"
@@ -99,7 +99,7 @@ description = "WebStorm settings, plugins and scratches from versions you upgrad
 
 [[rule]]
 id = "jetbrains.old-config-goland"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old GoLand settings"
 bucket = "system"
 group = "IDEs"
@@ -117,7 +117,7 @@ description = "GoLand settings, plugins and scratches from versions you upgraded
 
 [[rule]]
 id = "jetbrains.old-config-clion"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old CLion settings"
 bucket = "system"
 group = "IDEs"
@@ -135,7 +135,7 @@ description = "CLion settings, plugins and scratches from versions you upgraded 
 
 [[rule]]
 id = "jetbrains.old-config-rustrover"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old RustRover settings"
 bucket = "system"
 group = "IDEs"
@@ -153,7 +153,7 @@ description = "RustRover settings, plugins and scratches from versions you upgra
 
 [[rule]]
 id = "jetbrains.old-config-phpstorm"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old PhpStorm settings"
 bucket = "system"
 group = "IDEs"
@@ -171,7 +171,7 @@ description = "PhpStorm settings, plugins and scratches from versions you upgrad
 
 [[rule]]
 id = "jetbrains.old-config-rider"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old Rider settings"
 bucket = "system"
 group = "IDEs"
@@ -189,7 +189,7 @@ description = "Rider settings, plugins and scratches from versions you upgraded 
 
 [[rule]]
 id = "jetbrains.old-config-datagrip"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old DataGrip settings"
 bucket = "system"
 group = "IDEs"
@@ -207,7 +207,7 @@ description = "DataGrip settings, plugins and scratches from versions you upgrad
 
 [[rule]]
 id = "jetbrains.old-config-rubymine"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old RubyMine settings"
 bucket = "system"
 group = "IDEs"
@@ -225,7 +225,7 @@ description = "RubyMine settings, plugins and scratches from versions you upgrad
 
 [[rule]]
 id = "jetbrains.old-config-dataspell"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old DataSpell settings"
 bucket = "system"
 group = "IDEs"
@@ -243,7 +243,7 @@ description = "DataSpell settings, plugins and scratches from versions you upgra
 
 [[rule]]
 id = "jetbrains.old-config-aqua"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old Aqua settings"
 bucket = "system"
 group = "IDEs"
@@ -261,7 +261,7 @@ description = "Aqua settings, plugins and scratches from versions you upgraded f
 
 [[rule]]
 id = "jetbrains.old-config-writerside"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old Writerside settings"
 bucket = "system"
 group = "IDEs"
@@ -279,7 +279,7 @@ description = "Writerside settings, plugins and scratches from versions you upgr
 
 [[rule]]
 id = "jetbrains.old-config-appcode"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old AppCode settings"
 bucket = "system"
 group = "IDEs"
@@ -297,7 +297,7 @@ description = "AppCode settings, plugins and scratches from versions you upgrade
 
 [[rule]]
 id = "jetbrains.toolbox-builds"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "JetBrains Toolbox IDE builds"
 bucket = "system"
 group = "IDEs"
@@ -314,7 +314,7 @@ recommend = "Turn off Toolbox > Settings > Keep previous versions, or roll back 
 
 [[rule]]
 id = "jetbrains.toolbox-downloads"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "JetBrains Toolbox downloads"
 bucket = "junk"
 group = "Installers"
@@ -333,7 +333,7 @@ description = "Installer archives Toolbox downloaded before unpacking an IDE."
 
 [[rule]]
 id = "androidstudio.old-config"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old Android Studio settings"
 bucket = "system"
 group = "IDEs"
@@ -351,7 +351,7 @@ description = "Android Studio settings and plugins from versions you upgraded fr
 
 [[rule]]
 id = "androidstudio.old-preview-config"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Old Android Studio Preview settings"
 bucket = "system"
 group = "IDEs"
@@ -387,7 +387,7 @@ description = "Plugins shared by Eclipse installs made with the Eclipse Installe
 
 [[rule]]
 id = "sublime.caches"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Sublime Text caches"
 bucket = "system"
 group = "Editors"
@@ -403,7 +403,7 @@ description = "Sublime Text's symbol index and caches; packages and settings sta
 
 [[rule]]
 id = "nova.caches"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Nova caches"
 bucket = "system"
 group = "Editors"
@@ -520,7 +520,7 @@ description = "The log file Helix appends to on every run."
 
 [[rule]]
 id = "devtools.api-db-client-caches"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "API and database client caches"
 bucket = "system"
 group = "Dev utilities"

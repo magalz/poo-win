@@ -38,7 +38,7 @@ description = "Server and app logs Ollama rotates in ~/.ollama/logs."
 
 [[rule]]
 id = "ollama.app-caches"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Ollama app caches"
 bucket = "ai"
 group = "AI apps"
@@ -121,7 +121,7 @@ description = "Request logs of LM Studio's local server, one folder per month."
 
 [[rule]]
 id = "lmstudio.app-caches"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "LM Studio app caches"
 bucket = "ai"
 group = "AI apps"
@@ -176,7 +176,7 @@ description = "Model folders of DiffusionBee, Jan and GPT4All; GPT4All may also 
 
 [[rule]]
 id = "msty.models"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Msty models"
 bucket = "ai"
 group = "Model weights"
@@ -191,7 +191,7 @@ description = "Local models Msty downloaded through its bundled Ollama."
 
 [[rule]]
 id = "anythingllm.models"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "AnythingLLM models"
 bucket = "ai"
 group = "Model weights"
@@ -236,7 +236,7 @@ description = "Models pulled with RamaLama; remove them with `ramalama rm` so it
 
 [[rule]]
 id = "whisper.app-models"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Whisper app models"
 bucket = "ai"
 group = "Model weights"
@@ -251,7 +251,7 @@ description = "Whisper speech models MacWhisper and pywhispercpp downloaded."
 
 [[rule]]
 id = "drawthings.models"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Draw Things models"
 bucket = "ai"
 group = "Model weights"

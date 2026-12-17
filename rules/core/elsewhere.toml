@@ -1,4 +1,4 @@
-os = ["macos", "linux"]
+os = ["macos"]
 
 # Elsewhere on this Mac: space poo explains but never cleans. Every rule in a
 # report-only bucket is report-only: shown and sized, never in plans, refused by clean.

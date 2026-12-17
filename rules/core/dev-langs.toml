@@ -258,7 +258,7 @@ description = "PHPUnit 10+ result and coverage cache."
 
 [[rule]]
 id = "php.local-server-logs"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Valet and Herd logs"
 bucket = "junk"
 group = "Logs"
@@ -747,7 +747,7 @@ description = "A project's renv library (mostly links into the renv cache)."
 
 [[rule]]
 id = "r.renv-cache"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "renv global cache"
 bucket = "caches"
 group = "R"
@@ -763,7 +763,7 @@ recommend = "renv::clean() and renv::purge() remove only what no project uses."
 
 [[rule]]
 id = "r.pak-cache"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "pak cache"
 bucket = "caches"
 group = "R"
@@ -778,7 +778,7 @@ description = "Package downloads and metadata cached by pak."
 
 [[rule]]
 id = "r.user-libraries"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "R user libraries per version"
 bucket = "caches"
 group = "R"

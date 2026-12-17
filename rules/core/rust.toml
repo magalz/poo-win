@@ -162,7 +162,7 @@ description = "wasm-bindgen, wasm-opt and other tool binaries wasm-pack and Trun
 
 [[rule]]
 id = "go.build-cache"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Go build cache"
 bucket = "caches"
 group = "Go"
@@ -206,7 +206,7 @@ description = "Go toolchains fetched automatically for go.mod toolchain lines, o
 
 [[rule]]
 id = "go.lint-cache"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Go linter and gopls caches"
 bucket = "caches"
 group = "Go"

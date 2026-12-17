@@ -75,7 +75,7 @@ description = "Background symbol indexes clangd (.cache/clangd) and ccls keep in
 
 [[rule]]
 id = "cpp.clangd-global"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "clangd global index"
 bucket = "caches"
 group = "C / C++"
@@ -197,7 +197,7 @@ description = "Packages xmake installed for your projects and its download cache
 
 [[rule]]
 id = "bazel.output-bases"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Bazel output bases"
 bucket = "build"
 group = "Bazel"
@@ -290,7 +290,7 @@ description = "Flake inputs, tarballs and evaluation caches Nix keeps per user."
 
 [[rule]]
 id = "nix.store"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Nix store garbage"
 bucket = "caches"
 group = "Nix"

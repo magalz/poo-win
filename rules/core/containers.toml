@@ -51,7 +51,7 @@ description = "SBOMs and vulnerability data Docker Scout caches per image."
 
 [[rule]]
 id = "docker.desktop-disk"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Docker Desktop disk image"
 bucket = "containers"
 group = "Docker"
@@ -140,7 +140,7 @@ recommend = "Delete VMs and machines from their own app or CLI (orb delete, coli
 
 [[rule]]
 id = "vm.sandboxed-disks"
-os = ["macos", "linux"]
+os = ["macos"]
 name = "Sandboxed VM disks"
 bucket = "containers"
 group = "VMs"

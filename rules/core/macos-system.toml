@@ -1,4 +1,4 @@
-os = ["macos", "linux"]
+os = ["macos"]
 
 # macOS-level caches beyond ~/Library/Caches: GPU shader caches in your private cache
 # folder, WebKit caches of apps, device firmware, Apple app containers and the system-wide
