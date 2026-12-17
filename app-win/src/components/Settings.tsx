@@ -469,6 +469,7 @@ function GeneralSettings({
             <div className="onboarding-path-row">
               <button
                 type="button"
+                id="terminal-cli-install"
                 className="secondary-button"
                 disabled={installingTerminalCli}
                 onClick={() => void installTerminalCli()}

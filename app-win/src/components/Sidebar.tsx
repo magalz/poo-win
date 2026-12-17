@@ -37,6 +37,7 @@ export function Sidebar({ themePref, onThemeChange }: { themePref: 'system' | 'l
             <button
               key={section.view}
               type="button"
+              id={`nav-${section.view}`}
               className={`nav-item${active ? ' active' : ''}`}
               aria-current={active ? 'page' : undefined}
               onClick={() => {
