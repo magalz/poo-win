@@ -461,6 +461,8 @@ fn ends_sep(v: &str) -> bool {
 fn path_starts_with(child: &Path, parent: &Path) -> bool {
     #[cfg(windows)]
     {
+        let child = crate::util::strip_verbatim_path(child);
+        let parent = crate::util::strip_verbatim_path(parent);
         let mut c = child.components();
         for p in parent.components() {
             let Some(x) = c.next() else { return false };
@@ -1546,6 +1548,25 @@ pub fn presence_inside(procs: &[Proc], path: &std::path::Path) -> Vec<String> {
     v.sort();
     v.dedup();
     v
+}
+
+#[cfg(all(test, windows))]
+mod windows_verbatim_tests {
+    use super::*;
+
+    #[test]
+    fn running_from_compares_verbatim_and_plain_windows_paths() {
+        let p = Proc {
+            exe: Some(PathBuf::from(r"C:\Tools\proj\node_modules\.bin\cli.exe")),
+            ..Proc::bare(7, "node", Path::new(r"C:\Tools\proj\node_modules\sub"))
+        };
+        let procs = [p];
+        let verbatim = Path::new(r"\\?\C:\Tools\proj\node_modules");
+        assert!(running_from(&procs, verbatim).is_some());
+        assert!(running_from(&procs, Path::new(r"C:\Tools\proj\node_modules")).is_some());
+        assert!(running_from(&procs, Path::new(r"C:\Tools\proj\other")).is_none());
+        assert!(procs[0].works_in(verbatim), "plain cwd vs verbatim item path");
+    }
 }
 
 #[cfg(all(test, unix))]
