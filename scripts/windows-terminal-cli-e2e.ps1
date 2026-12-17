@@ -13,7 +13,6 @@ if (-not (Test-Path -LiteralPath $cliExe -PathType Leaf)) { throw "bundled CLI n
 $ascii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($appExe))
 if (-not $ascii.Contains('/assets/index-')) { throw "not a production-embedded app build (dev build?): $appExe; use 'pnpm tauri build --debug --no-bundle'" }
 if (Get-Process poo-app -ErrorAction SilentlyContinue) { throw 'poo-app is already running; run this in a clean session/VM' }
-if (Get-Command poo -ErrorAction SilentlyContinue) { throw "poo is already on PATH; use a clean VM/profile" }
 $reg = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
 $hadPath = $reg.GetValueNames() -contains 'Path'
 $oldPath = if ($hadPath) { $reg.GetValue('Path', $null, 'DoNotExpandEnvironmentNames') } else { $null }
@@ -23,10 +22,20 @@ $sandbox = Join-Path $root 'sandbox'
 $report = if ($ReportPath) { $ReportPath } else { Join-Path $root 'report.json' }
 $result = [ordered]@{ timestamp = (Get-Date).ToUniversalTime().ToString('o'); app = $appExe; cli = $cliExe; passed = $false }
 $p = $null
+Add-Type -Namespace PooEnv -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
+'@
+function Send-EnvironmentChange {
+    $res = [UIntPtr]::Zero
+    [void][PooEnv.Native]::SendMessageTimeout([IntPtr]0xFFFF, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$res)
+}
 try {
     $userPath = if ($hadPath) { "$oldPath" } else { '' }
     $entries = @($userPath -split ';' | Where-Object { $_.Trim() -ne '' })
     if ($entries | Where-Object { $_ -like '*Programs\Poo*' -or $_ -like '*\poo-cli\*' }) { throw 'user PATH already contains a Poo entry; use a clean VM/profile' }
+    $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + $userPath
+    if (Get-Command poo -ErrorAction SilentlyContinue) { throw "poo is already on PATH; use a clean VM/profile" }
 
     $env:USERPROFILE = Join-Path $root 'home'; $env:HOME = $env:USERPROFILE
     $env:APPDATA = Join-Path $root 'appdata'; $env:LOCALAPPDATA = Join-Path $root 'localappdata'
@@ -114,6 +123,7 @@ try {
     if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     if ($hadPath) { $reg.SetValue('Path', $oldPath, $oldKind) } else { $reg.DeleteValue('Path', $false) }
     $reg.Close()
+    Send-EnvironmentChange
     $result | ConvertTo-Json | Set-Content -LiteralPath $report -Encoding UTF8
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
