@@ -1,0 +1,7 @@
+﻿{
+    "timestamp":  "2026-12-17T00:52:43.9813345Z",
+    "app":  "D:\\Repos\\.tools\\poo\\.agents\\worktrees\\windows-port\\app-win\\src-tauri\\target\\debug\\poo-app.exe",
+    "cli":  "D:\\Repos\\.tools\\poo\\.agents\\worktrees\\windows-port\\app-win\\src-tauri\\target\\debug\\bin\\poo.exe",
+    "passed":  true,
+    "pooVersion":  "poo 0.1.0"
+}

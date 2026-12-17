@@ -16,4 +16,6 @@
 
 !macro NSIS_HOOK_PREUNINSTALL
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Poo"
+  ; Remove only the PATH entry the app added for its bundled CLI.
+  ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\remove-terminal-path.ps1"' $0
 !macroend

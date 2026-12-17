@@ -55,9 +55,15 @@ the updater are verified separately below.
   restarts and reports the new version, and `bin\poo.exe` (`--version`) matches. Verify the
   downloaded installer's Authenticode publisher and that an unsigned/tampered manifest is
   rejected by `requireSignedVersion`.
+- **Command-line tool in Terminal:** install the app, open Settings > General > Command-line
+  tool in Terminal, click Install command-line tool, then confirm a new terminal runs
+  `poo --version`, the user PATH contains `%LOCALAPPDATA%\Programs\Poo\bin` once with no
+  `\\?\` prefix, and a separate `poo` install is left untouched. The automated local/VM check is
+  `scripts/windows-terminal-cli-e2e.ps1 -AppExe <app> -ReportPath <report>`.
 - **Uninstall:** Settings > Apps > Poo uninstall (or `uninstall.exe /S`); confirm config in
   `%APPDATA%\poo` and state in `%LOCALAPPDATA%\poo\state` remain, shortcuts and the Run key
-  entry are removed, and a reinstall picks up the same config.
+  entry are removed, the user PATH no longer contains `%LOCALAPPDATA%\Programs\Poo\bin`
+  (a standalone `poo` stays), and a reinstall picks up the same config.
 - **Accessibility/localization:** keyboard-only navigation and focus trap in dialogs, high
   contrast, 100%/150% DPI, each of the 11 languages in Settings, and reduced motion.
 
