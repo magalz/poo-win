@@ -938,29 +938,24 @@ mod windows_impl {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_VM_READ,
+        IsWow64Process, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
     };
 
     const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
     const PROCESS_COMMAND_LINE_INFORMATION_CLASS: u32 = 60;
+    const PROCESS_WOW64_INFORMATION_CLASS: u32 = 26;
     const MAX_COMMAND_LINE_BYTES: usize = 256 * 1024;
     const MAX_CWD_BYTES: usize = 64 * 1024;
     const MAX_ENV_BYTES: usize = 1024 * 1024;
     const PAGE_SIZE: usize = 4096;
 
-    #[cfg(target_pointer_width = "64")]
-    const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x20;
-    #[cfg(target_pointer_width = "64")]
-    const PARAMS_CURRENT_DIRECTORY_OFFSET: usize = 0x38;
-    #[cfg(target_pointer_width = "64")]
-    const PARAMS_ENVIRONMENT_OFFSET: usize = 0x80;
-    #[cfg(target_pointer_width = "32")]
-    const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x10;
-    #[cfg(target_pointer_width = "32")]
-    const PARAMS_CURRENT_DIRECTORY_OFFSET: usize = 0x24;
-    #[cfg(target_pointer_width = "32")]
-    const PARAMS_ENVIRONMENT_OFFSET: usize = 0x48;
+    const PEB64_PROCESS_PARAMETERS_OFFSET: usize = 0x20;
+    const PARAMS64_CURRENT_DIRECTORY_OFFSET: usize = 0x38;
+    const PARAMS64_ENVIRONMENT_OFFSET: usize = 0x80;
+    const PEB32_PROCESS_PARAMETERS_OFFSET: usize = 0x10;
+    const PARAMS32_CURRENT_DIRECTORY_OFFSET: usize = 0x24;
+    const PARAMS32_ENVIRONMENT_OFFSET: usize = 0x48;
 
     #[link(name = "ntdll")]
     extern "system" {
@@ -1130,6 +1125,53 @@ mod windows_impl {
         Some(unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const T) })
     }
 
+    fn read_usize32(handle: HANDLE, address: usize) -> Option<usize> {
+        let mut raw = [0u8; 4];
+        read_remote(handle, address, &mut raw).then(|| u32::from_le_bytes(raw) as usize)
+    }
+
+    fn read_unicode_string32(handle: HANDLE, address: usize, max_bytes: usize) -> Option<String> {
+        let mut raw = [0u8; 8];
+        if !read_remote(handle, address, &mut raw) {
+            return None;
+        }
+        let len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+        let max = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+        let ptr = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        if len == 0 || len % 2 != 0 || len > max || len > max_bytes || ptr == 0 || ptr % 2 != 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; len / 2];
+        let buf = unsafe { std::slice::from_raw_parts_mut(wide.as_mut_ptr() as *mut u8, len) };
+        if !read_remote(handle, ptr, buf) {
+            return None;
+        }
+        while wide.last() == Some(&0) {
+            wide.pop();
+        }
+        (!wide.is_empty()).then(|| String::from_utf16_lossy(&wide))
+    }
+
+    fn is_wow64(handle: HANDLE) -> bool {
+        let mut wow = 0i32;
+        unsafe { IsWow64Process(handle, &mut wow) != 0 && wow != 0 }
+    }
+
+    fn wow64_peb(handle: HANDLE) -> Option<usize> {
+        let mut peb = 0usize;
+        let mut returned = 0u32;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_WOW64_INFORMATION_CLASS,
+                &mut peb as *mut usize as *mut c_void,
+                size_of::<usize>() as u32,
+                &mut returned,
+            )
+        };
+        (status >= 0 && peb != 0).then_some(peb)
+    }
+
     fn read_unicode_string(handle: HANDLE, address: usize, max_bytes: usize) -> Option<String> {
         let us: RemoteUnicodeString = read_remote_struct(handle, address)?;
         let len = us.length as usize;
@@ -1230,38 +1272,62 @@ mod windows_impl {
         None
     }
 
-    fn read_process_parameters(handle: HANDLE) -> (Option<PathBuf>, Option<Vec<(String, String)>>) {
-        let mut pbi = ProcessBasicInformation::default();
-        let mut returned = 0u32;
-        let status = unsafe {
-            NtQueryInformationProcess(
-                handle,
-                PROCESS_BASIC_INFORMATION_CLASS,
-                &mut pbi as *mut _ as *mut c_void,
-                size_of::<ProcessBasicInformation>() as u32,
-                &mut returned,
+    fn read_process_parameters(handle: HANDLE, is32: bool) -> (Option<PathBuf>, Option<Vec<(String, String)>>) {
+        let peb_base = if is32 {
+            let Some(peb) = wow64_peb(handle) else {
+                return (None, None);
+            };
+            peb
+        } else {
+            let mut pbi = ProcessBasicInformation::default();
+            let mut returned = 0u32;
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    handle,
+                    PROCESS_BASIC_INFORMATION_CLASS,
+                    &mut pbi as *mut _ as *mut c_void,
+                    size_of::<ProcessBasicInformation>() as u32,
+                    &mut returned,
+                )
+            };
+            if status < 0 || pbi.peb_base_address == 0 {
+                return (None, None);
+            }
+            pbi.peb_base_address
+        };
+        let (params_off, cwd_off, env_off) = if is32 {
+            (PEB32_PROCESS_PARAMETERS_OFFSET, PARAMS32_CURRENT_DIRECTORY_OFFSET, PARAMS32_ENVIRONMENT_OFFSET)
+        } else {
+            (
+                PEB64_PROCESS_PARAMETERS_OFFSET,
+                PARAMS64_CURRENT_DIRECTORY_OFFSET,
+                PARAMS64_ENVIRONMENT_OFFSET,
             )
         };
-        if status < 0 || pbi.peb_base_address == 0 {
-            return (None, None);
-        }
-        let Some(params_addr) = pbi.peb_base_address.checked_add(PEB_PROCESS_PARAMETERS_OFFSET) else {
+        let Some(params_addr) = peb_base.checked_add(params_off) else {
             return (None, None);
         };
-        let Some(params) = read_usize(handle, params_addr) else {
+        let params_ptr = if is32 { read_usize32(handle, params_addr) } else { read_usize(handle, params_addr) };
+        let Some(params) = params_ptr else {
             return (None, None);
         };
         if params == 0 {
             return (None, None);
         }
         let cwd = params
-            .checked_add(PARAMS_CURRENT_DIRECTORY_OFFSET)
-            .and_then(|addr| read_unicode_string(handle, addr, MAX_CWD_BYTES))
+            .checked_add(cwd_off)
+            .and_then(|addr| {
+                if is32 {
+                    read_unicode_string32(handle, addr, MAX_CWD_BYTES)
+                } else {
+                    read_unicode_string(handle, addr, MAX_CWD_BYTES)
+                }
+            })
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let env = params
-            .checked_add(PARAMS_ENVIRONMENT_OFFSET)
-            .and_then(|addr| read_usize(handle, addr))
+            .checked_add(env_off)
+            .and_then(|addr| if is32 { read_usize32(handle, addr) } else { read_usize(handle, addr) })
             .and_then(|ptr| read_environment(handle, ptr));
         (cwd, env)
     }
@@ -1403,7 +1469,7 @@ mod windows_impl {
             }
         }
         if let Some(vm) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ) {
-            let (cwd, env) = read_process_parameters(vm.0);
+            let (cwd, env) = read_process_parameters(vm.0, is_wow64(vm.0));
             info.cwd = cwd;
             info.env = env;
         }
@@ -1955,12 +2021,14 @@ mod windows_tests {
 
     #[test]
     fn a_running_wow64_interpreter_does_not_make_the_process_list_unknown() {
-        let exe = Path::new(r"C:\Windows\SysWOW64\WindowsPowerShell
-1.0\powershell.exe");
+        let exe = Path::new(r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe");
         if !exe.is_file() {
             return;
         }
+        let cwd = std::env::temp_dir().join(format!("poo-wow64-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
         let mut child = std::process::Command::new(exe)
+            .current_dir(&cwd)
             .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 3"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1977,7 +2045,8 @@ mod windows_tests {
             .iter()
             .find(|p| p.pid as u32 == pid)
             .expect("the 32-bit interpreter was not listed");
-        assert!(entry.works_in(&std::env::current_dir().unwrap()), "its cwd was not read");
+        assert!(entry.works_in(&cwd), "its cwd was not read: {:?}", entry.cwd);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[test]
