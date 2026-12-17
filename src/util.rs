@@ -462,18 +462,24 @@ fn run_reading(mut command: std::process::Command, timeout_secs: u64, stderr: bo
         });
         rx
     }
-    let out_rx = read(child.stdout.take()?);
+    let Some(stdout) = child.stdout.take() else {
+        crate::platform::kill_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let out_rx = read(stdout);
     let err_rx = child.stderr.take().map(read);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     match crate::platform::wait_until(&mut child, deadline) {
         crate::platform::WaitOutcome::Exited(status) => {
-            let out = finish_reading(&child, &out_rx, deadline)?;
+            let out = finish_reading(&child, &out_rx, deadline);
             let err = match err_rx {
-                Some(rx) => finish_reading(&child, &rx, deadline)?,
-                None => vec![],
+                Some(rx) => finish_reading(&child, &rx, deadline),
+                None => Some(vec![]),
             };
             crate::platform::release_group(child.id());
-            Some((status, out, err))
+            Some((status, out?, err?))
         }
         crate::platform::WaitOutcome::TimedOut | crate::platform::WaitOutcome::Failed(_) => None,
     }
