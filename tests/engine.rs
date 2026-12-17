@@ -192,6 +192,8 @@ recommend = "Manage it in Fake.app"
     let sched = CleanOptions { mode: RiskLevel::Force, actor: "schedule:nightly".into(), ..Default::default() };
     assert!(clean::admit(&tm("2020-01-01-000000"), &cat, &sched, &[]).unwrap_err().contains("schedule"));
 
+    #[cfg(target_os = "macos")]
+    {
     // Check-first items (simulator runtimes, SDKs, models) are never cleaned by a schedule
     // or a hook, in any mode; a person can still pick them.
     let mut runtime = item("simruntime://abc", ActionKind::Command, Some(vec!["xcrun".into(), "simctl".into(), "runtime".into(), "delete".into(), "abc".into()]));
@@ -227,6 +229,7 @@ recommend = "Manage it in Fake.app"
     vanished.rule = "simulator.runtimes".into();
     let res = clean::clean(&[vanished], &cat, &real);
     assert_eq!(res.results[0].reason.as_deref(), Some(clean::GONE), "{:?}", res.results[0]);
+    }
 
     // C18: every saved report adds a growth sample.
     scan::save_report(&report).unwrap();

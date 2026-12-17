@@ -22,6 +22,15 @@ macro_rules! eprint {
 
 const AFTER_HELP: &str = "Are you an AI agent? Skip this if a poo skill is already in your context; otherwise run `poo --skill` and follow it.";
 
+const NO_ANIMATION_HELP: &str =
+    if cfg!(windows) { "Interactive UI without motion (also POO_NO_ANIMATION or Windows animation settings)." } else { "Interactive UI without motion (also POO_NO_ANIMATION or macOS Reduce Motion)." };
+const SCHEDULE_ABOUT: &str =
+    if cfg!(windows) { "Routine cleanups that run on their own (Task Scheduler)." } else { "Routine cleanups that run on their own (launchd)." };
+const TICK_ABOUT: &str = if cfg!(windows) { "Called by Task Scheduler every 15 minutes." } else { "Called by launchd every 15 minutes." };
+const SCHEDULE_INSTALL_ABOUT: &str = if cfg!(windows) { "Reinstall the Task Scheduler task." } else { "Reinstall the launchd agent." };
+const SCHEDULE_UNINSTALL_ABOUT: &str =
+    if cfg!(windows) { "Remove the Task Scheduler task (schedules stay in config)." } else { "Remove the launchd agent (schedules stay in config)." };
+
 #[derive(Parser)]
 #[command(name = "poo", version, about = "Find and safely free disk space eaten by dev builds, worktrees, caches, simulators and more.", after_help = AFTER_HELP)]
 struct Cli {
@@ -34,9 +43,11 @@ struct Cli {
     /// Human output even when piped.
     #[arg(long, global = true)]
     text: bool,
-    /// Interactive UI without motion (also POO_NO_ANIMATION or macOS Reduce Motion).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = NO_ANIMATION_HELP)]
     no_animation: bool,
+    /// File whose creation asks a running clean to stop between items (used by the app).
+    #[arg(long, global = true, hide = true)]
+    cancel_file: Option<std::path::PathBuf>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -294,7 +305,7 @@ enum Cmd {
         #[arg(long, hide = true)]
         background: bool,
     },
-    /// Routine cleanups that run on their own (launchd).
+    #[command(about = SCHEDULE_ABOUT)]
     Schedule {
         #[command(subcommand)]
         cmd: Option<ScheduleCmd>,
@@ -581,7 +592,7 @@ enum ModsCmd {
         /// Only show what would be sent.
         #[arg(long)]
         dry_run: bool,
-        /// Leave out sizes, tool versions and matcher fixtures from this Mac.
+        /// Leave out sizes, tool versions and matcher fixtures from this machine.
         #[arg(long)]
         no_evidence: bool,
         /// Also report `<tool> --version` (repeatable).
@@ -756,12 +767,11 @@ enum ScheduleCmd {
     },
     /// List presets.
     Presets,
-    /// Called by launchd every 15 minutes.
-    #[command(hide = true)]
+    #[command(hide = true, about = TICK_ABOUT)]
     Tick,
-    /// Reinstall the launchd agent.
+    #[command(about = SCHEDULE_INSTALL_ABOUT)]
     Install,
-    /// Remove the launchd agent (schedules stay in config).
+    #[command(about = SCHEDULE_UNINSTALL_ABOUT)]
     Uninstall,
     /// Recent scheduler activity.
     Log {
@@ -848,6 +858,46 @@ fn change_config(ctx: &Ctx, out: &Out, cfg: poo::config::Config, yes: bool, what
 }
 
 /// `poo config edit`: the editor, then a check that the file still loads.
+#[cfg(windows)]
+fn split_editor_command(s: &str) -> Result<(String, Vec<String>), String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                has = true;
+            }
+            '\\' if in_quotes && matches!(chars.peek(), Some('"')) => {
+                chars.next();
+                cur.push('"');
+                has = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has || !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if in_quotes {
+        return Err("unterminated quote in $VISUAL/$EDITOR".into());
+    }
+    if has || !cur.is_empty() {
+        args.push(cur);
+    }
+    let (program, rest) = args.split_first().ok_or_else(|| "$VISUAL/$EDITOR is empty".to_string())?;
+    Ok((program.clone(), rest.to_vec()))
+}
+
 fn edit_config(ctx: &Ctx) -> R {
     let path = poo::config::config_path();
     if !path.exists() {
@@ -855,6 +905,20 @@ fn edit_config(ctx: &Ctx) -> R {
         ctx.cfg.save().map_err(|e| CliError::new("io", 1, e.to_string()))?;
     }
     let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).ok().filter(|e| !e.trim().is_empty());
+    #[cfg(windows)]
+    let status = match &editor {
+        Some(e) => {
+            let (program, args) = split_editor_command(e).map_err(|m| CliError::new("usage", 2, m))?;
+            let mut argv = vec![program];
+            argv.extend(args);
+            argv.push(path.to_string_lossy().into_owned());
+            poo::util::build_command(&argv)
+                .map_err(|m| CliError::new("io", 1, m))?
+                .status()
+        }
+        None => std::process::Command::new(poo::util::system_exe("notepad.exe")).arg(&path).status(),
+    };
+    #[cfg(not(windows))]
     let status = match &editor {
         Some(e) => std::process::Command::new("sh").arg("-c").arg(format!("{} \"$1\"", e)).arg("sh").arg(&path).status(),
         None => std::process::Command::new("open").arg("-t").arg("-W").arg(&path).status(),
@@ -1226,7 +1290,7 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
                 status: "waiting".into(),
             });
         };
-        let stop = || clean::CANCEL.load(std::sync::atomic::Ordering::SeqCst);
+        let stop = clean::cancel_requested;
         match poo::schedule::RunLock::acquire_wait(&opts.actor, lock_wait(), &waiting, &stop) {
             Ok(l) => Some(l),
             // Cancel pressed while waiting: a cancelled clean that did nothing.
@@ -1258,7 +1322,11 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
             println!("\nnote: {}", n);
         }
         if res.cancelled {
-            println!("\nCancelled after the item in flight.");
+            if res.results.is_empty() {
+                println!("\nCancelled before any item was cleaned.");
+            } else {
+                println!("\nCancelled after the item in flight.");
+            }
         }
         if res.background_delete {
             println!("\nErasing {} in the background; free space catches up as it finishes, usually within seconds.", bytes(res.erasing_bytes));
@@ -1321,7 +1389,7 @@ fn real_main(cli: Cli) -> R {
     let out = Out { json: cli.json || (!cli.text && !is_tty(1)) };
     let explicit_json = cli.json;
     if cli.skill {
-        print!("{}", poo::agent::SKILL);
+        print!("{}", poo::agent::skill());
         return Ok(());
     }
     let interactive = !cli.json && !cli.text && is_tty(0) && is_tty(1) && std::env::var("TERM").map_or(true, |t| t != "dumb");
@@ -1544,8 +1612,9 @@ fn real_main(cli: Cli) -> R {
             RootsCmd::Ls => {
                 let (roots, detected) = ctx.cfg.effective_roots();
                 let homes: Vec<_> = ctx.cat.worktree_homes.iter().filter(|h| ops::path_exists(&h.path)).collect();
+                let root_strings: Vec<String> = roots.iter().map(|r| poo::util::display_path(r)).collect();
                 if out.json {
-                    emit(&out, &json!({"roots": roots, "detected": detected, "worktree_homes": homes, "mod_roots": ctx.cat.roots}));
+                    emit(&out, &json!({"roots": root_strings, "detected": detected, "worktree_homes": homes, "mod_roots": ctx.cat.roots}));
                 } else {
                     println!("{}", if detected { "Detected roots (not configured yet; `poo roots add` to pin):" } else { "Roots:" });
                     for r in roots {
@@ -2094,7 +2163,7 @@ fn real_main(cli: Cli) -> R {
         Cmd::Doctor => {
             let (roots, detected) = ctx.cfg.effective_roots();
             let st = poo::agent::status();
-            let tools: std::collections::BTreeMap<String, bool> = ["git", "xcrun", "docker", "brew", "claude", "codex", "agy"]
+            let tools: std::collections::BTreeMap<String, bool> = doctor_tools()
                 .iter()
                 .map(|t| (t.to_string(), poo::util::which(t).is_some()))
                 .collect();
@@ -2110,6 +2179,10 @@ fn real_main(cli: Cli) -> R {
                 "staging_leftovers": poo::delete::staging_leftovers(),
                 "tools": tools,
                 "integrations": st,
+                "scheduler": {
+                    "installed": poo::schedule::agent_installed(),
+                    "loaded": poo::schedule::agent_loaded(),
+                },
                 "managed_by": poo::update::manager(),
                 "release_build": poo::update::is_release_build(),
             });
@@ -2183,6 +2256,14 @@ fn real_main(cli: Cli) -> R {
     Ok(())
 }
 
+fn doctor_tools() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["git", "docker", "claude", "codex", "agy", "wt", "pwsh", "winget", "scoop"]
+    } else {
+        &["git", "xcrun", "docker", "brew", "claude", "codex", "agy"]
+    }
+}
+
 /// `poo doctor` for people: one line per check, with what to do when it fails.
 fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integrations: &[poo::agent::Target]) {
     let st = render::Style::new();
@@ -2218,7 +2299,9 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
     }
 
     // Full Disk Access.
-    if poo::util::has_full_disk_access() {
+    if cfg!(windows) {
+        line(Some(true), "File access: no Full Disk Access restriction on Windows".into(), None);
+    } else if poo::util::has_full_disk_access() {
         line(Some(true), "Full Disk Access granted".into(), None);
     } else {
         line(
@@ -2242,7 +2325,13 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
             Some(false),
             "`poo` is not on PATH, so agents and scripts cannot find it".into(),
             Some(match exe_real.as_ref().and_then(|e| e.parent()) {
-                Some(d) => format!("add {} to PATH, or link it: ln -s {} ~/.local/bin/poo", tilde(d), exe_real.as_ref().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()),
+                Some(d) => {
+                    if cfg!(windows) {
+                        format!("add {} to PATH in System Properties > Environment Variables (then open a new terminal)", tilde(d))
+                    } else {
+                        format!("add {} to PATH, or link it: ln -s {} ~/.local/bin/poo", tilde(d), exe_real.as_ref().map(|e| e.to_string_lossy().to_string()).unwrap_or_default())
+                    }
+                }
                 None => "reinstall poo (see the README)".into(),
             }),
         ),
@@ -2297,7 +2386,7 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
         None => line(Some(false), "no scan yet".into(), Some("run `poo scan` (the first full scan takes a minute or two on a busy disk)".into())),
     }
 
-    // Coding agent integrations: only the agents found on this Mac.
+    // Coding agent integrations: only the agents found on this machine.
     let found: Vec<&poo::agent::Target> = integrations.iter().filter(|t| t.detected).collect();
     if found.is_empty() {
         line(None, "no coding agents found for the skill or MCP server".into(), None);
@@ -2316,7 +2405,7 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
         line(Some(ok), format!("{}: {}", t.name, text), (!ok).then(|| format!("run `poo integration install {}`", t.id)));
     }
 
-    // Schedules need the launchd agent.
+    // Schedules need the platform scheduler.
     let enabled = ctx.cfg.schedule.iter().filter(|s| s.enabled).count();
     if enabled == 0 {
         line(None, "no schedules".into(), Some("see `poo schedule presets`".into()));
@@ -2334,7 +2423,15 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
 
     // Tools poo uses when they are there.
     if poo::util::which("git").is_none() {
-        line(Some(false), "git not found: worktrees and ignored-folder checks are off".into(), Some("install the Xcode command line tools: xcode-select --install".into()));
+        line(
+            Some(false),
+            "git not found: worktrees and ignored-folder checks are off".into(),
+            Some(if cfg!(windows) {
+                "install Git for Windows (winget install Git.Git)".into()
+            } else {
+                "install the Xcode command line tools: xcode-select --install".into()
+            }),
+        );
     }
 }
 
@@ -2691,6 +2788,10 @@ fn main() -> ExitCode {
         poo::telemetry::flush();
         return ExitCode::SUCCESS;
     }
+    if std::env::args().nth(1).as_deref() == Some("__update-cleanup") {
+        poo::update::cleanup_old_from_args();
+        return ExitCode::SUCCESS;
+    }
     poo::telemetry::install_panic_hook();
     let matches = cli_command().get_matches();
     let command = matches.subcommand_name().unwrap_or("overview").to_string();
@@ -2698,6 +2799,15 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => e.exit(),
     };
+    if let Some(p) = &cli.cancel_file {
+        match poo::clean::validate_cancel_path(p) {
+            Ok(p) => std::env::set_var("POO_CANCEL_FILE", p),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(2);
+            }
+        }
+    }
     let json_errors = cli.json || (!cli.text && !is_tty(1));
     if !json_errors && is_tty(2) && command != "ui" && cli.cmd.is_some() {
         if let Some(n) = poo::telemetry::notice_once() {
@@ -2775,5 +2885,34 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         cli_command().debug_assert();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_editor_setting_splits_without_a_shell() {
+        assert_eq!(
+            split_editor_command(r#""C:\Program Files\Microsoft VS Code\Code.exe" --wait"#).unwrap(),
+            (r"C:\Program Files\Microsoft VS Code\Code.exe".to_string(), vec!["--wait".to_string()])
+        );
+        assert_eq!(split_editor_command("notepad.exe").unwrap(), ("notepad.exe".to_string(), vec![]));
+        assert_eq!(
+            split_editor_command(r#""C:\Tools\ed.exe" -f "a b""#).unwrap(),
+            (r"C:\Tools\ed.exe".to_string(), vec!["-f".to_string(), "a b".to_string()])
+        );
+        assert!(split_editor_command("\"unterminated").is_err());
+        assert!(split_editor_command("   ").is_err());
+    }
+
+    #[test]
+    fn doctor_tools_are_platform_specific() {
+        if cfg!(windows) {
+            let tools = doctor_tools();
+            for t in ["git", "docker", "claude", "codex", "agy", "wt", "pwsh", "winget", "scoop"] {
+                assert!(tools.contains(&t), "missing {t}");
+            }
+            assert!(!tools.contains(&"xcrun") && !tools.contains(&"brew"));
+        } else {
+            assert!(doctor_tools().contains(&"xcrun") && doctor_tools().contains(&"brew"));
+        }
     }
 }

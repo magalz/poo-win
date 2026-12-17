@@ -2,7 +2,6 @@
 
 use crate::util::run_capture;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -139,7 +138,7 @@ fn trusted_filter_with(value: &str, installed_at: &dyn Fn(&str) -> Option<std::p
     // By name from PATH, or by the full path of that same installed tool: git-crypt writes its
     // own absolute path into the repository's config ("/opt/homebrew/bin/git-crypt" clean).
     let name = Path::new(program).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    if program.contains('/') {
+    if program.contains('/') || program.contains('\\') {
         let same = |p: &Path| std::fs::canonicalize(p).ok();
         let installed = installed_at(&name).and_then(|w| same(&w));
         if installed.is_none() || same(Path::new(program)) != installed {
@@ -173,6 +172,10 @@ fn git_without_drivers(dir: &Path, args: &[impl AsRef<OsStr>], timeout: u64) -> 
 
 pub fn worktrees(repo: &Path) -> Vec<WorktreeInfo> {
     let Some(out) = git(repo, &["worktree", "list", "--porcelain"], 10) else { return vec![] };
+    worktrees_from_porcelain(&out)
+}
+
+fn worktrees_from_porcelain(out: &str) -> Vec<WorktreeInfo> {
     let mut list = vec![];
     let mut cur: Option<WorktreeInfo> = None;
     for line in out.lines() {
@@ -257,8 +260,13 @@ pub fn check_no_operation(checkout: &Path) -> Result<(), String> {
 // Between commits in a sequence there may be no CHERRY_PICK_HEAD or REVERT_HEAD.
 fn sequence_name(gd: &Path) -> Option<&'static str> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut todo = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(gd.join("sequencer/todo")).ok()?;
+    #[cfg(unix)]
+    let mut todo = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(gd.join("sequencer/todo")).ok()?
+    };
+    #[cfg(windows)]
+    let mut todo = std::fs::File::open(gd.join("sequencer/todo")).ok()?;
     if !todo.metadata().ok()?.is_file() {
         return None;
     }
@@ -463,7 +471,7 @@ fn hidden_edits(checkout: &Path, overrides: &[String]) -> Option<Vec<HiddenEdit>
         // "<tag> <mode> <object> <stage>\t<path>"
         let tab = entry.iter().position(|&b| b == b'\t')?;
         let meta = std::str::from_utf8(&entry[..tab]).ok()?;
-        let path = OsStr::from_bytes(&entry[tab + 1..]).to_os_string();
+        let path = crate::platform::os_from_bytes(&entry[tab + 1..]);
         let mut f = meta.split(' ').skip(1);
         let (mode, object, stage) = (f.next()?, f.next()?.to_string(), f.next()?);
         if stage != "0" || mode == "160000" {
@@ -476,7 +484,7 @@ fn hidden_edits(checkout: &Path, overrides: &[String]) -> Option<Vec<HiddenEdit>
             Ok(md) if mode == "120000" && md.file_type().is_symlink() => {
                 let target = std::fs::read_link(checkout.join(&h.path)).ok();
                 let blob = git_bytes(checkout, &["cat-file", "blob", object.as_str()], 10);
-                if target.zip(blob).map_or(true, |(t, b)| t.as_os_str().as_bytes() != b.as_slice()) {
+                if target.zip(blob).map_or(true, |(t, b)| crate::platform::os_str_bytes(t.as_os_str()).as_ref() != b.as_slice()) {
                     edited.push(h);
                 }
             }
@@ -570,8 +578,8 @@ impl Drop for Unhidden {
     }
 }
 
-fn nul_paths(output: &[u8]) -> impl Iterator<Item = &OsStr> {
-    output.split(|&b| b == 0).filter(|path| !path.is_empty()).map(OsStr::from_bytes)
+fn nul_paths(output: &[u8]) -> impl Iterator<Item = OsString> + '_ {
+    output.split(|&b| b == 0).filter(|path| !path.is_empty()).map(crate::platform::os_from_bytes)
 }
 
 pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState> {
@@ -591,10 +599,10 @@ pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState>
         if entry.len() <= 3 {
             continue;
         }
-        modified.push(OsStr::from_bytes(&entry[3..]).to_os_string());
+        modified.push(crate::platform::os_from_bytes(&entry[3..]));
         if matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C') {
             if let Some(from) = entries.next() {
-                modified.push(OsStr::from_bytes(from).to_os_string());
+                modified.push(crate::platform::os_from_bytes(from));
             }
         }
     }
@@ -606,23 +614,23 @@ pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState>
     let mut untracked = Vec::new();
     let mut mixed = Vec::new();
     for path in nul_paths(&grouped) {
-        let absolute = checkout.join(path);
+        let absolute = checkout.join(&path);
         if is_artifact(&absolute) {
             continue;
         }
-        if path.as_bytes().ends_with(b"/") && artifacts.iter().any(|artifact| artifact.starts_with(&absolute)) {
+        if crate::platform::os_str_bytes(path.as_os_str()).ends_with(b"/") && artifacts.iter().any(|artifact| artifact.starts_with(&absolute)) {
             mixed.push(absolute);
         } else {
-            untracked.push(path.to_os_string());
+            untracked.push(path);
         }
     }
     // Keep fully eligible directories grouped to avoid overflowing git stash's argument list.
     if !mixed.is_empty() {
         let files = git_bytes(checkout, &ls_files, 20)?;
         for path in nul_paths(&files) {
-            let absolute = checkout.join(path);
+            let absolute = checkout.join(&path);
             if mixed.iter().any(|dir| absolute.starts_with(dir)) && !is_artifact(&absolute) {
-                untracked.push(path.to_os_string());
+                untracked.push(path);
             }
         }
     }
@@ -926,7 +934,7 @@ pub fn small_ignored_files(checkout: &Path, max_bytes: u64) -> Result<Vec<PathBu
 pub fn small_ignored_files_in(checkout: &Path, listing: &[u8], max_bytes: u64) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for entry in listing.split(|&b| b == 0).filter(|s| !s.is_empty() && !s.ends_with(b"/")) {
-        let path = PathBuf::from(OsStr::from_bytes(entry));
+        let path = PathBuf::from(crate::platform::os_from_bytes(entry));
         let metadata = std::fs::symlink_metadata(checkout.join(&path))
             .map_err(|e| format!("could not inspect ignored file for backup: {}", e))?;
         if metadata.is_file() && metadata.len() <= max_bytes {
@@ -945,7 +953,7 @@ pub fn ignored_dirs_in(repo: &Path, listing: &[u8]) -> Vec<PathBuf> {
     listing
         .split(|&b| b == 0)
         .filter(|s| s.ends_with(b"/"))
-        .map(|s| repo.join(OsStr::from_bytes(&s[..s.len() - 1])))
+        .map(|s| repo.join(crate::platform::os_from_bytes(&s[..s.len() - 1])))
         .collect()
 }
 
@@ -956,6 +964,7 @@ pub fn agent_for_path(path: &Path, homes: &[(PathBuf, String)]) -> Option<String
         }
     }
     let s = path.to_string_lossy();
+    let s = if cfg!(windows) { s.replace('\\', "/") } else { s.into_owned() };
     let guesses = [
         ("/.claude/worktrees/", "claude"),
         ("/.codex/worktrees/", "codex"),
@@ -978,6 +987,25 @@ pub fn agent_for_path(path: &Path, homes: &[(PathBuf, String)]) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_porcelain_handles_crlf_and_windows_paths() {
+        let out = "worktree C:/repo/main\r\nHEAD abc\r\nbranch refs/heads/main\r\n\r\nworktree C:\\repo\\linked wt\r\nHEAD def\r\nbranch refs/heads/feature\r\ndetached\r\nlocked reason\r\nprunable gitdir file points to non-existent location\r\n";
+        let list = worktrees_from_porcelain(out);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].path.to_string_lossy(), "C:/repo/main");
+        assert_eq!(list[0].branch.as_deref(), Some("main"));
+        assert_eq!(list[0].head.as_deref(), Some("abc"));
+        assert!(list[0].is_main);
+        assert!(!list[0].detached);
+        assert_eq!(list[1].path.to_string_lossy(), "C:\\repo\\linked wt");
+        assert_eq!(list[1].branch.as_deref(), Some("feature"));
+        assert_eq!(list[1].head.as_deref(), Some("def"));
+        assert!(!list[1].is_main);
+        assert!(list[1].detached);
+        assert!(list[1].locked);
+        assert!(list[1].prunable);
+    }
 
     fn listing(entries: &[(&str, &str, &str)]) -> Vec<u8> {
         let mut v = vec![];
@@ -1023,7 +1051,10 @@ mod tests {
 #[cfg(test)]
 mod pack_garbage_tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
 
     #[test]
     fn pack_garbage_parser_rejects_ambiguous_output() {
@@ -1056,14 +1087,16 @@ mod pack_garbage_tests {
             (stdout, format!("warning: garbage found: {}\r\n", file.display())),
         ] { assert!(parse_pack_garbage(&base, out, err.as_bytes()).is_none(), "{err:?}"); }
         let link = base.join("link");
-        symlink(&file, &link).unwrap();
-        assert!(parse_pack_garbage(&base, stdout, format!("warning: garbage found: {}\n", link.display()).as_bytes()).is_none());
+        if symlink(&file, &link).is_ok() {
+            assert!(parse_pack_garbage(&base, stdout, format!("warning: garbage found: {}\n", link.display()).as_bytes()).is_none());
+        }
     }
 }
 
 #[cfg(test)]
 mod filter_tests {
     use super::trusted_filter_with;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -1072,6 +1105,7 @@ mod filter_tests {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let crypt = dir.join("bin/git-crypt");
         std::fs::write(&crypt, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&crypt, std::fs::Permissions::from_mode(0o755)).unwrap();
         let other = dir.join("git-crypt");
         std::fs::write(&other, "#!/bin/sh\n").unwrap();
@@ -1088,6 +1122,7 @@ mod filter_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_runs_with_the_tool_path() {
         // So git finds git-lfs in Homebrew or ~/.local/bin when the app started poo.

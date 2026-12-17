@@ -65,7 +65,7 @@ impl Proc {
         }
         if matches!(tool.as_str(), "cargo" | "cargo-nextest") {
             for (k, v) in env {
-                if (k == "CARGO_TARGET_DIR" || k == "CARGO_BUILD_TARGET_DIR") && !v.is_empty() {
+                if (k.eq_ignore_ascii_case("CARGO_TARGET_DIR") || k.eq_ignore_ascii_case("CARGO_BUILD_TARGET_DIR")) && !v.is_empty() {
                     add_path(&mut p.paths, v, cwd, true);
                     p.pin = Pin::Rules(CARGO_PIN);
                 }
@@ -77,12 +77,12 @@ impl Proc {
 
     /// Whether any folder this process works on is inside `path`.
     pub fn works_in(&self, path: &Path) -> bool {
-        self.dirs.iter().any(|d| d.starts_with(path))
+        self.dirs.iter().any(|d| path_starts_with(d, path))
     }
 
     /// Whether the arguments name a path inside `path`.
     pub fn names(&self, path: &Path) -> bool {
-        self.paths.range(path.to_path_buf()..).next().map_or(false, |x| x.starts_with(path))
+        self.paths.iter().any(|x| path_starts_with(x, path))
     }
 
     /// Whether the tool said where items of `rule` go, so one it did not name is not its own.
@@ -109,6 +109,14 @@ pub const BUILD_TOOLS: &[&str] = &[
     "gcc", "g++", "ar", "dsymutil", "libtool", "swift-run", "swift-package",
 ];
 
+/// Windows build tools not claimed by the core stacks. Windows-only so names such as
+/// `link` and `lib` keep their Unix meaning.
+#[cfg(windows)]
+const WINDOWS_BUILD_TOOLS: &[&str] = &["cl", "link", "lib", "clang-cl", "nmake", "vcpkg"];
+
+#[cfg(windows)]
+const WINDOWS_WIDE_TOOLS: &[&str] = &["nmake", "vcpkg"];
+
 /// Build tools that run anything (make targets, task graphs, lanes): they keep their whole
 /// checkout in use. Code, not rules, so no mod can scope them.
 pub const ALWAYS_WIDE: &[&str] = &[
@@ -117,12 +125,23 @@ pub const ALWAYS_WIDE: &[&str] = &[
 ];
 
 pub fn always_wide(tool: &str) -> bool {
-    ALWAYS_WIDE.contains(&tool)
+    ALWAYS_WIDE.contains(&tool) || {
+        #[cfg(windows)]
+        {
+            WINDOWS_WIDE_TOOLS.contains(&tool)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
 }
 
 /// Whether a stack may name `tool`: never an interpreter, shell, agent or editor (that would
 /// count every node or zsh process as a build), nor a tool that must stay checkout-wide.
 pub fn check_stack_tool(tool: &str) -> Result<(), String> {
+    let normalized = normalize_exe_name(tool);
+    let tool = normalized.as_str();
     if tool.is_empty() || is_interpreter(tool) || is_presence(tool) {
         return Err(format!("`{}` is an interpreter, shell or agent, not a build tool", tool));
     }
@@ -136,16 +155,20 @@ pub fn check_stack_tool(tool: &str) -> Result<(), String> {
 /// nothing is being built, so a forced clean only costs a rebuild.
 pub const PRESENCE: &[&str] = &[
     "claude", "codex", "agy", "opencode", "cursor-agent", "gemini", "aider", "amp", "goose", "copilot",
-    "node", "bun", "deno", "python", "python3", "ruby", "java", "zsh", "bash", "fish", "sh", "nu",
+    "node", "bun", "deno", "python", "python3", "py", "ruby", "java", "zsh", "bash", "fish", "sh", "nu",
+    "pwsh", "powershell", "cmd",
     "nvim", "vim", "emacs", "hx", "tmux", "rust-analyzer", "sourcekit-lsp", "gopls",
 ];
 
 /// Interpreters and launchers whose arguments say which tool they run.
 const INTERPRETERS: &[&str] = &[
     "node", "bun", "deno", "ruby", "java", "php", "perl", "beam.smp", "sh", "bash", "zsh", "dash",
+    "py", "pwsh", "powershell", "cmd",
 ];
 
 fn is_interpreter(name: &str) -> bool {
+    let normalized = normalize_exe_name(name);
+    let name = normalized.as_str();
     INTERPRETERS.contains(&name) || name.to_ascii_lowercase().starts_with("python")
 }
 
@@ -158,7 +181,16 @@ const LEAF_TOOLS: &[&str] = &[
 ];
 
 pub fn is_leaf(tool: &str) -> bool {
-    LEAF_TOOLS.contains(&tool)
+    LEAF_TOOLS.contains(&tool) || {
+        #[cfg(windows)]
+        {
+            matches!(tool, "cl" | "link" | "lib" | "clang-cl")
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
 }
 
 const CARGO_PIN: &[&str] = &["rust.target", "rust.target-custom"];
@@ -230,6 +262,8 @@ fn native_tool(name: &str) -> String {
 /// The tool a process runs: an interpreter's script or main class from its arguments, or
 /// for other processes their own (normalized) name.
 pub fn resolve_tool(name: &str, args: &[String]) -> String {
+    let normalized = normalize_exe_name(name);
+    let name = normalized.as_str();
     if !is_interpreter(name) {
         return native_tool(name);
     }
@@ -238,8 +272,16 @@ pub fn resolve_tool(name: &str, args: &[String]) -> String {
     let found = match lower.as_str() {
         "java" => java_tool(rest),
         "beam.smp" => rest.iter().skip_while(|a| *a != "-extra").nth(1).map(|s| script_tool(s)),
-        n if n.starts_with("python") => python_tool(rest),
+        n if n.starts_with("python") || n == "py" => python_tool(rest),
         "bun" => bun_tool(rest),
+        "cmd" if rest.first().map_or(false, |a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k")) => None,
+        "powershell" | "pwsh"
+            if rest.iter().any(|a| {
+                matches!(a.to_ascii_lowercase().as_str(), "-command" | "-c" | "-encodedcommand" | "-ec")
+            }) =>
+        {
+            None
+        }
         _ => {
             // node, deno, ruby, php, perl, shells: the first argument that is not a flag.
             // `sh -c "..."` runs a command line whose tools show up as their own processes.
@@ -279,7 +321,7 @@ pub fn resolve_tool(name: &str, args: &[String]) -> String {
 fn script_tool(script: &str) -> String {
     let p = Path::new(script);
     let mut stem = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    for ext in [".js", ".cjs", ".mjs", ".ts", ".rb", ".py", ".php", ".pl", ".sh", ".snapshot"] {
+    for ext in [".js", ".cjs", ".mjs", ".ts", ".rb", ".py", ".php", ".pl", ".sh", ".ps1", ".cmd", ".bat", ".snapshot"] {
         if let Some(s) = stem.strip_suffix(ext) {
             stem = s.to_string();
         }
@@ -319,7 +361,7 @@ fn script_tool(script: &str) -> String {
 
 /// A word after a flag that names no file (no `/`, no `.`) is that flag's value.
 fn flag_value(a: &str) -> bool {
-    !a.contains('/') && !a.contains('.')
+    !has_sep(a) && !a.contains('.')
 }
 
 fn python_tool(rest: &[String]) -> Option<String> {
@@ -392,6 +434,50 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+fn normalize_exe_name(name: &str) -> String {
+    if name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        name[..name.len() - 4].to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn windows_tool_name(name: &str) -> String {
+    let trimmed = name.trim().trim_matches('"');
+    let base = Path::new(trimmed).file_name().and_then(|s| s.to_str()).unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+fn has_sep(v: &str) -> bool {
+    v.contains('/') || (cfg!(windows) && v.contains('\\'))
+}
+
+fn ends_sep(v: &str) -> bool {
+    v.ends_with('/') || (cfg!(windows) && v.ends_with('\\'))
+}
+
+fn path_starts_with(child: &Path, parent: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let child = crate::util::strip_verbatim_path(child);
+        let parent = crate::util::strip_verbatim_path(parent);
+        let mut c = child.components();
+        for p in parent.components() {
+            let Some(x) = c.next() else { return false };
+            if !x.as_os_str().to_string_lossy().to_ascii_lowercase().eq(&p.as_os_str().to_string_lossy().to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(parent)
+    }
+}
+
 fn resolve(v: &str, cwd: &Path) -> PathBuf {
     let p = Path::new(v);
     normalize(&if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) })
@@ -404,14 +490,18 @@ fn split_response(s: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut quote: Option<char> = None;
     let mut started = false;
-    let mut chars = s.chars();
+    let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
-            (Some('"'), '\\') | (None, '\\') => {
+            (Some('"'), '\\') | (None, '\\') if !cfg!(windows) || matches!(chars.peek(), Some(&'"')) => {
                 if let Some(n) = chars.next() {
                     cur.push(n);
                 }
+                started = true;
+            }
+            (Some('"'), '\\') | (None, '\\') => {
+                cur.push('\\');
                 started = true;
             }
             (Some(_), c) => cur.push(c),
@@ -435,6 +525,19 @@ fn split_response(s: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+#[cfg(windows)]
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(prefix)).map(|_| &s[prefix.len()..])
+}
+
+#[cfg(windows)]
+fn msbuild_property_value(t: &str) -> Option<&str> {
+    let rest = ["/p:", "/property:", "-p:", "--property:"].iter().find_map(|p| strip_prefix_ci(t, p))?;
+    let (name, value) = rest.split_once('=')?;
+    let lower = name.to_ascii_lowercase();
+    (lower == "outdir" || lower.ends_with("path") || lower.ends_with("dir") || lower.ends_with("directory")).then_some(value)
 }
 
 /// Paths, folders and pinning from `tool`'s arguments (argv[0] first). Compilers' `@file`
@@ -466,10 +569,20 @@ pub fn parse_args(tool: &str, args: &[String], cwd: &Path) -> Args {
     }
     let pin = PIN_FLAGS.iter().find(|(t, _, _)| t.contains(&tool));
     let pins = |f: &str| pin.map_or(false, |(_, flags, _)| flags.contains(&f));
-    let dir_flag = |f: &str| DIR_FLAGS.iter().find(|(t, fl, _)| *fl == f && t.contains(&tool)).map(|x| x.2);
+    let dir_flag = |f: &str| {
+        if let Some(kind) = DIR_FLAGS.iter().find(|(t, fl, _)| *fl == f && t.contains(&tool)).map(|x| x.2) {
+            return Some(kind);
+        }
+        #[cfg(windows)]
+        if f.starts_with('/') {
+            let alt = format!("-{}", &f[1..]);
+            return DIR_FLAGS.iter().find(|(t, fl, _)| *fl == alt && t.contains(&tool)).map(|x| x.2);
+        }
+        None
+    };
     let add_dir = |out: &mut Args, v: &str, kind: DirKind| {
         let p = resolve(v, cwd);
-        let looks_file = p.extension().is_some() && !v.ends_with('/');
+        let looks_file = p.extension().is_some() && !ends_sep(v);
         let d = if kind == DirKind::Parent && looks_file { p.parent().map(Path::to_path_buf).unwrap_or(p.clone()) } else { p.clone() };
         add_path(&mut out.paths, v, cwd, true);
         if !out.dirs.contains(&d) {
@@ -478,16 +591,71 @@ pub fn parse_args(tool: &str, args: &[String], cwd: &Path) -> Args {
     };
     let mut pinned = false;
     let mut pending: Option<String> = None;
+    let mut pending_output = false;
     for t in &tokens {
         if let Some(f) = pending.take() {
             pinned |= pins(&f);
-            match dir_flag(&f) {
-                Some(kind) => add_dir(&mut out, t, kind),
-                None => add_path(&mut out.paths, t, cwd, true),
+            if pending_output {
+                pending_output = false;
+                if !t.is_empty() {
+                    add_dir(&mut out, t, DirKind::Parent);
+                }
+            } else {
+                match dir_flag(&f) {
+                    Some(kind) => add_dir(&mut out, t, kind),
+                    None => add_path(&mut out.paths, t, cwd, true),
+                }
+            }
+            continue;
+        }
+        #[cfg(windows)]
+        if t.starts_with('/') {
+            if matches!(tool, "msbuild" | "dotnet") {
+                if let Some(v) = msbuild_property_value(t) {
+                    if !v.is_empty() {
+                        add_dir(&mut out, v, DirKind::Parent);
+                    }
+                    continue;
+                }
+            }
+            if let Some(v) = strip_prefix_ci(t, "/out:") {
+                if !v.is_empty() {
+                    add_dir(&mut out, v, DirKind::Parent);
+                }
+                continue;
+            }
+            if matches!(tool, "cl" | "clang-cl" | "link" | "lib") {
+                if let Some(v) = strip_prefix_ci(t, "/libpath:") {
+                    add_path(&mut out.paths, v, cwd, true);
+                    continue;
+                }
+                if let Some(rest) = ["/fe", "/fo", "/fd", "/fp"].iter().find_map(|p| strip_prefix_ci(t, p)) {
+                    let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')).unwrap_or(rest);
+                    if rest.is_empty() {
+                        pending = Some(t.clone());
+                        pending_output = true;
+                    } else {
+                        add_dir(&mut out, rest, DirKind::Parent);
+                    }
+                    continue;
+                }
+            }
+            if dir_flag(t).is_some() {
+                pending = Some(t.clone());
+                pending_output = false;
             }
             continue;
         }
         if t.starts_with('-') {
+            #[cfg(windows)]
+            if matches!(tool, "msbuild" | "dotnet") {
+                if let Some(v) = msbuild_property_value(t) {
+                    if !v.is_empty() {
+                        add_dir(&mut out, v, DirKind::Parent);
+                    }
+                    continue;
+                }
+            }
             if let Some((k, v)) = t.split_once('=') {
                 pinned |= pins(k);
                 match dir_flag(k) {
@@ -518,7 +686,7 @@ pub fn parse_args(tool: &str, args: &[String], cwd: &Path) -> Args {
 }
 
 fn add_path(paths: &mut BTreeSet<PathBuf>, v: &str, cwd: &Path, is_path: bool) {
-    if v.is_empty() || !(is_path || v.contains('/')) || v.contains("://") {
+    if v.is_empty() || !(is_path || has_sep(v)) || v.contains("://") {
         return;
     }
     // rustc's `-L dependency=/abs/path`, xcodebuild's `SYMROOT=build`.
@@ -579,12 +747,15 @@ pub fn build_touches(p: &Proc, item: &Path, checkout: Option<&Path>, scope: Opti
 }
 
 fn near(p: &Proc, item: &Path, checkout: &Path, nested: bool) -> bool {
-    if !item.starts_with(checkout) {
+    if !path_starts_with(item, checkout) {
         // Outside the checkout but attributed to it: no folders to compare.
         return true;
     }
     let parent = item.ancestors().nth(if nested { 2 } else { 1 }).unwrap_or(item);
-    p.dirs.iter().filter(|d| d.starts_with(checkout)).any(|d| d.starts_with(parent) || item.starts_with(d))
+    p.dirs
+        .iter()
+        .filter(|d| path_starts_with(d, checkout))
+        .any(|d| path_starts_with(d, parent) || path_starts_with(item, d))
 }
 
 /// Running processes, or nothing when they cannot be listed. Cleaning uses `try_list`.
@@ -593,6 +764,18 @@ pub fn list() -> Vec<Proc> {
 }
 
 /// Whether to read a process's arguments: build tools and interpreters that may run one.
+#[cfg(unix)]
+fn wants_args(name: &str) -> bool {
+    is_build_tool(&native_tool(name), &[]) || is_interpreter(name)
+}
+
+#[cfg(windows)]
+fn wants_args(name: &str) -> bool {
+    let name = windows_tool_name(name);
+    is_build_tool(&native_tool(&name), &[]) || is_interpreter(&name)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn wants_args(name: &str) -> bool {
     is_build_tool(&native_tool(name), &[]) || is_interpreter(name)
 }
@@ -690,12 +873,14 @@ fn args_of(pid: i32) -> Option<(Vec<String>, Vec<(String, String)>)> {
     Some((args, env))
 }
 
+#[cfg(unix)]
 fn env_pair(kv: &str) -> Option<(String, String)> {
     let (k, v) = kv.split_once('=')?;
     ENV_KEYS.contains(&k).then(|| (k.to_string(), v.to_string()))
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Linux and other Unix systems: the process list from /proc.
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn try_list() -> Option<Vec<Proc>> {
     let mut out = vec![];
     let rd = std::fs::read_dir("/proc").ok()?;
@@ -723,17 +908,609 @@ pub fn try_list() -> Option<Vec<Proc>> {
     Some(out)
 }
 
+/// Whether a process whose name is a build tool or interpreter makes the whole Windows
+/// process list unknown when its cwd or arguments were not read. Ordinary apps may be
+/// returned with an empty cwd: their name is all `running_apps` checks need.
+pub fn unreadable_known_build_tool_is_unknown(name: &str, cwd_read: bool, args_read: bool) -> bool {
+    wants_args(name) && (!cwd_read || !args_read)
+}
+
+/// Windows processes from a Toolhelp snapshot. Known build tools and interpreters must have
+/// both cwd and command line readable from their PEB and limited-information command line;
+/// if one is inaccessible or malformed the whole list is `None` so cleaning fails closed.
+/// Other processes keep their name even when their cwd cannot be read. PID reuse is not
+/// detected because no process handle is held between calls.
+#[cfg(windows)]
+pub fn try_list() -> Option<Vec<Proc>> {
+    windows_impl::try_list()
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_VM_READ,
+    };
+
+    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
+    const PROCESS_COMMAND_LINE_INFORMATION_CLASS: u32 = 60;
+    const MAX_COMMAND_LINE_BYTES: usize = 256 * 1024;
+    const MAX_CWD_BYTES: usize = 64 * 1024;
+    const MAX_ENV_BYTES: usize = 1024 * 1024;
+    const PAGE_SIZE: usize = 4096;
+
+    #[cfg(target_pointer_width = "64")]
+    const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x20;
+    #[cfg(target_pointer_width = "64")]
+    const PARAMS_CURRENT_DIRECTORY_OFFSET: usize = 0x38;
+    #[cfg(target_pointer_width = "64")]
+    const PARAMS_ENVIRONMENT_OFFSET: usize = 0x80;
+    #[cfg(target_pointer_width = "32")]
+    const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x10;
+    #[cfg(target_pointer_width = "32")]
+    const PARAMS_CURRENT_DIRECTORY_OFFSET: usize = 0x24;
+    #[cfg(target_pointer_width = "32")]
+    const PARAMS_ENVIRONMENT_OFFSET: usize = 0x48;
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: HANDLE,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReadProcessMemory(
+            process: HANDLE,
+            base_address: *const c_void,
+            buffer: *mut c_void,
+            size: usize,
+            bytes_read: *mut usize,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: usize,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    impl Default for ProcessBasicInformation {
+        fn default() -> Self {
+            Self {
+                exit_status: 0,
+                peb_base_address: 0,
+                affinity_mask: 0,
+                base_priority: 0,
+                unique_process_id: 0,
+                inherited_from_unique_process_id: 0,
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RemoteUnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    struct OwnedHandle(HANDLE);
+
+    impl OwnedHandle {
+        fn new(handle: HANDLE) -> Option<Self> {
+            (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    struct Entry {
+        pid: u32,
+        name: String,
+    }
+
+    #[derive(Default)]
+    struct Inspection {
+        exe: Option<PathBuf>,
+        cwd: Option<PathBuf>,
+        args: Option<Vec<String>>,
+        env: Option<Vec<(String, String)>>,
+    }
+
+    fn open_process(pid: u32, access: u32) -> Option<OwnedHandle> {
+        OwnedHandle::new(unsafe { OpenProcess(access, 0, pid) })
+    }
+
+    pub(super) fn process_alive(pid: u32) -> bool {
+        let Some(h) = open_process(pid, SYNCHRONIZE) else {
+            return (unsafe { GetLastError() }) != ERROR_INVALID_PARAMETER;
+        };
+        match unsafe { WaitForSingleObject(h.0, 0) } {
+            WAIT_OBJECT_0 => false,
+            WAIT_TIMEOUT => true,
+            _ => (unsafe { GetLastError() }) != ERROR_INVALID_PARAMETER,
+        }
+    }
+
+    fn wide_to_string(wide: &[u16]) -> String {
+        let end = wide.iter().position(|c| *c == 0).unwrap_or(wide.len());
+        String::from_utf16_lossy(&wide[..end])
+    }
+
+    fn snapshot_entries() -> Option<Vec<Entry>> {
+        let snapshot = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
+        let mut raw = PROCESSENTRY32W::default();
+        raw.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        if unsafe { Process32FirstW(snapshot.0, &mut raw) } == 0 {
+            return None;
+        }
+        let mut entries = Vec::new();
+        loop {
+            let name = windows_tool_name(&wide_to_string(&raw.szExeFile));
+            entries.push(Entry { pid: raw.th32ProcessID, name });
+            if unsafe { Process32NextW(snapshot.0, &mut raw) } == 0 {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_NO_MORE_FILES {
+                    return None;
+                }
+                break;
+            }
+        }
+        Some(entries)
+    }
+
+    fn process_image_path(handle: HANDLE) -> Option<String> {
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+        (ok != 0 && len > 0 && len as usize <= buf.len()).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    fn image_name(pid: u32) -> Option<String> {
+        let handle = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        process_image_path(handle.0).map(|p| windows_tool_name(&p))
+    }
+
+    fn read_remote(handle: HANDLE, address: usize, buf: &mut [u8]) -> bool {
+        if address == 0 || buf.is_empty() {
+            return false;
+        }
+        let mut read = 0usize;
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle,
+                address as *const c_void,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+                &mut read,
+            )
+        };
+        ok != 0 && read == buf.len()
+    }
+
+    fn read_usize(handle: HANDLE, address: usize) -> Option<usize> {
+        let mut value = 0usize;
+        let buf = unsafe { std::slice::from_raw_parts_mut(&mut value as *mut usize as *mut u8, size_of::<usize>()) };
+        read_remote(handle, address, buf).then_some(value)
+    }
+
+    fn read_remote_struct<T: Copy>(handle: HANDLE, address: usize) -> Option<T> {
+        let mut raw = vec![0u8; size_of::<T>()];
+        if !read_remote(handle, address, &mut raw) {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const T) })
+    }
+
+    fn read_unicode_string(handle: HANDLE, address: usize, max_bytes: usize) -> Option<String> {
+        let us: RemoteUnicodeString = read_remote_struct(handle, address)?;
+        let len = us.length as usize;
+        if len == 0 || len % 2 != 0 || len > us.maximum_length as usize || len > max_bytes {
+            return None;
+        }
+        let ptr = us.buffer as usize;
+        if ptr == 0 || ptr % 2 != 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; len / 2];
+        let buf = unsafe { std::slice::from_raw_parts_mut(wide.as_mut_ptr() as *mut u8, len) };
+        if !read_remote(handle, ptr, buf) {
+            return None;
+        }
+        while wide.last() == Some(&0) {
+            wide.pop();
+        }
+        (!wide.is_empty()).then(|| String::from_utf16_lossy(&wide))
+    }
+
+    fn env_end(bytes: &[u8]) -> bool {
+        let mut i = 0;
+        while i + 4 <= bytes.len() {
+            if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 0 {
+                return true;
+            }
+            i += 2;
+        }
+        false
+    }
+
+    fn parse_environment(bytes: &[u8]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            let unit = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+            if unit == 0 {
+                if i == start {
+                    break;
+                }
+                let wide: Vec<u16> = bytes[start..i]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let entry = String::from_utf16_lossy(&wide);
+                if let Some((key, value)) = entry.split_once('=') {
+                    if let Some(want) = ENV_KEYS.iter().find(|w| key.eq_ignore_ascii_case(w)) {
+                        if !value.is_empty() {
+                            out.push((want.to_string(), value.to_string()));
+                        }
+                    }
+                }
+                start = i + 2;
+            }
+            i += 2;
+        }
+        out
+    }
+
+    fn read_environment(handle: HANDLE, address: usize) -> Option<Vec<(String, String)>> {
+        if address == 0 || address % 2 != 0 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let mut addr = address;
+        while bytes.len() < MAX_ENV_BYTES {
+            let page_remaining = PAGE_SIZE - (addr % PAGE_SIZE);
+            let remaining = (MAX_ENV_BYTES - bytes.len()) & !1;
+            let size = page_remaining.min(remaining) & !1;
+            if size == 0 {
+                return None;
+            }
+            let mut chunk = vec![0u8; size];
+            let mut read = 0usize;
+            let ok = unsafe {
+                ReadProcessMemory(
+                    handle,
+                    addr as *const c_void,
+                    chunk.as_mut_ptr() as *mut c_void,
+                    size,
+                    &mut read,
+                )
+            };
+            if read == 0 || read > size || read % 2 != 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            if env_end(&bytes) {
+                return Some(parse_environment(&bytes));
+            }
+            if ok == 0 || read < size {
+                return None;
+            }
+            addr = addr.checked_add(read)?;
+        }
+        None
+    }
+
+    fn read_process_parameters(handle: HANDLE) -> (Option<PathBuf>, Option<Vec<(String, String)>>) {
+        let mut pbi = ProcessBasicInformation::default();
+        let mut returned = 0u32;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_BASIC_INFORMATION_CLASS,
+                &mut pbi as *mut _ as *mut c_void,
+                size_of::<ProcessBasicInformation>() as u32,
+                &mut returned,
+            )
+        };
+        if status < 0 || pbi.peb_base_address == 0 {
+            return (None, None);
+        }
+        let Some(params_addr) = pbi.peb_base_address.checked_add(PEB_PROCESS_PARAMETERS_OFFSET) else {
+            return (None, None);
+        };
+        let Some(params) = read_usize(handle, params_addr) else {
+            return (None, None);
+        };
+        if params == 0 {
+            return (None, None);
+        }
+        let cwd = params
+            .checked_add(PARAMS_CURRENT_DIRECTORY_OFFSET)
+            .and_then(|addr| read_unicode_string(handle, addr, MAX_CWD_BYTES))
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let env = params
+            .checked_add(PARAMS_ENVIRONMENT_OFFSET)
+            .and_then(|addr| read_usize(handle, addr))
+            .and_then(|ptr| read_environment(handle, ptr));
+        (cwd, env)
+    }
+
+    fn command_line(handle: HANDLE) -> Option<String> {
+        let mut needed = 0u32;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        let needed_usize = needed as usize;
+        if needed_usize == 0 && status < 0 {
+            return None;
+        }
+        if needed_usize == 0 {
+            return None;
+        }
+        if needed_usize < size_of::<RemoteUnicodeString>() || needed_usize > MAX_COMMAND_LINE_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; needed_usize];
+        let mut returned = 0u32;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION_CLASS,
+                buf.as_mut_ptr() as *mut c_void,
+                needed_usize as u32,
+                &mut returned,
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        let us: RemoteUnicodeString = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const RemoteUnicodeString) };
+        let len = us.length as usize;
+        if len == 0 || len % 2 != 0 || len > us.maximum_length as usize || len > MAX_COMMAND_LINE_BYTES {
+            return None;
+        }
+        let start = buf.as_ptr() as usize;
+        let end = start.checked_add(buf.len())?;
+        let ptr = us.buffer as usize;
+        let ptr_end = ptr.checked_add(len)?;
+        if ptr < start || ptr_end > end || ptr % 2 != 0 {
+            return None;
+        }
+        let offset = ptr - start;
+        let wide: Vec<u16> = buf[offset..offset + len]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let mut s = String::from_utf16_lossy(&wide);
+        while s.ends_with('\0') {
+            s.pop();
+        }
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub(super) fn split_command_line(s: &str) -> Vec<String> {
+        let chars: Vec<char> = s.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1;
+            }
+            if i >= chars.len() {
+                break;
+            }
+            let mut cur = String::new();
+            let mut started = false;
+            let mut quoted = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if !quoted && (c == ' ' || c == '\t') {
+                    break;
+                }
+                if c == '\\' {
+                    let mut count = 0;
+                    while i < chars.len() && chars[i] == '\\' {
+                        count += 1;
+                        i += 1;
+                    }
+                    if i < chars.len() && chars[i] == '"' {
+                        for _ in 0..count / 2 {
+                            cur.push('\\');
+                        }
+                        if count % 2 == 1 {
+                            cur.push('"');
+                        } else {
+                            quoted = !quoted;
+                        }
+                        i += 1;
+                    } else {
+                        for _ in 0..count {
+                            cur.push('\\');
+                        }
+                    }
+                    started = true;
+                } else if c == '"' {
+                    if quoted && i + 1 < chars.len() && chars[i + 1] == '"' {
+                        cur.push('"');
+                        i += 2;
+                    } else {
+                        quoted = !quoted;
+                        i += 1;
+                    }
+                    started = true;
+                } else {
+                    cur.push(c);
+                    i += 1;
+                    started = true;
+                }
+            }
+            if started || !cur.is_empty() {
+                out.push(cur);
+            }
+        }
+        out
+    }
+
+    fn inspect(pid: u32, want_args: bool) -> Inspection {
+        let mut info = Inspection::default();
+        let Some(limited) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+            return info;
+        };
+        info.exe = process_image_path(limited.0).map(PathBuf::from);
+        if want_args {
+            if let Some(raw) = command_line(limited.0) {
+                let args = split_command_line(&raw);
+                if !args.is_empty() {
+                    info.args = Some(args);
+                }
+            }
+        }
+        if let Some(vm) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ) {
+            let (cwd, env) = read_process_parameters(vm.0);
+            info.cwd = cwd;
+            info.env = env;
+        }
+        info
+    }
+
+    pub fn try_list() -> Option<Vec<Proc>> {
+        let entries = snapshot_entries()?;
+        let mut out = Vec::new();
+        for entry in entries {
+            if entry.pid == 0 || entry.pid == 4 || entry.pid > i32::MAX as u32 {
+                continue;
+            }
+            let name = if entry.name.is_empty() {
+                let Some(name) = image_name(entry.pid) else { continue };
+                name
+            } else {
+                entry.name
+            };
+            if name.is_empty() || matches!(name.as_str(), "system" | "system idle process") {
+                continue;
+            }
+            let known = wants_args(&name);
+            let info = inspect(entry.pid, known);
+            if unreadable_known_build_tool_is_unknown(&name, info.cwd.is_some(), info.args.is_some()) {
+                if !process_alive(entry.pid) {
+                    continue;
+                }
+                return None;
+            }
+            if known {
+                let Some(cwd) = info.cwd else {
+                    if !process_alive(entry.pid) {
+                        continue;
+                    }
+                    return None;
+                };
+                let Some(args) = info.args else {
+                    if !process_alive(entry.pid) {
+                        continue;
+                    }
+                    return None;
+                };
+                let needs_env = matches!(name.as_str(), "cargo" | "cargo-nextest");
+                let env = match info.env {
+                    Some(e) => e,
+                    None if needs_env => {
+                        if !process_alive(entry.pid) {
+                            continue;
+                        }
+                        return None;
+                    }
+                    None => vec![],
+                };
+                let mut p = Proc::with_args(entry.pid as i32, &name, &cwd, &args, &env);
+                p.exe = info.exe;
+                out.push(p);
+            } else {
+                let cwd = info.cwd.unwrap_or_default();
+                let mut p = Proc::bare(entry.pid as i32, &name, &cwd);
+                p.exe = info.exe;
+                out.push(p);
+            }
+        }
+        Some(out)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn try_list() -> Option<Vec<Proc>> {
+    None
+}
+
 pub fn is_build_tool(name: &str, extra: &[String]) -> bool {
-    BUILD_TOOLS.iter().any(|t| *t == name) || extra.iter().any(|t| t == name)
+    let normalized = normalize_exe_name(name);
+    let name = normalized.as_str();
+    if BUILD_TOOLS.iter().any(|t| *t == name) || extra.iter().any(|t| t == name) {
+        return true;
+    }
+    #[cfg(windows)]
+    if WINDOWS_BUILD_TOOLS.contains(&name) {
+        return true;
+    }
+    false
 }
 
 pub fn is_presence(name: &str) -> bool {
-    PRESENCE.iter().any(|t| *t == name)
+    let normalized = normalize_exe_name(name);
+    PRESENCE.iter().any(|t| *t == normalized)
+}
+
+/// Whether a running process's reported name is the one a rule, guard or hint expects.
+/// Windows reports lowercased image names without `.exe`; rules keep their usual spelling.
+pub fn name_matches(process: &str, expected: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows_tool_name(process) == windows_tool_name(expected)
+    }
+    #[cfg(not(windows))]
+    {
+        process == expected
+    }
 }
 
 /// A process whose program file is `path` or lies inside it: deleting it breaks that process
 /// the next time it starts the program again (a CLI spawning itself, a version the installer
 /// moved past while a session kept running), and frees nothing until it exits.
+#[cfg(unix)]
 pub fn running_from<'a>(procs: &'a [Proc], path: &std::path::Path) -> Option<&'a Proc> {
     use std::os::unix::ffi::OsStrExt;
     // Bytes, not Path::starts_with: this runs for every item against every process, and
@@ -748,6 +1525,11 @@ pub fn running_from<'a>(procs: &'a [Proc], path: &std::path::Path) -> Option<&'a
     })
 }
 
+#[cfg(not(unix))]
+pub fn running_from<'a>(procs: &'a [Proc], path: &std::path::Path) -> Option<&'a Proc> {
+    procs.iter().find(|p| p.exe.as_ref().is_some_and(|e| path_starts_with(e, path)))
+}
+
 /// Build processes working inside `path` or naming a path inside it.
 pub fn builds_inside<'a>(procs: &'a [Proc], path: &std::path::Path, extra: &[String]) -> Vec<&'a Proc> {
     procs
@@ -760,7 +1542,7 @@ pub fn builds_inside<'a>(procs: &'a [Proc], path: &std::path::Path, extra: &[Str
 pub fn presence_inside(procs: &[Proc], path: &std::path::Path) -> Vec<String> {
     let mut v: Vec<String> = procs
         .iter()
-        .filter(|p| p.cwd.starts_with(path) && is_presence(&p.name))
+        .filter(|p| path_starts_with(&p.cwd, path) && is_presence(&p.name))
         .map(|p| p.name.clone())
         .collect();
     v.sort();
@@ -768,7 +1550,26 @@ pub fn presence_inside(procs: &[Proc], path: &std::path::Path) -> Vec<String> {
     v
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_verbatim_tests {
+    use super::*;
+
+    #[test]
+    fn running_from_compares_verbatim_and_plain_windows_paths() {
+        let p = Proc {
+            exe: Some(PathBuf::from(r"C:\Tools\proj\node_modules\.bin\cli.exe")),
+            ..Proc::bare(7, "node", Path::new(r"C:\Tools\proj\node_modules\sub"))
+        };
+        let procs = [p];
+        let verbatim = Path::new(r"\\?\C:\Tools\proj\node_modules");
+        assert!(running_from(&procs, verbatim).is_some());
+        assert!(running_from(&procs, Path::new(r"C:\Tools\proj\node_modules")).is_some());
+        assert!(running_from(&procs, Path::new(r"C:\Tools\proj\other")).is_none());
+        assert!(procs[0].works_in(verbatim), "plain cwd vs verbatim item path");
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1011,5 +1812,146 @@ mod tests {
         for bad in ["node", "zsh", "python3", "claude", "make", "turbo", ""] {
             assert!(check_stack_tool(bad).is_err(), "{}", bad);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn proc_(name: &str, cwd: &str, args: &[&str]) -> Proc {
+        Proc::with_args(1, name, Path::new(cwd), &s(args), &[])
+    }
+
+    #[test]
+    fn windows_names_and_tool_tables_are_normalized() {
+        assert_eq!(windows_tool_name("CARGO.EXE"), "cargo");
+        assert_eq!(windows_tool_name(r"C:\Windows\System32\cmd.exe"), "cmd");
+        assert_eq!(resolve_tool("cl.exe", &s(&["cl.exe", "/c", "a.cpp"])), "cl");
+        assert_eq!(resolve_tool("MSBuild.exe", &s(&["MSBuild.exe"])), "msbuild");
+        assert_eq!(resolve_tool("dotnet.exe", &s(&["dotnet.exe", "build"])), "dotnet");
+        assert_eq!(resolve_tool("cargo.exe", &s(&["cargo.exe", "build"])), "cargo");
+        assert_eq!(
+            resolve_tool(
+                "node.exe",
+                &s(&["node.exe", r"C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js", "install"])
+            ),
+            "npm"
+        );
+        assert_eq!(resolve_tool("node.exe", &s(&["node.exe", "../../npm/bin/npm-cli.js", "install"])), "npm");
+        assert_eq!(resolve_tool("py.exe", &s(&["py.exe", "-3", "-m", "pip", "install"])), "pip");
+        assert_eq!(resolve_tool("cmd.exe", &s(&["cmd.exe", "/C", "cargo", "build"])), "cmd");
+        assert_eq!(
+            resolve_tool("powershell.exe", &s(&["powershell.exe", "-Command", "cargo build"])),
+            "powershell"
+        );
+        assert_eq!(
+            resolve_tool("pwsh.exe", &s(&["pwsh.exe", "-NoProfile", "-File", r"C:\repo\npm.ps1"])),
+            "npm"
+        );
+        let args = windows_impl::split_command_line(r#""C:\Program Files\nodejs\node.exe" "C:\repo\npm-cli.js" install"#);
+        assert_eq!(args, s(&[r"C:\Program Files\nodejs\node.exe", r"C:\repo\npm-cli.js", "install"]));
+        assert_eq!(resolve_tool("node.exe", &args), "npm");
+        assert_eq!(split_response(r#"-I "C:\Repo\My App\headers""#), s(&["-I", r"C:\Repo\My App\headers"]));
+
+        for tool in [
+            "cl", "link", "lib", "clang-cl", "msbuild", "dotnet", "cmake", "ninja", "nmake", "vcpkg",
+            "gradlew", "gradle", "rustc", "cargo", "npm", "pnpm", "yarn",
+        ] {
+            assert!(is_build_tool(tool, &[]), "{}", tool);
+        }
+        assert!(is_build_tool("Cl.exe", &[]));
+        for tool in ["node", "python", "py", "pwsh", "powershell", "cmd"] {
+            assert!(is_presence(tool), "{}", tool);
+            assert!(check_stack_tool(tool).is_err(), "{}", tool);
+        }
+        assert!(is_presence("PowerShell.exe"));
+        assert!(check_stack_tool("cl").is_ok());
+    }
+
+    #[test]
+    fn msvc_arguments_name_directories() {
+        let p = proc_(
+            "msbuild.exe",
+            r"C:\Repo",
+            &["MSBuild.exe", r"/p:BaseIntermediateOutputPath=C:\Repo\obj\", r"/p:BaseOutputPath=C:\Repo\bin\"],
+        );
+        assert_eq!(p.tool, "msbuild");
+        assert!(p.names(Path::new(r"c:\repo\obj")));
+        assert!(p.names(Path::new(r"c:\repo\bin")));
+        assert!(p.works_in(Path::new(r"c:\repo\obj")));
+
+        let p = proc_(
+            "dotnet.exe",
+            r"C:\Repo",
+            &["dotnet.exe", "build", "--target-dir", r"C:\Repo\target", "--out-dir", r"C:\Repo\out"],
+        );
+        assert!(p.names(Path::new(r"c:\repo\target")) && p.names(Path::new(r"c:\repo\out")));
+
+        let p = proc_("cl.exe", r"C:\Repo", &["cl.exe", r"/Fe:bin\app.exe", r"/Foobj\", "a.cpp"]);
+        assert!(p.names(Path::new(r"c:\repo\bin\app.exe")));
+        assert!(p.works_in(Path::new(r"c:\repo\bin")));
+        assert!(p.names(Path::new(r"c:\repo\obj")));
+
+        let p = proc_("link.exe", r"C:\Repo", &["link.exe", r"/OUT:C:\Repo\bin\app.exe"]);
+        assert!(p.names(Path::new(r"c:\repo\bin\app.exe")));
+
+        let p = proc_("make", r"C:\Repo", &["make", "/C", r"C:\Repo\native"]);
+        assert!(p.works_in(Path::new(r"c:\repo\native")));
+
+        let p = proc_("cargo.exe", r"C:\Repo", &["cargo.exe", "build", "--target-dir", r"C:\Repo\SharedTarget"]);
+        assert!(p.names(Path::new(r"c:\repo\sharedtarget")));
+    }
+
+    #[test]
+    fn windows_paths_compare_separators_and_case() {
+        let p = Proc::bare(1, "cargo", Path::new(r"c:\repo\target\debug"));
+        assert!(p.works_in(Path::new(r"C:\Repo")));
+        assert!(p.works_in(Path::new("C:/Repo")));
+        let p = proc_("cargo.exe", r"C:\Repo", &["cargo.exe", "--target-dir", r"C:\Repo\Target"]);
+        assert!(p.names(Path::new(r"c:\repo\target")));
+        assert!(p.names(Path::new("c:/repo")));
+        assert!(!p.names(Path::new("c:/repo/other")));
+        let p = Proc::bare(1, "codex", Path::new(r"c:\repo\sub"));
+        assert_eq!(presence_inside(&[p.clone()], Path::new(r"C:\Repo")), vec!["codex"]);
+        assert!(p.works_in(Path::new(r"c:\repo\sub")));
+    }
+
+    #[test]
+    fn unreadable_build_tool_fails_closed_but_apps_stay_bare() {
+        assert!(unreadable_known_build_tool_is_unknown("msbuild.exe", false, true));
+        assert!(unreadable_known_build_tool_is_unknown("msbuild", true, false));
+        assert!(unreadable_known_build_tool_is_unknown("node.exe", false, false));
+        assert!(!unreadable_known_build_tool_is_unknown("msbuild", true, true));
+        assert!(!unreadable_known_build_tool_is_unknown("explorer.exe", false, false));
+        assert!(!unreadable_known_build_tool_is_unknown("chrome", false, false));
+    }
+
+    #[test]
+    fn rule_app_names_match_windows_process_names_case_insensitively() {
+        assert!(name_matches("chrome", "Chrome"));
+        assert!(name_matches("codex", "Codex"));
+        assert!(name_matches("cursor", "Cursor.exe"));
+        assert!(!name_matches("chrome", "Chromium"));
+    }
+
+    #[test]
+    fn vanished_processes_are_not_mistaken_for_unreadable_builds() {
+        assert!(windows_impl::process_alive(std::process::id()));
+        let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+        let mut child = std::process::Command::new(comspec)
+            .args(["/C", "exit", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait();
+        assert!(!windows_impl::process_alive(pid));
     }
 }

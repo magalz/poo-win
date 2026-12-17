@@ -328,8 +328,8 @@ pub fn alive<'a>(procs: &'a [Proc], pid: i32, process: Option<&str>) -> Option<&
         p.pid == pid
             && process.map_or(true, |want| {
                 let w = want.to_lowercase();
-                let (n, t) = (p.name.to_lowercase(), p.tool.to_lowercase());
-                n == w || t == w || (n.len() >= 15 && w.starts_with(&n))
+                let n = p.name.to_lowercase();
+                crate::procs::name_matches(&p.name, want) || crate::procs::name_matches(&p.tool, want) || (n.len() >= 15 && w.starts_with(&n))
             })
     })
 }
@@ -521,12 +521,14 @@ mod tests {
 
     #[test]
     fn artifact_fields_and_limits() {
-        let h = parse_artifact(&json!({"owner": "/w/a", "cost": "none", "pid": 1, "idle_hours": 0, "expires": "2026-12-09", "keep": true}), "folder", 5);
-        assert_eq!(h.owner.as_deref(), Some(Path::new("/w/a")));
+        let owner = std::env::temp_dir().join("w").join("a");
+        let traversal = owner.join("..").join("etc");
+        let h = parse_artifact(&json!({"owner": owner.to_string_lossy(), "cost": "none", "pid": 1, "idle_hours": 0, "expires": "2026-12-09", "keep": true}), "folder", 5);
+        assert_eq!(h.owner.as_deref(), Some(owner.as_path()));
         assert_eq!((h.cost, h.pid, h.idle_hours), (None, None, None), "no junk, no launchd, no zero window");
         assert!(h.keep && h.delete_with_owner && h.expires.is_some());
         assert_eq!(parse_artifact(&json!({"owner": "relative/x"}), "folder", 0).owner, None);
-        assert_eq!(parse_artifact(&json!({"owner": "/w/../etc"}), "folder", 0).owner, None);
+        assert_eq!(parse_artifact(&json!({"owner": traversal.to_string_lossy()}), "folder", 0).owner, None);
     }
 
     #[test]

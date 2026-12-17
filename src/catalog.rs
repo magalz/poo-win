@@ -41,6 +41,45 @@ pub const PROVIDERS: &[(&str, &str)] = &[
     ("hints", "Build output agents declared: the hint registry and outputs in checkout hints (poo.json)"),
 ];
 
+/// The id poo uses for the running platform in mod `os` lists.
+pub fn current_os() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// Whether `value` is one of the accepted platform ids.
+pub fn is_platform(value: &str) -> bool {
+    matches!(value, "macos" | "linux" | "windows")
+}
+
+/// The first value in an `os` list that is not an accepted platform id, if any.
+pub fn invalid_platform(os: Option<&[String]>) -> Option<&str> {
+    os?.iter().map(String::as_str).find(|value| !is_platform(value))
+}
+
+/// Whether an `os` list allows `platform`. Absent or empty means every platform.
+pub fn os_matches(os: Option<&[String]>, platform: &str) -> bool {
+    match os {
+        None => true,
+        Some(values) => values.is_empty() || values.iter().any(|value| value == platform),
+    }
+}
+
+/// The `os` list applying to a rule: its own when set, otherwise its mod's.
+pub fn effective_os<'a>(rule_os: Option<&'a [String]>, mod_os: Option<&'a [String]>) -> &'a [String] {
+    rule_os.or(mod_os).unwrap_or(&[])
+}
+
+/// Whether a rule runs on `platform`, letting the rule's `os` override its mod's.
+pub fn rule_matches_platform(rule_os: Option<&[String]>, mod_os: Option<&[String]>, platform: &str) -> bool {
+    os_matches(Some(effective_os(rule_os, mod_os)), platform)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ModInfo {
     pub id: String,
@@ -403,6 +442,7 @@ impl Catalog {
 struct LoadedMod {
     info: ModInfo,
     dir: Option<PathBuf>,
+    os: Option<Vec<String>>,
     files: Vec<(String, ModFile)>,
 }
 
@@ -449,6 +489,7 @@ fn load_core(errors: &mut Vec<String>) -> LoadedMod {
             files.push((name, parsed));
         }
     }
+    let os = manifest.os.clone();
     LoadedMod {
         info: ModInfo {
             id: "core".into(),
@@ -464,6 +505,7 @@ fn load_core(errors: &mut Vec<String>) -> LoadedMod {
             guards: 0,
         },
         dir: None,
+        os,
         files,
     }
 }
@@ -516,6 +558,7 @@ fn load_user_mods(errors: &mut Vec<String>) -> Vec<LoadedMod> {
             .id
             .clone()
             .unwrap_or_else(|| fname.trim_end_matches(".toml").to_string());
+        let os = manifest.os.clone();
         mods.push(LoadedMod {
             info: ModInfo {
                 id,
@@ -531,6 +574,7 @@ fn load_user_mods(errors: &mut Vec<String>) -> Vec<LoadedMod> {
                 guards: 0,
             },
             dir: mod_dir.or_else(|| p.parent().map(|x| x.to_path_buf())),
+            os,
             files,
         });
     }
@@ -546,7 +590,7 @@ macro_rules! merge_opt {
 
 pub fn merge_rule(base: &mut RuleSpec, o: &RuleSpec) {
     merge_opt!(
-        base, o, name, bucket, group, kind, description, recommend, tags, stacks, enabled, names, parent_any,
+        base, o, name, bucket, group, kind, description, recommend, tags, stacks, os, enabled, names, parent_any,
         parent_all, parent_none, children_any, children_all, children_none, path_contains,
         path_excludes, contains, ignored, paths, each, files, extensions, exclude, min_age_days, min_bytes, system, contents, running_apps,
         provider, params, cost, tier, rebuild, warm_days, idle_days, action, command, report_only,
@@ -600,12 +644,26 @@ pub fn load(cfg: &Config) -> Catalog {
     let mut stacks: Vec<Stack> = vec![];
     let mut launchers: Vec<Launcher> = vec![];
     let mut mods = vec![];
+    let platform = current_os();
 
     for m in &mut all {
         let enabled = !cfg.disabled_mods.contains(&m.info.id);
         m.info.enabled = enabled;
-        for (_, f) in &m.files {
-            m.info.rules += f.rule.len();
+        if let Some(bad) = invalid_platform(m.os.as_deref()) {
+            errors.push(format!("{}/mod.toml: mod `{}`: unknown os `{}` (expected macos, linux or windows)", m.info.id, m.info.id, bad));
+        }
+        for (fname, f) in &m.files {
+            let label = format!("{}/{}", m.info.id, fname);
+            if fname != "mod.toml" {
+                if let Some(bad) = invalid_platform(f.os.as_deref()) {
+                    errors.push(format!("{}: mod `{}`: unknown os `{}` (expected macos, linux or windows)", label, m.info.id, bad));
+                }
+            }
+            for r in &f.rule {
+                if let Some(bad) = invalid_platform(r.os.as_deref()) {
+                    errors.push(format!("{}: rule `{}`: unknown os `{}` (expected macos, linux or windows)", label, r.id, bad));
+                }
+            }
             m.info.buckets += f.bucket.len();
             m.info.guards += f.guard.len();
         }
@@ -633,9 +691,13 @@ pub fn load(cfg: &Config) -> Catalog {
                     errors.push(format!("{}: rule without id", label));
                     continue;
                 }
+                let mut r = r.clone();
+                if r.os.is_none() {
+                    r.os = f.os.clone().or_else(|| m.os.clone());
+                }
                 match rules.map.get_mut(&r.id) {
                     Some((base, src, _)) => {
-                        merge_rule(base, r);
+                        merge_rule(base, &r);
                         if !src.contains(&m.info.id) {
                             src.push('+');
                             src.push_str(&m.info.id);
@@ -643,7 +705,7 @@ pub fn load(cfg: &Config) -> Catalog {
                     }
                     None => {
                         rules.order.push(r.id.clone());
-                        rules.map.insert(r.id.clone(), (r.clone(), m.info.id.clone(), m.dir.clone()));
+                        rules.map.insert(r.id.clone(), (r, m.info.id.clone(), m.dir.clone()));
                     }
                 }
             }
@@ -739,6 +801,9 @@ pub fn load(cfg: &Config) -> Catalog {
         }
     }
     for (id, r) in &cfg.rule_overrides {
+        if let Some(bad) = invalid_platform(r.os.as_deref()) {
+            errors.push(format!("config: rule_overrides.{}: unknown os `{}` (expected macos, linux or windows)", id, bad));
+        }
         if let Some((base, src, _)) = rules.map.get_mut(id) {
             merge_rule(base, r);
             if !src.ends_with("+config") {
@@ -807,6 +872,9 @@ pub fn load(cfg: &Config) -> Catalog {
     let mut compiled = vec![];
     for id in &rules.order {
         let (spec, src, dir) = &rules.map[id];
+        if !os_matches(spec.os.as_deref(), platform) {
+            continue;
+        }
         match compile_rule(spec, src, dir.clone(), &bucket_list) {
             Ok(mut r) => {
                 if r.tags.iter().any(|t| t == "needs-permission") {
@@ -827,6 +895,21 @@ pub fn load(cfg: &Config) -> Catalog {
     // The first matching artifact rule wins: catch-all rules (tag "fallback") go last so a
     // specific rule always explains a folder first.
     compiled.sort_by_key(|r| r.tags.iter().any(|t| t == "fallback"));
+    for info in &mut mods {
+        info.rules = 0;
+    }
+    for r in &compiled {
+        let mut counted: Vec<&str> = vec![];
+        for mod_id in r.source.split('+') {
+            if counted.contains(&mod_id) {
+                continue;
+            }
+            counted.push(mod_id);
+            if let Some(info) = mods.iter_mut().find(|m| m.id == mod_id) {
+                info.rules += 1;
+            }
+        }
+    }
 
     Catalog {
         mods,

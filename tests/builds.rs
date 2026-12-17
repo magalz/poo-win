@@ -42,16 +42,21 @@ fn builds_keep_only_what_they_use() {
     let cargo = proc_("cargo", "/r", &["cargo", "build"]);
     let npm = proc_("node", "/r", &["node", "/usr/local/lib/node_modules/npm/bin/npm-cli.js", "install"]);
     let pod = proc_("ruby", "/r/ios", &["ruby", "/usr/local/bin/pod", "install"]);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (&xb, &pod);
     let make = proc_("make", "/r/native", &["make", "all"]);
     let swift_kit = proc_("swift-build", "/r/apple/Kit", &["swift-build"]);
     let sf = proc_("swift-frontend", "/r/apple", &["swift-frontend", "-c", "a.swift", "-o", "/dd/a.o"]);
 
     // A pinned build keeps only the DerivedData it names; an unpinned one keeps them all.
-    assert!(touches(&cat, &xb_dd, "/r/.dd", "xcode.custom-derived-data"));
-    assert!(!touches(&cat, &xb_dd, "/r/.dd-other", "xcode.custom-derived-data"));
-    assert!(touches(&cat, &xb, "/r/.dd-other", "xcode.custom-derived-data"));
-    // ...and nothing about where the project's own SYMROOT goes.
-    assert!(touches(&cat, &xb_dd, "/r/apple/build", "xcode.legacy-build"));
+    #[cfg(target_os = "macos")]
+    {
+        assert!(touches(&cat, &xb_dd, "/r/.dd", "xcode.custom-derived-data"));
+        assert!(!touches(&cat, &xb_dd, "/r/.dd-other", "xcode.custom-derived-data"));
+        assert!(touches(&cat, &xb, "/r/.dd-other", "xcode.custom-derived-data"));
+        // ...and nothing about where the project's own SYMROOT goes.
+        assert!(touches(&cat, &xb_dd, "/r/apple/build", "xcode.legacy-build"));
+    }
     // Compilers name every output: a Swift compile into DerivedData leaves .build alone.
     assert!(!touches(&cat, &sf, "/r/apple/Kit/.build", "swift.build"));
     // SwiftPM packages are apart; Cargo keeps the workspace target.
@@ -68,6 +73,7 @@ fn builds_keep_only_what_they_use() {
     // Dependencies stay in use for every build: Xcode run-script phases read node_modules.
     assert!(touches(&cat, &xb_dd, "/r/node_modules", "node.modules"));
     assert!(touches(&cat, &sf, "/r/node_modules", "node.modules"));
+    #[cfg(target_os = "macos")]
     assert!(touches(&cat, &pod, "/r/ios/Pods", "cocoapods.pods"));
     assert!(touches(&cat, &cargo, "/r/.venv", "python.venv"));
     // Orchestrators keep everything, wherever in the checkout they run.

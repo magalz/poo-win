@@ -15,6 +15,81 @@ use std::path::{Path, PathBuf};
 
 const MARK: &str = " hook agent-done";
 
+/// The longest hook command accepted on Windows (the cmd.exe command-line limit).
+#[cfg(windows)]
+const MAX_HOOK_COMMAND_LEN: usize = 8191;
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for c in text.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn utf16le_encode(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn utf16le_decode(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// The PowerShell script carried by a `-EncodedCommand` hook command, if any.
+pub fn encoded_command_script(command: &str) -> Option<String> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let index = tokens.iter().position(|t| t.eq_ignore_ascii_case("-EncodedCommand"))?;
+    let encoded = tokens.get(index + 1)?.trim_matches(|c| c == '"' || c == '\'');
+    let bytes = base64_decode(encoded)?;
+    Some(utf16le_decode(&bytes))
+}
+
+fn command_is_ours(command: &str) -> bool {
+    if command.contains(MARK) {
+        return true;
+    }
+    encoded_command_script(command).is_some_and(|script| script.contains(MARK))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HookTarget {
     pub id: &'static str,
@@ -26,23 +101,23 @@ pub struct HookTarget {
 }
 
 fn claude_settings() -> PathBuf {
-    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude")).join("settings.json")
+    crate::agent::paths().claude.join("settings.json")
 }
 
 fn codex_dir() -> PathBuf {
-    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
+    crate::agent::paths().codex
 }
 
 /// Antigravity's personal hooks file, read by both the App and the CLI (agy).
 fn antigravity_hooks() -> PathBuf {
-    home().join(".gemini/config/hooks.json")
+    crate::agent::paths().antigravity_config.join("hooks.json")
 }
 
 /// The named hook poo owns in Antigravity's hooks.json.
 const AG_NAME: &str = "poo";
 
 fn is_ours(h: &Value) -> bool {
-    h.get("command").and_then(|c| c.as_str()).is_some_and(|c| c.contains(MARK))
+    h.get("command").and_then(|c| c.as_str()).is_some_and(command_is_ours)
 }
 
 /// Antigravity's hooks.json maps hook names to events, and a `Stop` event holds its handlers
@@ -113,6 +188,9 @@ fn read_json(p: &Path) -> Result<Value> {
 }
 
 fn write_atomic(p: &Path, text: &str) -> Result<()> {
+    if crate::util::hard_linked(p) {
+        anyhow::bail!("{} is hard-linked; not touching it", p.display());
+    }
     let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     std::fs::create_dir_all(real.parent().unwrap())?;
     let tmp = real.with_file_name(format!(".poo-hooks-{}.tmp", std::process::id()));
@@ -128,7 +206,7 @@ fn has_ours(v: &Value, event: &str) -> bool {
     v.get("hooks").and_then(|h| h.get(event)).and_then(|e| e.as_array()).map_or(false, |entries| {
         entries.iter().any(|e| {
             e.get("hooks").and_then(|h| h.as_array()).map_or(false, |hs| {
-                hs.iter().any(|h| h.get("command").and_then(|c| c.as_str()).map_or(false, |c| c.contains(MARK)))
+                hs.iter().any(|h| h.get("command").and_then(|c| c.as_str()).map_or(false, command_is_ours))
             })
         })
     })
@@ -138,7 +216,7 @@ fn remove_ours(v: &mut Value, event: &str) {
     if let Some(entries) = v.get_mut("hooks").and_then(|h| h.get_mut(event)).and_then(|e| e.as_array_mut()) {
         for e in entries.iter_mut() {
             if let Some(hs) = e.get_mut("hooks").and_then(|h| h.as_array_mut()) {
-                hs.retain(|h| !h.get("command").and_then(|c| c.as_str()).map_or(false, |c| c.contains(MARK)));
+                hs.retain(|h| !h.get("command").and_then(|c| c.as_str()).map_or(false, command_is_ours));
             }
         }
         entries.retain(|e| e.get("hooks").and_then(|h| h.as_array()).map_or(true, |hs| !hs.is_empty()));
@@ -163,13 +241,62 @@ fn add_ours(v: &mut Value, event: &str, command: String) {
     }
 }
 
-fn command(agent: &str) -> String {
-    let bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "poo".into());
-    format!("\"{}\"{} --agent {}", bin, MARK, agent)
+/// Formats the hook command. On Windows the executable runs through Windows PowerShell's
+/// `-EncodedCommand` (UTF-16LE base64) so the command line has no shell-significant
+/// characters and works in cmd, PowerShell and Git Bash; POSIX shells get the executable
+/// quoted directly.
+pub fn try_command_for(exe: &str, agent: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let ps = crate::util::powershell_exe();
+        let ps_text = ps.to_string_lossy().replace('\\', "/");
+        let program = if ps.is_file()
+            && ps_text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-' | '_'))
+        {
+            ps_text
+        } else {
+            "powershell.exe".to_string()
+        };
+        let quoted = exe.replace('\'', "''");
+        let script = format!("& '{}'{} --agent {}", quoted, MARK, agent);
+        let encoded = base64_encode(&utf16le_encode(&script));
+        let line = format!("{} -NoProfile -EncodedCommand {}", program, encoded);
+        if line.len() > MAX_HOOK_COMMAND_LEN {
+            return Err(format!(
+                "the hook command for `{}` is too long for Windows ({} characters; the limit is {}); shorten the poo executable path",
+                exe,
+                line.len(),
+                MAX_HOOK_COMMAND_LEN
+            ));
+        }
+        Ok(line)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!("\"{}\"{} --agent {}", exe, MARK, agent))
+    }
+}
+
+/// Like [`try_command_for`], for callers that already know the path fits.
+pub fn command_for(exe: &str, agent: &str) -> String {
+    try_command_for(exe, agent).unwrap_or_else(|_| {
+        #[cfg(windows)]
+        {
+            let quoted = exe.replace('\'', "''");
+            let script = format!("& '{}'{} --agent {}", quoted, MARK, agent);
+            format!("powershell.exe -NoProfile -EncodedCommand {}", base64_encode(&utf16le_encode(&script)))
+        }
+        #[cfg(not(windows))]
+        {
+            format!("\"{}\"{} --agent {}", exe, MARK, agent)
+        }
+    })
+}
+
+fn command(agent: &str) -> Result<String> {
+    try_command_for(&crate::util::current_exe_path(), agent).map_err(|e| anyhow!("{}", e))
 }
 
 pub fn status() -> Vec<HookTarget> {
@@ -195,7 +322,9 @@ pub fn status() -> Vec<HookTarget> {
         HookTarget {
             id: "antigravity",
             name: "Antigravity",
-            detected: ["config", "antigravity", "antigravity-cli"].iter().any(|d| home().join(".gemini").join(d).is_dir()) || which("agy").is_some(),
+            detected: ["config", "antigravity", "antigravity-cli"].iter().any(|d| home().join(".gemini").join(d).is_dir())
+                || crate::agent::paths().antigravity_also.iter().any(|p| p.exists())
+                || which("agy").is_some(),
             installed: read_json(&antigravity_hooks()).is_ok_and(|v| ag_has_ours(&v, "Stop")),
             event: "Stop",
             file: tilde(&antigravity_hooks()),
@@ -211,14 +340,14 @@ pub fn install(id: &str) -> Result<String> {
         "claude" => {
             let p = claude_settings();
             let mut v = read_json(&p)?;
-            add_ours(&mut v, "SessionEnd", command("claude"));
+            add_ours(&mut v, "SessionEnd", command("claude")?);
             write_atomic(&p, &(serde_json::to_string_pretty(&v)? + "\n"))?;
             Ok(format!("Claude Code: SessionEnd hook in {}", tilde(&p)))
         }
         "codex" => {
             let p = codex_dir().join("hooks.json");
             let mut v = read_json(&p)?;
-            add_ours(&mut v, "Stop", command("codex"));
+            add_ours(&mut v, "Stop", command("codex")?);
             write_atomic(&p, &(serde_json::to_string_pretty(&v)? + "\n"))?;
             // Codex runs hooks only with the feature on.
             let cfgp = codex_dir().join("config.toml");
@@ -237,7 +366,7 @@ pub fn install(id: &str) -> Result<String> {
         "antigravity" => {
             let p = antigravity_hooks();
             let mut v = read_json(&p)?;
-            ag_add_ours(&mut v, "Stop", command("antigravity"))?;
+            ag_add_ours(&mut v, "Stop", command("antigravity")?)?;
             write_atomic(&p, &(serde_json::to_string_pretty(&v)? + "\n"))?;
             Ok(format!("Antigravity: Stop hook in {} (App and CLI)", tilde(&p)))
         }
@@ -307,12 +436,13 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
             return Ok(());
         }
         let exe = std::env::current_exe()?;
-        std::process::Command::new(exe)
-            .args(["hook", "agent-done", "--agent", agent, "--cwd", &dir, "--detached"])
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["hook", "agent-done", "--agent", agent, "--cwd", &dir, "--detached"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
+            .stderr(std::process::Stdio::null());
+        crate::platform::configure_detached(&mut cmd);
+        cmd.spawn()?;
         return Ok(());
     }
     let ctx = Ctx::load()?;
@@ -388,11 +518,17 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         &ctx.cat,
         &ScanOptions { roots: Some(vec![wt.clone()]), no_providers: true, roots_only: true, full: false, background: false, on_progress: None },
     );
-    let prefix = format!("{}/", wt.to_string_lossy());
+    let wt_s = wt.to_string_lossy().to_string();
+    let prefix_slash = format!("{}/", wt_s);
+    let prefix_back = format!("{}\\", wt_s);
     let items: Vec<_> = report
         .items
         .iter()
-        .filter(|i| i.path.starts_with(&prefix) || (i.path == wt.to_string_lossy() && i.action.kind == ActionKind::WorktreeRemove))
+        .filter(|i| {
+            i.path.starts_with(&prefix_slash)
+                || i.path.starts_with(&prefix_back)
+                || (i.path == wt_s && i.action.kind == ActionKind::WorktreeRemove)
+        })
         .filter(|i| {
             if i.action.kind == ActionKind::WorktreeRemove {
                 ctx.cfg.hooks.remove_landed_worktrees && landed && !i.risks.iter().any(|r| r.tag == "dirty")
@@ -454,5 +590,105 @@ mod tests {
         assert_eq!(v["poo"]["Stop"], "not a list");
         let mut arr = json!([1, 2]);
         assert!(ag_add_ours(&mut arr, "Stop", "x hook agent-done".into()).is_err());
+    }
+
+    #[test]
+    fn hook_command_quotes_executables_with_spaces() {
+        let _unix = command_for("/Users/me/My Apps/poo", "claude");
+        let win = command_for(r"C:\Program Files\poo\poo.exe", "antigravity");
+        let codex = command_for(r"C:\poo\poo.exe", "codex");
+        #[cfg(not(windows))]
+        {
+            assert!(win.contains(MARK));
+            assert!(win.contains("--agent antigravity"));
+            assert!(codex.contains("--agent codex"));
+            let unix = command_for("/Users/me/My Apps/poo", "claude");
+            assert_eq!(unix, "\"/Users/me/My Apps/poo\" hook agent-done --agent claude");
+            assert_eq!(win, r#""C:\Program Files\poo\poo.exe" hook agent-done --agent antigravity"#);
+            assert!(codex.contains(&format!("\"{}\"{} --agent codex", r"C:\poo\poo.exe", MARK)));
+        }
+        #[cfg(windows)]
+        {
+            assert!(win.contains("-NoProfile -EncodedCommand "), "{win}");
+            assert!(!win.contains(MARK), "the marker is inside the encoded script: {win}");
+            let script = encoded_command_script(&win).expect("decoded script");
+            assert_eq!(script, "& 'C:\\Program Files\\poo\\poo.exe' hook agent-done --agent antigravity");
+            assert!(encoded_command_script(&codex).unwrap().contains("--agent codex"));
+            let special = "C:\\dir $(echo PWNED) `tick` %USERNAME% O'Brien \"q\"\nnext\\poo.exe";
+            let quoted = command_for(special, "claude");
+            assert!(!quoted.contains("PWNED"), "{quoted}");
+            assert!(!quoted.contains("%USERNAME%"), "{quoted}");
+            assert!(!quoted.contains('`'), "{quoted}");
+            assert!(!quoted.contains('\''), "{quoted}");
+            let script = encoded_command_script(&quoted).expect("decoded special script");
+            assert_eq!(
+                script,
+                format!("& '{}' hook agent-done --agent claude", special.replace('\'', "''"))
+            );
+            let long = format!("C:\\{}", "a".repeat(4000));
+            let err = try_command_for(&long, "claude").unwrap_err();
+            assert!(err.contains("too long"), "{err}");
+            assert!(!command_is_ours(&format!(
+                "powershell.exe -NoProfile -EncodedCommand {}",
+                base64_encode(&utf16le_encode("echo hi"))
+            )));
+        }
+    }
+
+    #[test]
+    fn hook_detection_recognizes_legacy_and_encoded_commands() {
+        let encoded = command_for(r"C:\Program Files\poo\poo.exe", "claude");
+        let legacy = "\"/opt/poo\" hook agent-done --agent claude";
+        let mut v = json!({"hooks": {"SessionEnd": [{"hooks": [
+            {"type": "command", "command": legacy},
+            {"type": "command", "command": encoded},
+            {"type": "command", "command": "echo keep"}
+        ]}]}});
+        assert!(has_ours(&v, "SessionEnd"));
+        remove_ours(&mut v, "SessionEnd");
+        let kept: Vec<&str> = v["hooks"]["SessionEnd"][0]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept, vec!["echo keep"]);
+
+        let mut v = json!({});
+        add_ours(&mut v, "Stop", legacy.into());
+        add_ours(&mut v, "Stop", encoded.clone());
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 1, "reinstall replaces both formats");
+
+        let mut ag = json!({});
+        ag_add_ours(&mut ag, "Stop", legacy.into()).unwrap();
+        ag_add_ours(&mut ag, "Stop", encoded.clone()).unwrap();
+        assert!(ag_has_ours(&ag, "Stop"));
+        assert_eq!(ag["poo"]["Stop"].as_array().unwrap().len(), 1);
+        let mut mixed = json!({"poo": {
+            "Stop": [
+                {"type": "command", "command": legacy},
+                {"type": "command", "command": encoded}
+            ],
+            "PostToolUse": [{"type": "command", "command": "echo keep"}]
+        }});
+        ag_remove_ours(&mut mixed, "Stop");
+        assert!(mixed["poo"].get("Stop").is_none());
+        assert_eq!(mixed["poo"]["PostToolUse"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hook_write_refuses_hard_linked_files() {
+        let dir = std::env::temp_dir().join(format!("poo-hooks-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("settings.json");
+        let link = dir.join("linked.json");
+        std::fs::write(&original, "old").unwrap();
+        std::fs::hard_link(&original, &link).unwrap();
+        let err = write_atomic(&link, "new").unwrap_err();
+        assert!(err.to_string().contains("hard-linked"), "{err}");
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

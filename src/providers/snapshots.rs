@@ -6,7 +6,9 @@ use super::Raw;
 use crate::catalog::Rule;
 use crate::fsutil::Sized;
 use crate::model::{ActionKind, Cost, Tier};
-use crate::util::{home, now, run_capture};
+use crate::util::{home, now};
+#[cfg(target_os = "macos")]
+use crate::util::run_capture;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -60,8 +62,23 @@ pub fn parse_snapshot_date(s: &str) -> Option<i64> {
     tm.tm_min = mi;
     tm.tm_sec = se;
     tm.tm_isdst = -1;
-    let t = unsafe { libc::mktime(&mut tm) };
+    let t = local_mktime(&mut tm);
     (t != -1).then_some(t as i64)
+}
+
+/// A broken-down local time, as seconds since the Unix epoch.
+#[cfg(unix)]
+fn local_mktime(tm: &mut libc::tm) -> i64 {
+    unsafe { libc::mktime(tm) as i64 }
+}
+
+#[cfg(windows)]
+fn local_mktime(tm: &mut libc::tm) -> i64 {
+    extern "C" {
+        #[link_name = "_mktime64"]
+        fn mktime64(tm: *mut libc::tm) -> i64;
+    }
+    unsafe { mktime64(tm) }
 }
 
 /// The date part tmutil wants for `deletelocalsnapshots`.
@@ -136,6 +153,7 @@ fn important_available(_: &std::path::Path) -> Option<u64> {
 }
 
 /// Lists snapshots of the data volume (and the system volume, for other apps' snapshots).
+#[cfg(target_os = "macos")]
 fn list_apfs() -> Vec<Snapshot> {
     let mut all: Vec<Snapshot> = vec![];
     for vol in ["/System/Volumes/Data", "/"] {
@@ -149,6 +167,11 @@ fn list_apfs() -> Vec<Snapshot> {
     all
 }
 
+#[cfg(not(target_os = "macos"))]
+fn list_apfs() -> Vec<Snapshot> {
+    vec![]
+}
+
 /// Items for the `snapshots` provider. Sizes of single snapshots are not knowable cheaply,
 /// so they carry `size_unknown`; the space they hold is part of the purgeable item.
 pub fn snapshots(rule: &Rule) -> Vec<Raw> {
@@ -156,7 +179,10 @@ pub fn snapshots(rule: &Rule) -> Vec<Raw> {
         return vec![];
     }
     let min_age = rule.param_u64("min_age_hours").unwrap_or(24).max(24) as i64 * 3600;
+    #[cfg(target_os = "macos")]
     let tm: Vec<String> = run_capture(&["tmutil", "listlocalsnapshots", "/"], 15).map(|o| parse_tmutil(&o)).unwrap_or_default();
+    #[cfg(not(target_os = "macos"))]
+    let tm: Vec<String> = vec![];
     let apfs = list_apfs();
     let purgeable = if time_machine_only(rule) { None } else { purgeable_bytes() };
     build_items(rule, &tm, &apfs, purgeable, now(), min_age)

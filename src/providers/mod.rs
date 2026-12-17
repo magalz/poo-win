@@ -332,6 +332,7 @@ fn versions_in(rule: &Rule, dir: &Path) -> Vec<Raw> {
 // ---------------------------------------------------------------------------
 
 /// Bundle ids of installed apps, including helpers and extensions inside them.
+#[cfg(not(windows))]
 pub fn installed_bundle_ids() -> HashSet<String> {
     let mut ids = HashSet::new();
     let roots = [
@@ -403,12 +404,14 @@ pub fn installed_bundle_ids() -> HashSet<String> {
     ids
 }
 
+#[cfg(not(windows))]
 fn looks_like_bundle_id(name: &str) -> bool {
     let n = name.to_lowercase();
     let prefixes = ["com.", "org.", "net.", "io.", "app.", "dev.", "co.", "me.", "ai.", "so.", "us.", "tv.", "de.", "fr.", "jp.", "cn."];
     n.matches('.').count() >= 2 && prefixes.iter().any(|p| n.starts_with(p)) && !n.starts_with("com.apple.")
 }
 
+#[cfg(not(windows))]
 pub fn app_leftovers(rule: &Rule, installed: &HashSet<String>) -> Vec<Raw> {
     let mut out = vec![];
     let running: Vec<String> = crate::procs::list().into_iter().map(|p| p.name.to_lowercase()).collect();
@@ -458,6 +461,368 @@ pub fn app_leftovers(rule: &Rule, installed: &HashSet<String>) -> Vec<Raw> {
     }
     out
 }
+
+#[cfg(windows)]
+mod windows_leftovers {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+        KEY_WOW64_64KEY, HKEY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    const TOKEN_STOPWORDS: &[&str] = &[
+        "the", "and", "of", "for", "inc", "incorporated", "llc", "ltd", "limited", "corp", "corporation", "gmbh", "co",
+        "company", "software", "technologies", "technology", "solutions", "group", "international", "srl", "bv", "sa", "ag",
+        "plc",
+    ];
+
+    const NON_APP_FOLDERS: &[&str] = &[
+        "windows", "microsoft", "google", "mozilla", "apple", "adobe", "jetbrains", "packages", "programs", "program files",
+        "program files (x86)", "programdata", "common files", "application data", "local settings", "start menu", "recent",
+        "sendto", "templates", "temp", "tmp", "docker", "windowsapps", "modifiablewindowsapps", "crashdumps", "d3dscache",
+        "dbg", "elevateddiagnostics", "fontcache", "grouppolicy", "iconcache", "inetcache", "connecteddevicesplatform",
+        "peerdistrepub", "publishers", "virtualstore", "temporary internet files", "history", "assembly", "net", "comms",
+        "poo", "poo-cli", "packageddownloads", "placeholdertilelogfolder", "usoshared", "cache", "caches", "cookies", "user data",
+        "system32", "syswow64", "winsxs", "serviceprofiles", "users",
+    ];
+
+    const NON_APP_PROGRAM_DIRS: &[&str] = &[
+        "common files", "windowsapps", "modifiablewindowsapps", "temp", "tmp", "reference assemblies", "windows powershell",
+        "windows defender", "windows defender advanced threat protection", "windows kits", "internet explorer",
+        "uninstall information", "windows nt", "windows mail", "windows media player", "windows sidebar", "windows repair",
+        "msbuild", "dotnet",
+    ];
+
+    const UNINSTALL_KEYS: &[&str] = &[
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ];
+
+    fn normalized_words(s: &str) -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect()
+    }
+
+    fn normalize(s: &str) -> String {
+        normalized_words(s).join(" ")
+    }
+
+    fn is_generic_install_dir(name: &str) -> bool {
+        matches!(
+            normalize(name).as_str(),
+            "" | "application" | "applications" | "app" | "apps" | "bin" | "program" | "programs" | "current" | "version"
+                | "x64" | "x86" | "win64" | "win32"
+        )
+    }
+
+    fn install_dir_name(install_dir: &str) -> String {
+        let trimmed = install_dir.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+        let path = Path::new(trimmed);
+        let base = path.file_name().and_then(OsStr::to_str).filter(|n| !is_generic_install_dir(n));
+        let name = base
+            .or_else(|| path.parent().and_then(|p| p.file_name()).and_then(OsStr::to_str).filter(|n| !is_generic_install_dir(n)));
+        name.unwrap_or_default().to_string()
+    }
+
+    fn add_token_text(text: &str, out: &mut Vec<String>) {
+        let words: Vec<String> = normalized_words(text)
+            .into_iter()
+            .filter(|w| !TOKEN_STOPWORDS.contains(&w.as_str()))
+            .collect();
+        if words.is_empty() {
+            return;
+        }
+        let full = words.join(" ");
+        out.push(full);
+        if words.len() > 1 {
+            out.push(words.concat());
+        }
+        for w in &words {
+            if w.chars().count() >= 3 {
+                out.push(w.clone());
+            }
+        }
+        if words.len() > 2 {
+            out.push(words[1..].join(" "));
+            out.push(words[1..].concat());
+        }
+    }
+
+    /// Normalized tokens describing an installed app: words, phrases and compact forms of
+    /// its display name, publisher and install folder name.
+    pub fn tokens_from_app_info(name: &str, publisher: &str, install_dir: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let install_name = install_dir_name(install_dir);
+        for text in [name, publisher, install_name.as_str()] {
+            add_token_text(text, &mut tokens);
+        }
+        tokens.sort();
+        tokens.dedup();
+        tokens
+    }
+
+    fn matches_normalized(folder: &str, token: &str) -> bool {
+        let t = normalize(token);
+        if t.is_empty() || folder.is_empty() {
+            return false;
+        }
+        if folder == t || folder.starts_with(&format!("{t} ")) {
+            return true;
+        }
+        if !t.contains(' ') && folder.split(' ').any(|w| w == t) {
+            return true;
+        }
+        let fc: String = folder.chars().filter(|c| *c != ' ').collect();
+        let tc: String = t.chars().filter(|c| *c != ' ').collect();
+        tc.chars().count() >= 3 && (fc == tc || fc.starts_with(&tc))
+    }
+
+    /// Whether a leftover folder name is claimed by any installed-app token: equal at a word
+    /// boundary, a word of the folder, or a compact prefix (case-insensitive).
+    pub fn leftover_matches_installed<I, S>(folder: &str, tokens: I) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let folder = normalize(folder);
+        !folder.is_empty() && tokens.into_iter().any(|t| matches_normalized(&folder, t.as_ref()))
+    }
+
+    fn looks_like_bundle_id(name: &str) -> bool {
+        let n = normalize(name);
+        if n.chars().count() < 2 || name.starts_with('.') || name.starts_with('$') || name.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        const GENERIC_PREFIXES: &[&str] = &["windows", "microsoft", "packages", "programs", "temp", "tmp", "docker", "google", "mozilla"];
+        !NON_APP_FOLDERS.contains(&n.as_str()) && !GENERIC_PREFIXES.iter().any(|p| n.starts_with(p))
+    }
+
+    fn looks_like_program_folder(name: &str) -> bool {
+        let n = normalize(name);
+        !n.is_empty() && !name.starts_with('.') && !name.starts_with('$') && !NON_APP_PROGRAM_DIRS.contains(&n.as_str())
+    }
+
+    fn is_reparse(md: &std::fs::Metadata) -> bool {
+        md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || md.file_type().is_symlink()
+    }
+
+    fn compile_excludes(rule: &Rule) -> Vec<globset::GlobMatcher> {
+        rule.exclude
+            .raw
+            .iter()
+            .filter_map(|p| {
+                globset::GlobBuilder::new(&p.to_lowercase()).case_insensitive(true).build().ok().map(|g| g.compile_matcher())
+            })
+            .collect()
+    }
+
+    fn excludes_name(rule: &Rule, matchers: &[globset::GlobMatcher], name: &str) -> bool {
+        if rule.exclude.matches(name) {
+            return true;
+        }
+        let lower = name.to_lowercase();
+        matchers.iter().any(|m| m.is_match(&lower))
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn reg_raw(key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
+        let name_w = to_wide(name);
+        let mut ty = 0u32;
+        let mut size = 0u32;
+        if RegQueryValueExW(key, name_w.as_ptr(), std::ptr::null(), &mut ty, std::ptr::null_mut(), &mut size) != ERROR_SUCCESS
+            || size == 0
+        {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize + 2];
+        let mut got = data.len() as u32;
+        if RegQueryValueExW(key, name_w.as_ptr(), std::ptr::null(), &mut ty, data.as_mut_ptr(), &mut got) != ERROR_SUCCESS {
+            return None;
+        }
+        data.truncate(got as usize);
+        Some((ty, data))
+    }
+
+    fn utf16_string(data: &[u8]) -> String {
+        let mut units: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    unsafe fn reg_string(key: HKEY, name: &str) -> Option<String> {
+        let (ty, data) = reg_raw(key, name)?;
+        if ty != REG_SZ && ty != REG_EXPAND_SZ {
+            return None;
+        }
+        let s = utf16_string(&data).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    unsafe fn reg_truthy(key: HKEY, name: &str) -> bool {
+        let Some((ty, data)) = reg_raw(key, name) else { return false };
+        match ty {
+            REG_DWORD => data.get(..4).is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) != 0),
+            REG_SZ | REG_EXPAND_SZ => {
+                let s = utf16_string(&data);
+                let s = s.trim();
+                !s.is_empty() && s != "0"
+            }
+            _ => false,
+        }
+    }
+
+    unsafe fn read_app_entry(key: HKEY) -> Option<(String, String, String)> {
+        let display = reg_string(key, "DisplayName")?;
+        if reg_truthy(key, "SystemComponent") || reg_string(key, "ParentKeyName").is_some() {
+            return None;
+        }
+        let _version = reg_string(key, "DisplayVersion");
+        Some((
+            display,
+            reg_string(key, "Publisher").unwrap_or_default(),
+            reg_string(key, "InstallLocation").unwrap_or_default(),
+        ))
+    }
+
+    unsafe fn read_uninstall_key(hive: HKEY, path: &str, apps: &mut Vec<(String, String, String)>) {
+        let path_w = to_wide(path);
+        let mut root: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(hive, path_w.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut root) != ERROR_SUCCESS || root.is_null() {
+            return;
+        }
+        let mut index = 0u32;
+        loop {
+            let mut name = vec![0u16; 512];
+            let mut len = name.len() as u32;
+            let rc = RegEnumKeyExW(
+                root,
+                index,
+                name.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            let sub_name = String::from_utf16_lossy(&name[..len as usize]);
+            let sub_w = to_wide(&sub_name);
+            let mut sub: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut sub) == ERROR_SUCCESS && !sub.is_null() {
+                if let Some(app) = read_app_entry(sub) {
+                    apps.push(app);
+                }
+                RegCloseKey(sub);
+            }
+            index += 1;
+        }
+        RegCloseKey(root);
+    }
+
+    fn registry_apps() -> Vec<(String, String, String)> {
+        let mut apps = Vec::new();
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            for key in UNINSTALL_KEYS {
+                unsafe { read_uninstall_key(hive, key, &mut apps) };
+            }
+        }
+        apps
+    }
+
+    fn program_folder_names() -> Vec<String> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                roots.push(PathBuf::from(p));
+            }
+        }
+        if let Some(p) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(p).join("Programs"));
+        }
+        let mut names = Vec::new();
+        for root in roots {
+            let Ok(rd) = std::fs::read_dir(&root) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !looks_like_program_folder(&name) {
+                    continue;
+                }
+                let Ok(md) = std::fs::symlink_metadata(e.path()) else { continue };
+                if md.is_dir() && !is_reparse(&md) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Normalized tokens of installed apps from the uninstall registry and Program Files folders.
+    pub fn installed_bundle_ids() -> HashSet<String> {
+        let mut tokens = HashSet::new();
+        for (name, publisher, install) in registry_apps() {
+            tokens.extend(tokens_from_app_info(&name, &publisher, &install));
+        }
+        for name in program_folder_names() {
+            tokens.extend(tokens_from_app_info(&name, "", ""));
+        }
+        tokens
+    }
+
+    /// Direct child folders of the configured locations that no installed app claims.
+    pub fn app_leftovers(rule: &Rule, installed: &HashSet<String>) -> Vec<Raw> {
+        let mut out = Vec::new();
+        let excludes = compile_excludes(rule);
+        let running: Vec<String> = crate::procs::list()
+            .into_iter()
+            .flat_map(|p| tokens_from_app_info(&p.name, "", ""))
+            .collect();
+        for loc in rule.param_list("locations") {
+            let dir = expand(&loc);
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let raw_name = e.file_name().to_string_lossy().to_string();
+                let name = raw_name.trim_end_matches(".savedState").trim_end_matches(".plist").to_string();
+                if !looks_like_bundle_id(&name) || excludes_name(rule, &excludes, &raw_name) {
+                    continue;
+                }
+                let path = e.path();
+                let Ok(md) = std::fs::symlink_metadata(&path) else { continue };
+                if !md.is_dir() || is_reparse(&md) {
+                    continue;
+                }
+                if leftover_matches_installed(&name, installed) || leftover_matches_installed(&name, &running) {
+                    continue;
+                }
+                let parent = dir.file_name().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+                let mut raw = Raw {
+                    path,
+                    name: format!("{} ({})", name, parent),
+                    rule: rule.id.clone(),
+                    ..Default::default()
+                };
+                raw.reasons.push("no installed app has this name".into());
+                out.push(raw);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(windows)]
+pub use windows_leftovers::{app_leftovers, installed_bundle_ids, leftover_matches_installed, tokens_from_app_info};
 
 // ---------------------------------------------------------------------------
 // Simulators

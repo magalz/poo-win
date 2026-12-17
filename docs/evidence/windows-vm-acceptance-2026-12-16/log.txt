@@ -1,0 +1,6 @@
+PASS prerequisites (1.7s)
+PASS silent per-user install (4.5s)
+PASS bundled CLI in an isolated profile (2.1s)
+PASS agent integration status (0.2s)
+PASS uninstall preserves user config (2.6s)
+acceptance report: C:\OEM\poo-acceptance-report.json (passed=5 failed=0)

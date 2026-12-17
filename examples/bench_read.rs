@@ -2,6 +2,8 @@
 //!
 //! cargo run --release --example bench_read -- [DIR ...]
 
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use poo::fsutil::{read_entries_std, Entry};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -39,6 +41,7 @@ fn walk(dir: &Path, dev: u64, read: &(dyn Fn(&Path) -> Vec<Entry> + Sync), seen:
     t
 }
 
+#[cfg(unix)]
 fn run(name: &str, root: &Path, read: &(dyn Fn(&Path) -> Vec<Entry> + Sync), par: bool) -> (Tot, f64) {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::symlink_metadata(root).unwrap().dev();
@@ -58,6 +61,7 @@ fn run(name: &str, root: &Path, read: &(dyn Fn(&Path) -> Vec<Entry> + Sync), par
     (t, s)
 }
 
+#[cfg(unix)]
 fn main() {
     let home = std::env::var("HOME").unwrap();
     let mut roots: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
@@ -78,3 +82,6 @@ fn main() {
         }
     }
 }
+
+#[cfg(not(unix))]
+fn main() {}

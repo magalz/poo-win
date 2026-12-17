@@ -18,6 +18,7 @@ impl Session {
         let mut child = Command::new(env!("CARGO_BIN_EXE_poo"))
             .arg("mcp")
             .env("HOME", &home)
+            .env("USERPROFILE", &home)
             .env("POO_HOME", home.join(".poo"))
             .env("POO_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::piped())

@@ -58,8 +58,11 @@ fn bulk_matches_std() {
     fs::write(root.join("with space.txt"), b"hello").unwrap();
     fs::write(root.join("ünïcødé-文件-🦀"), b"unicode").unwrap();
     fs::hard_link(root.join("big"), root.join("big-hardlink")).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("big", root.join("link")).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("nowhere", root.join("dangling")).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("a", root.join("dirlink")).unwrap();
     let deep = root.join("a/b/c d/ë");
     fs::create_dir_all(&deep).unwrap();
@@ -90,6 +93,7 @@ fn lite_read_matches_full_read() {
     fs::create_dir_all(d.join("sub/deeper")).unwrap();
     fs::write(d.join("a.txt"), vec![7u8; 10_000]).unwrap();
     fs::write(d.join("sub/b.bin"), vec![1u8; 100_000]).unwrap();
+    #[cfg(unix)]
     let _ = std::os::unix::fs::symlink("a.txt", d.join("link"));
     for dir in [d.clone(), d.join("sub")] {
         let full = sorted(poo::fsutil::read_entries(&dir));
@@ -179,6 +183,7 @@ fn private_sizes_match_exact_read() {
     }
     fs::write(root.join("sub/x"), vec![1u8; 70_000]).unwrap();
     fs::File::create(root.join("sparse")).unwrap().set_len(8 << 20).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("f1", root.join("link")).unwrap();
     for d in [root.clone(), root.join("sub")] {
         assert_private_exact(&d);

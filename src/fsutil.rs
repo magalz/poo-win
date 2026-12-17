@@ -2,7 +2,6 @@ use crate::model::{Child, DiskInfo};
 use crate::util::system_time_secs;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -58,7 +57,9 @@ fn prompts(point: &Path) -> bool {
     }
     let h = crate::util::home();
     let Ok(rel) = parent.strip_prefix(&h) else { return false };
-    match rel.to_str().unwrap_or("") {
+    let rel = rel.to_str().unwrap_or("");
+    let rel = if cfg!(windows) { rel.replace('\\', "/") } else { rel.to_string() };
+    match rel.as_str() {
         "" => matches!(name, "Desktop" | "Documents" | "Downloads" | "Pictures" | "Music" | "Movies"),
         "Pictures" | "Music" | "Movies" => true,
         "Library/Containers" | "Library/Group Containers" | "Library/Daemon Containers" => true,
@@ -275,19 +276,21 @@ pub fn read_entries_std(dir: &Path) -> Vec<Entry> {
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     let mut out = Vec::new();
     for e in rd.flatten() {
+        let path = e.path();
         let Ok(md) = e.metadata() else { continue };
         let ft = md.file_type();
+        let meta = crate::platform::file_meta(&path, &md);
         out.push(Entry {
             name: e.file_name().to_string_lossy().into_owned(),
-            path: e.path(),
+            path,
             is_dir: ft.is_dir(),
             is_symlink: ft.is_symlink(),
-            alloc: md.blocks() * 512,
-            mtime: md.mtime(),
-            dev: md.dev(),
-            ino: md.ino(),
-            nlink: md.nlink(),
-            private: md.blocks() * 512,
+            alloc: meta.alloc,
+            mtime: meta.mtime,
+            dev: meta.dev,
+            ino: meta.ino,
+            nlink: meta.nlink,
+            private: meta.alloc,
         });
     }
     out
@@ -481,24 +484,26 @@ impl SizeCtx {
         if !md.is_dir() || md.file_type().is_symlink() {
             return self.size_path(path, exclude);
         }
+        let meta = crate::platform::file_meta(path, &md);
         let entries = read_entries(path);
-        let (mut s, children) = self.size_entries_delta(&entries, md.dev(), exclude, changed);
-        s.bytes += md.blocks() * 512;
-        s.frees += md.blocks() * 512;
+        let (mut s, children) = self.size_entries_delta(&entries, meta.dev, exclude, changed);
+        s.bytes += meta.alloc;
+        s.frees += meta.alloc;
         Some((s, children))
     }
 
     /// Sizes a path that may be a file or a directory.
     pub fn size_path(&self, path: &Path, exclude: &HashSet<PathBuf>) -> Option<(Sized, Vec<Child>)> {
         let md = std::fs::symlink_metadata(path).ok()?;
+        let meta = crate::platform::file_meta(path, &md);
         if md.file_type().is_symlink() {
-            return Some((Sized::of(0, 0, md.mtime()), vec![]));
+            return Some((Sized::of(0, 0, meta.mtime), vec![]));
         }
         if md.is_dir() {
             let entries = read_entries(path);
-            let (mut s, children) = self.size_entries(&entries, md.dev(), exclude);
-            s.bytes += md.blocks() * 512;
-            s.frees += md.blocks() * 512;
+            let (mut s, children) = self.size_entries(&entries, meta.dev, exclude);
+            s.bytes += meta.alloc;
+            s.frees += meta.alloc;
             Some((s, children))
         } else {
             let e = Entry {
@@ -506,16 +511,16 @@ impl SizeCtx {
                 path: path.to_path_buf(),
                 is_dir: false,
                 is_symlink: false,
-                alloc: md.blocks() * 512,
-                mtime: md.mtime(),
-                dev: md.dev(),
-                ino: md.ino(),
-                nlink: md.nlink(),
-                private: md.blocks() * 512,
+                alloc: meta.alloc,
+                mtime: meta.mtime,
+                dev: meta.dev,
+                ino: meta.ino,
+                nlink: meta.nlink,
+                private: meta.alloc,
             };
             let b = self.file_bytes(&e);
             self.bytes.fetch_add(b, Ordering::Relaxed);
-            Some((Sized::of(b, 1, md.mtime()), vec![]))
+            Some((Sized::of(b, 1, meta.mtime), vec![]))
         }
     }
 }
@@ -526,8 +531,24 @@ pub fn has_glob(s: &str) -> bool {
 
 /// Expands a path pattern component by component. Only matching components read directories.
 pub fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
-    let mut current: Vec<PathBuf> = vec![PathBuf::from("/")];
+    use std::path::Component;
+    let mut current: Vec<PathBuf> = vec![PathBuf::from(std::path::MAIN_SEPARATOR_STR)];
     for comp in pattern.components() {
+        match comp {
+            Component::Prefix(p) if cfg!(windows) => {
+                current = vec![PathBuf::from(p.as_os_str())];
+                continue;
+            }
+            Component::RootDir if cfg!(windows) => {
+                for base in &mut current {
+                    if !base.as_os_str().to_string_lossy().ends_with(['\\', '/']) {
+                        base.push(std::path::MAIN_SEPARATOR_STR);
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
         let c = comp.as_os_str().to_string_lossy();
         if c == "/" {
             continue;
@@ -570,18 +591,10 @@ pub fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
 }
 
 pub fn disk_info(path: &Path) -> DiskInfo {
-    use std::ffi::CString;
-    let Ok(c) = CString::new(path.as_os_str().to_string_lossy().as_bytes()) else {
-        return DiskInfo::default();
-    };
-    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
-        return DiskInfo::default();
+    match crate::platform::disk_space(path) {
+        Some((total, free)) => DiskInfo { total, free, used: total.saturating_sub(free) },
+        None => DiskInfo::default(),
     }
-    let bsize = s.f_bsize as u64;
-    let total = s.f_blocks as u64 * bsize;
-    let free = s.f_bavail as u64 * bsize;
-    DiskInfo { total, free, used: total.saturating_sub(free) }
 }
 
 pub fn mtime(path: &Path) -> Option<i64> {
@@ -592,7 +605,8 @@ pub fn mtime(path: &Path) -> Option<i64> {
 }
 
 pub fn dev_of(path: &Path) -> Option<u64> {
-    std::fs::symlink_metadata(path).ok().map(|m| m.dev())
+    let md = std::fs::symlink_metadata(path).ok()?;
+    Some(crate::platform::file_meta(path, &md).dev)
 }
 
 /// A folder that stayed silent is most likely showing a privacy prompt nobody answered:
@@ -664,6 +678,13 @@ fn remember_silent(dirs: &[PathBuf]) {
 mod prompt_tests {
     use super::*;
 
+    fn temp_dir_test(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("poo-fsutil-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn folders_macos_guards_with_a_prompt() {
         let h = crate::util::home();
@@ -674,5 +695,41 @@ mod prompt_tests {
             assert!(guard_point(&h.join(p).join("x")).map_or(true, |g| !prompts(&g)), "{p}");
         }
         assert!(prompts(Path::new("/Volumes/External")));
+    }
+
+    #[test]
+    fn disk_info_reports_capacity() {
+        let d = temp_dir_test("disk");
+        let info = disk_info(&d);
+        assert!(info.total > 0);
+        assert!(info.free > 0);
+        assert!(info.used <= info.total);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sizing_does_not_follow_directory_symlinks() {
+        let d = temp_dir_test("link");
+        let target = d.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big.bin"), vec![0u8; 64 * 1024]).unwrap();
+        let link = d.join("link");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&target, &link).is_ok();
+        if made {
+            let ctx = SizeCtx::default();
+            let (sized, _) = ctx.size_path(&link, &HashSet::new()).unwrap();
+            assert_eq!(sized.bytes, 0);
+            let entries = read_entries_std(&d);
+            let le = entries.iter().find(|e| e.name == "link").unwrap();
+            assert!(le.is_symlink && !le.is_dir);
+            let (target_size, _) = ctx.size_path(&target, &HashSet::new()).unwrap();
+            let (dir, _) = ctx.size_path(&d, &HashSet::new()).unwrap();
+            assert!(dir.bytes >= target_size.bytes);
+            assert!(dir.bytes < target_size.bytes * 2, "link target was followed");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1,3 +1,5 @@
+os = ["macos"]
+
 # Elsewhere on this Mac: space poo explains but never cleans. Every rule in a
 # report-only bucket is report-only: shown and sized, never in plans, refused by clean.
 # Each item says where to manage it instead (`recommend`).

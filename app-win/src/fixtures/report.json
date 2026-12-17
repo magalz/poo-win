@@ -1,0 +1,381 @@
+{
+  "schema": 2,
+  "version": "0.1.0",
+  "scanned_at": 1797424513,
+  "duration_ms": 1840,
+  "disk": {
+    "total": 523238240256,
+    "free": 58075271168,
+    "used": 465162969088
+  },
+  "roots": [
+    "\\\\?\\C:\\Users\\dev\\Projects",
+    "C:\\Users\\dev\\work"
+  ],
+  "total_bytes": 19720000000,
+  "buckets": [
+    {
+      "id": "build",
+      "name": "Build output",
+      "order": 10,
+      "color": "#F28C28",
+      "symbol": "hammer",
+      "description": "Compiled output inside your projects and worktrees: target, .build, dist, .next and friends.",
+      "hidden": false,
+      "bytes": 12100000000,
+      "count": 3,
+      "tiers": { "cold": 6800000000, "idle": 1200000000, "warm": 4100000000 },
+      "groups": [
+        { "name": "Rust", "bytes": 10900000000, "count": 2 },
+        { "name": "Next.js", "bytes": 1200000000, "count": 1 }
+      ]
+    },
+    {
+      "id": "xcode",
+      "name": "Xcode & Apple SDKs",
+      "order": 20,
+      "color": "#2F7CF6",
+      "symbol": "hammer.circle",
+      "description": "DerivedData, simulators, runtimes, device support and other Apple developer data.",
+      "hidden": false,
+      "bytes": 3100000000,
+      "count": 1,
+      "tiers": { "review": 3100000000 },
+      "groups": [{ "name": "Runtimes", "bytes": 3100000000, "count": 1 }]
+    },
+    {
+      "id": "deps",
+      "name": "Dependencies",
+      "order": 40,
+      "color": "#34C759",
+      "symbol": "shippingbox",
+      "description": "Installed packages inside projects: node_modules, virtualenvs, Pods, vendor.",
+      "hidden": false,
+      "bytes": 1100000000,
+      "count": 1,
+      "tiers": { "cold": 1100000000 },
+      "groups": [{ "name": "Node", "bytes": 1100000000, "count": 1 }]
+    },
+    {
+      "id": "caches",
+      "name": "Package & tool caches",
+      "order": 50,
+      "color": "#14B8A6",
+      "symbol": "archivebox",
+      "description": "Global caches of package managers, compilers and toolchains.",
+      "hidden": false,
+      "bytes": 2200000000,
+      "count": 1,
+      "tiers": { "idle": 2200000000 },
+      "groups": [{ "name": "Rust", "bytes": 2200000000, "count": 1 }]
+    },
+    {
+      "id": "ai",
+      "name": "AI tools & models",
+      "order": 60,
+      "color": "#EC4899",
+      "symbol": "sparkles",
+      "description": "Coding agents, editors and local model weights.",
+      "hidden": true,
+      "bytes": 0,
+      "count": 0,
+      "tiers": {},
+      "groups": []
+    },
+    {
+      "id": "junk",
+      "name": "Logs, temp & trash",
+      "order": 90,
+      "color": "#EAB308",
+      "symbol": "trash",
+      "description": "Logs, crash reports, temp files, old installers and the Trash.",
+      "hidden": false,
+      "bytes": 420000000,
+      "count": 1,
+      "tiers": { "junk": 420000000 },
+      "groups": [{ "name": "Logs", "bytes": 420000000, "count": 1 }]
+    },
+    {
+      "id": "other",
+      "name": "Unclassified",
+      "order": 95,
+      "color": "#A1A1AA",
+      "symbol": "questionmark.folder",
+      "description": "Large git-ignored folders no rule explains yet. Teach poo about them with a mod.",
+      "hidden": false,
+      "bytes": 800000000,
+      "count": 1,
+      "tiers": { "protected": 800000000 },
+      "groups": [{ "name": "Data", "bytes": 800000000, "count": 1 }]
+    },
+    {
+      "id": "elsewhere",
+      "name": "Elsewhere on This Mac",
+      "order": 100,
+      "color": "#A1A1AA",
+      "symbol": "externaldrive",
+      "description": "Shown for awareness only. Poo never cleans these.",
+      "hidden": false,
+      "report_only": true,
+      "bytes": 3400000000,
+      "count": 1,
+      "tiers": { "review": 3400000000 },
+      "groups": [{ "name": "Photos", "bytes": 3400000000, "count": 1 }]
+    }
+  ],
+  "plans": [
+    {
+      "id": "quick",
+      "name": "Quick sweep",
+      "description": "Logs, temp files, crash reports and broken simulators. Nothing to rebuild.",
+      "bytes": 420000000,
+      "count": 1
+    },
+    {
+      "id": "stale",
+      "name": "Not in use",
+      "description": "Everything nothing is using right now: old or orphaned builds, landed worktrees, and builds of checkouts you moved on from.",
+      "bytes": 11720000000,
+      "count": 5
+    },
+    {
+      "id": "deep",
+      "name": "Deep clean",
+      "description": "Also builds and caches you used recently. Expect rebuilds and redownloads on your active projects.",
+      "bytes": 15820000000,
+      "count": 6
+    },
+    {
+      "id": "emergency",
+      "name": "Emergency",
+      "description": "Out of space: frees the least regrettable items first until the target is met.",
+      "bytes": 15820000000,
+      "count": 6,
+      "target_bytes": 20000000000
+    }
+  ],
+  "projects": [
+    {
+      "path": "C:\\Users\\dev\\Projects\\atlas-api",
+      "name": "atlas-api",
+      "kind": "repo",
+      "stacks": ["rust"],
+      "last_activity": 1797338113,
+      "artifact_bytes": 10900000000,
+      "item_count": 2,
+      "policy": "auto",
+      "status": "idle"
+    },
+    {
+      "path": "C:\\Users\\dev\\Projects\\orbit-web",
+      "name": "orbit-web",
+      "kind": "repo",
+      "stacks": ["node"],
+      "last_activity": 1797165313,
+      "artifact_bytes": 1200000000,
+      "item_count": 1,
+      "policy": "auto",
+      "status": "idle"
+    },
+    {
+      "path": "C:\\Users\\dev\\work\\ledger-worktree",
+      "name": "ledger-worktree",
+      "kind": "worktree",
+      "repo": "C:\\Users\\dev\\Projects\\ledger-api",
+      "branch": "feat/export",
+      "stacks": ["rust"],
+      "last_activity": 1797410113,
+      "artifact_bytes": 800000000,
+      "item_count": 1,
+      "policy": "auto",
+      "status": "active",
+      "dirty": false,
+      "merged": true,
+      "active": ["claude"]
+    }
+  ],
+  "items": [
+    {
+      "id": "build:target:atlas-api",
+      "path": "C:\\Users\\dev\\Projects\\atlas-api\\target",
+      "name": "target",
+      "rule": "rust-target",
+      "bucket": "build",
+      "group": "Rust",
+      "bytes": 6800000000,
+      "total_bytes": 6800000000,
+      "files": 51234,
+      "last_used": 1796215513,
+      "tier": "cold",
+      "cost": "rebuild",
+      "reasons": ["built 2w ago", "last used 2w ago"],
+      "rebuild": "cargo build",
+      "project": "C:\\Users\\dev\\Projects\\atlas-api",
+      "action": { "kind": "delete" }
+    },
+    {
+      "id": "build:next:orbit-web",
+      "path": "C:\\Users\\dev\\Projects\\orbit-web\\.next",
+      "name": ".next",
+      "rule": "next-build",
+      "bucket": "build",
+      "group": "Next.js",
+      "bytes": 1200000000,
+      "total_bytes": 1200000000,
+      "files": 8100,
+      "last_used": 1797165313,
+      "tier": "idle",
+      "cost": "rebuild",
+      "reasons": ["project last built 3d ago"],
+      "rebuild": "next build",
+      "project": "C:\\Users\\dev\\Projects\\orbit-web",
+      "action": { "kind": "delete" }
+    },
+    {
+      "id": "build:target:ledger-api",
+      "path": "C:\\Users\\dev\\Projects\\ledger-api\\target",
+      "name": "target",
+      "rule": "rust-target",
+      "bucket": "build",
+      "group": "Rust",
+      "bytes": 4100000000,
+      "total_bytes": 4100000000,
+      "files": 32000,
+      "last_used": 1797410113,
+      "tier": "warm",
+      "cost": "rebuild",
+      "reasons": ["last used 4h ago"],
+      "rebuild": "cargo build",
+      "project": "C:\\Users\\dev\\Projects\\ledger-api",
+      "action": { "kind": "delete" },
+      "risks": [
+        { "tag": "recent", "level": "in-use", "message": "Used in the last hour" }
+      ]
+    },
+    {
+      "id": "caches:cargo:registry",
+      "path": "C:\\Users\\dev\\AppData\\Local\\cargo",
+      "name": "Rust cache",
+      "rule": "cargo-cache",
+      "bucket": "caches",
+      "group": "Rust",
+      "bytes": 2200000000,
+      "total_bytes": 2200000000,
+      "files": 41000,
+      "last_used": 1796992513,
+      "tier": "idle",
+      "cost": "redownload",
+      "reasons": ["last used 5d ago"],
+      "rebuild": "cargo fetch",
+      "action": { "kind": "delete" },
+      "children": [
+        { "name": "registry", "bytes": 1800000000 },
+        { "name": "git", "bytes": 400000000 }
+      ]
+    },
+    {
+      "id": "deps:node_modules:orbit-web",
+      "path": "C:\\Users\\dev\\Projects\\orbit-web\\node_modules",
+      "name": "node_modules",
+      "rule": "node-modules",
+      "bucket": "deps",
+      "group": "Node",
+      "bytes": 1100000000,
+      "total_bytes": 1100000000,
+      "files": 18000,
+      "last_used": 1796560513,
+      "tier": "cold",
+      "cost": "redownload",
+      "reasons": ["last used 10d ago"],
+      "rebuild": "npm install",
+      "project": "C:\\Users\\dev\\Projects\\orbit-web",
+      "action": { "kind": "delete" }
+    },
+    {
+      "id": "junk:logs",
+      "path": "C:\\Users\\dev\\AppData\\Local\\Temp\\poo-logs",
+      "name": "logs",
+      "rule": "old-logs",
+      "bucket": "junk",
+      "group": "Logs",
+      "bytes": 420000000,
+      "total_bytes": 420000000,
+      "files": 120,
+      "last_used": 1797251713,
+      "tier": "junk",
+      "cost": "none",
+      "reasons": ["nothing to rebuild"],
+      "action": { "kind": "delete" }
+    },
+    {
+      "id": "xcode:runtime:ios-18.2",
+      "path": "C:\\Users\\dev\\AppData\\Local\\xcode-runtimes\\iOS 18.2",
+      "name": "iOS 18.2 runtime",
+      "rule": "simulator-runtime",
+      "bucket": "xcode",
+      "group": "Runtimes",
+      "bytes": 3100000000,
+      "total_bytes": 3100000000,
+      "files": 42,
+      "last_used": 1795696513,
+      "tier": "review",
+      "cost": "redownload",
+      "reasons": ["check first: simulator runtime"],
+      "rebuild": "Download in Xcode",
+      "action": { "kind": "delete" }
+    },
+    {
+      "id": "other:ledger-data",
+      "path": "C:\\Users\\dev\\Projects\\ledger-api\\data",
+      "name": "data",
+      "rule": "project-data",
+      "bucket": "other",
+      "group": "Data",
+      "bytes": 800000000,
+      "total_bytes": 800000000,
+      "files": 610,
+      "last_used": 1794832513,
+      "tier": "protected",
+      "cost": "data",
+      "reasons": ["kept on purpose"],
+      "action": { "kind": "delete" },
+      "risks": [
+        { "tag": "data", "level": "dangerous", "message": "Holds data Poo can't recreate" }
+      ],
+      "safeguards": ["Backed up 3 config files before removing"]
+    },
+    {
+      "id": "elsewhere:photos",
+      "path": "C:\\Users\\dev\\Pictures\\Photos Library",
+      "name": "Photos Library",
+      "rule": "photos-library",
+      "bucket": "elsewhere",
+      "group": "Photos",
+      "bytes": 3400000000,
+      "total_bytes": 3400000000,
+      "files": 900,
+      "last_used": 1793536513,
+      "tier": "review",
+      "cost": "data",
+      "reasons": ["managed by Photos"],
+      "action": { "kind": "none" },
+      "report_only": true,
+      "recommend": "Open Photos"
+    }
+  ],
+  "warnings": [
+    "poo walks the dev folders it found: C:\\Users\\dev\\Projects. Choose yours with `poo setup` (or have your coding agent run `poo setup --agent`).",
+    "Skipped 2 folders Poo can't read."
+  ],
+  "detected": ["rust", "node", "swift"],
+  "rule_hits": {
+    "rust-target": [2, 10900000000],
+    "cargo-cache": [1, 2200000000]
+  },
+  "report_only_bytes": 3400000000,
+  "growth": {
+    "day_bytes": 120000000,
+    "week_bytes": -420000000
+  },
+  "unknown_additive_field": { "from_a_newer_cli": true }
+}

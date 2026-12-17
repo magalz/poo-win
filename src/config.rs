@@ -1,36 +1,71 @@
 use crate::model::{BucketSpec, PlanSpec, ProjectPolicy, RuleSpec, Tier};
-use crate::util::{expand, home};
+use crate::util::expand;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// `~/.config/poo` unless `POO_CONFIG_DIR` or `POO_HOME` says otherwise.
+/// `%APPDATA%\poo` on Windows, `~/.config/poo` elsewhere; `POO_CONFIG_DIR` and
+/// `POO_HOME` win everywhere.
 pub fn config_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("POO_CONFIG_DIR") {
-        return PathBuf::from(p);
-    }
-    if let Some(p) = std::env::var_os("POO_HOME") {
-        return PathBuf::from(p).join("config");
-    }
-    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(p).join("poo");
-    }
-    home().join(".config/poo")
+    config_dir_from(&|k| std::env::var_os(k))
 }
 
-/// `~/.local/state/poo` for the scan cache, history and graveyard.
-pub fn state_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("POO_STATE_DIR") {
+/// [`config_dir`] with the environment supplied by `get`.
+pub fn config_dir_from(get: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    let nonempty = |k: &str| get(k).filter(|v| !v.is_empty());
+    if let Some(p) = nonempty("POO_CONFIG_DIR") {
         return PathBuf::from(p);
     }
-    if let Some(p) = std::env::var_os("POO_HOME") {
+    if let Some(p) = nonempty("POO_HOME") {
+        return PathBuf::from(p).join("config");
+    }
+    #[cfg(windows)]
+    {
+        if let Some(p) = nonempty("APPDATA") {
+            return PathBuf::from(p).join("poo");
+        }
+        crate::platform::home_from(get).join("AppData").join("Roaming").join("poo")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(p) = nonempty("XDG_CONFIG_HOME") {
+            return PathBuf::from(p).join("poo");
+        }
+        crate::platform::home_from(get).join(".config/poo")
+    }
+}
+
+/// `%LOCALAPPDATA%\poo\state` on Windows, `~/.local/state/poo` elsewhere; `POO_STATE_DIR`
+/// and `POO_HOME` win everywhere.
+pub fn state_dir() -> PathBuf {
+    state_dir_from(&|k| std::env::var_os(k))
+}
+
+/// [`state_dir`] with the environment supplied by `get`.
+pub fn state_dir_from(get: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    let nonempty = |k: &str| get(k).filter(|v| !v.is_empty());
+    if let Some(p) = nonempty("POO_STATE_DIR") {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = nonempty("POO_HOME") {
         return PathBuf::from(p).join("state");
     }
-    if let Some(p) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(p).join("poo");
+    #[cfg(windows)]
+    {
+        if let Some(p) = nonempty("LOCALAPPDATA") {
+            return PathBuf::from(p).join("poo").join("state");
+        }
+        crate::platform::home_from(get).join("AppData").join("Local").join("poo").join("state")
     }
-    home().join(".local/state/poo")
+    #[cfg(not(windows))]
+    {
+        if let Some(p) = nonempty("XDG_STATE_HOME") {
+            return PathBuf::from(p).join("poo");
+        }
+        crate::platform::home_from(get).join(".local/state/poo")
+    }
 }
 
 pub fn mods_dir() -> PathBuf {
@@ -53,7 +88,8 @@ pub struct ProjectConfig {
 pub struct AgentsConfig {
     /// Highest tier an agent may clean through MCP without `approved_by_user`.
     pub auto_clean_max_tier: Tier,
-    /// Terminal app terminal launchers open (Terminal, iTerm, Ghostty, Warp...).
+    /// Terminal app terminal launchers open: Windows Terminal (default on Windows), or a
+    /// terminal such as Terminal, iTerm, Ghostty or Warp on macOS/Linux.
     pub terminal_app: String,
     /// Launcher `poo ask` uses when none is named.
     pub default_launcher: Option<String>,
@@ -61,7 +97,8 @@ pub struct AgentsConfig {
 
 impl Default for AgentsConfig {
     fn default() -> Self {
-        Self { auto_clean_max_tier: Tier::Cold, terminal_app: "Terminal".into(), default_launcher: None }
+        let terminal_app = if cfg!(windows) { "Windows Terminal".into() } else { "Terminal".into() };
+        Self { auto_clean_max_tier: Tier::Cold, terminal_app, default_launcher: None }
     }
 }
 
@@ -548,7 +585,14 @@ impl Config {
             return (roots, false);
         }
         // Folders turned down in `poo setup` are in scan.exclude: never walked.
-        let excluded: Vec<PathBuf> = self.scan.exclude.iter().map(|x| expand(x)).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect();
+        let excluded: Vec<PathBuf> = self
+            .scan
+            .exclude
+            .iter()
+            .map(|x| expand(x))
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .map(|p| crate::util::strip_verbatim_path(&p))
+            .collect();
         (detect_roots().into_iter().filter(|r| !excluded.contains(r)).collect(), true)
     }
 
@@ -581,7 +625,7 @@ pub fn detect_roots() -> Vec<PathBuf> {
         }
         let Ok(canon) = std::fs::canonicalize(&p) else { continue };
         // macOS volumes are usually case-insensitive: ~/Code and ~/code are one folder.
-        let lower = PathBuf::from(canon.to_string_lossy().to_lowercase());
+        let lower = PathBuf::from(crate::util::display_path(&canon).to_lowercase());
         let overlaps = out.iter().any(|o| {
             let o = PathBuf::from(o.to_string_lossy().to_lowercase());
             lower.starts_with(&o) || o.starts_with(&lower)
@@ -589,7 +633,7 @@ pub fn detect_roots() -> Vec<PathBuf> {
         if !canon.is_dir() || overlaps {
             continue;
         }
-        out.push(canon);
+        out.push(crate::util::strip_verbatim_path(&canon));
     }
     out
 }
@@ -613,5 +657,119 @@ fn prune_defaults(v: &mut toml::Value, d: &toml::Value) {
                 t.remove(&k);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(*v))
+    }
+
+    #[test]
+    fn poo_home_puts_config_and_state_below_it() {
+        let root = std::env::temp_dir().join(format!("poo-config-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let root_s = root.to_string_lossy().into_owned();
+        let pairs = [("POO_HOME", root_s.as_str())];
+        let get = env(&pairs);
+        let config = config_dir_from(&get);
+        let state = state_dir_from(&get);
+        assert_eq!(config, root.join("config"));
+        assert_eq!(state, root.join("state"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "roots = []\n").unwrap();
+        let text = std::fs::read_to_string(config.join("config.toml")).unwrap();
+        assert_eq!(text, "roots = []\n");
+        assert!(!Path::new(&state).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn explicit_dir_overrides_poo_home() {
+        let get = env(&[
+            ("POO_HOME", "/poo-home"),
+            ("POO_CONFIG_DIR", "/explicit/config"),
+            ("POO_STATE_DIR", "/explicit/state"),
+        ]);
+        assert_eq!(config_dir_from(&get), PathBuf::from("/explicit/config"));
+        assert_eq!(state_dir_from(&get), PathBuf::from("/explicit/state"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_dirs_use_xdg_and_home() {
+        let get = env(&[("HOME", "/home/me")]);
+        assert_eq!(config_dir_from(&get), PathBuf::from("/home/me/.config/poo"));
+        assert_eq!(state_dir_from(&get), PathBuf::from("/home/me/.local/state/poo"));
+        let xdg = env(&[("HOME", "/home/me"), ("XDG_CONFIG_HOME", "/xdg/config"), ("XDG_STATE_HOME", "/xdg/state")]);
+        assert_eq!(config_dir_from(&xdg), PathBuf::from("/xdg/config/poo"));
+        assert_eq!(state_dir_from(&xdg), PathBuf::from("/xdg/state/poo"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dirs_use_appdata_and_localappdata_not_xdg() {
+        let get = env(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+            ("XDG_CONFIG_HOME", r"C:\xdg\config"),
+            ("XDG_STATE_HOME", r"C:\xdg\state"),
+        ]);
+        assert_eq!(config_dir_from(&get), PathBuf::from(r"C:\Users\me\AppData\Roaming\poo"));
+        assert_eq!(state_dir_from(&get), PathBuf::from(r"C:\Users\me\AppData\Local\poo\state"));
+        let profile_only = env(&[("USERPROFILE", r"C:\Users\me"), ("XDG_CONFIG_HOME", r"C:\xdg")]);
+        assert_eq!(config_dir_from(&profile_only), PathBuf::from(r"C:\Users\me\AppData\Roaming\poo"));
+        assert_eq!(state_dir_from(&profile_only), PathBuf::from(r"C:\Users\me\AppData\Local\poo\state"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_empty_env_values_fall_back_to_the_real_profile() {
+        let get = env(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("APPDATA", ""),
+            ("LOCALAPPDATA", ""),
+            ("POO_HOME", ""),
+            ("POO_CONFIG_DIR", ""),
+            ("POO_STATE_DIR", ""),
+        ]);
+        assert_eq!(config_dir_from(&get), PathBuf::from(r"C:\Users\me\AppData\Roaming\poo"));
+        assert_eq!(state_dir_from(&get), PathBuf::from(r"C:\Users\me\AppData\Local\poo\state"));
+        let with_home = env(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("APPDATA", ""),
+            ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+            ("POO_HOME", ""),
+        ]);
+        assert_eq!(config_dir_from(&with_home), PathBuf::from(r"C:\Users\me\AppData\Roaming\poo"));
+        assert_eq!(state_dir_from(&with_home), PathBuf::from(r"C:\Users\me\AppData\Local\poo\state"));
+        let home_override = env(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("APPDATA", r"C:\Custom\Roaming"),
+            ("LOCALAPPDATA", r"C:\Custom\Local"),
+            ("POO_HOME", ""),
+        ]);
+        assert_eq!(config_dir_from(&home_override), PathBuf::from(r"C:\Custom\Roaming\poo"));
+        assert_eq!(state_dir_from(&home_override), PathBuf::from(r"C:\Custom\Local\poo\state"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_empty_env_values_are_ignored() {
+        let get = env(&[
+            ("HOME", "/home/me"),
+            ("POO_HOME", ""),
+            ("POO_CONFIG_DIR", ""),
+            ("POO_STATE_DIR", ""),
+            ("XDG_CONFIG_HOME", ""),
+            ("XDG_STATE_HOME", ""),
+        ]);
+        assert_eq!(config_dir_from(&get), PathBuf::from("/home/me/.config/poo"));
+        assert_eq!(state_dir_from(&get), PathBuf::from("/home/me/.local/state/poo"));
     }
 }

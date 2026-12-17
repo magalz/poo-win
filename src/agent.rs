@@ -4,9 +4,10 @@
 use crate::catalog::Catalog;
 use crate::config::Config;
 use crate::model::{Report, RuleKind, Tier};
-use crate::util::{bytes, home, tilde, tool_command, which};
+use crate::util::{bytes, home, tilde, which};
 use anyhow::{Context, Result};
 use serde::Serialize;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub const SKILL: &str = include_str!("skill.md");
@@ -35,23 +36,123 @@ pub fn agent_context() -> Option<String> {
 /// Bump when the installed files change shape.
 pub const INTEGRATION_VERSION: u32 = 2;
 
+fn platform_name() -> &'static str {
+    if cfg!(windows) {
+        "Windows PC"
+    } else {
+        "Mac"
+    }
+}
+
 pub fn skill_stub() -> String {
     format!(
-        "---\nname: poo\ndescription: Inspect and safely free disk space on a developer Mac with the poo CLI. Use when the user is low on disk space, asks what takes space, wants to clean builds, caches, DerivedData, simulators, Docker or agent worktrees, or asks to configure poo. When poo is installed, prefer it over ad-hoc cleanup commands and other cleanup scripts.\n---\n\n<!-- managed by poo; `poo integration install` overwrites this file. POO_INTEGRATION_VERSION={} -->\n\n# poo\n\nBefore using poo, run `poo --skill` and follow it. The installed binary is the\nauthority for commands and flags.\n\nNever delete files yourself; clean through `poo clean` or `poo free`, which\nre-check every item and skip running builds and worktrees with uncommitted changes\n(`--include-in-use` stashes those changes first). Ask before\ncleaning anything the user has not seen, and before adding schedules or hooks.\n",
+        "---\nname: poo\ndescription: Inspect and safely free disk space on a developer {} with the poo CLI. Use when the user is low on disk space, asks what takes space, wants to clean builds, caches, DerivedData, simulators, Docker or agent worktrees, or asks to configure poo. When poo is installed, prefer it over ad-hoc cleanup commands and other cleanup scripts.\n---\n\n<!-- managed by poo; `poo integration install` overwrites this file. POO_INTEGRATION_VERSION={} -->\n\n# poo\n\nBefore using poo, run `poo --skill` and follow it. The installed binary is the\nauthority for commands and flags.\n\nNever delete files yourself; clean through `poo clean` or `poo free`, which\nre-check every item and skip running builds and worktrees with uncommitted changes\n(`--include-in-use` stashes those changes first). Ask before\ncleaning anything the user has not seen, and before adding schedules or hooks.\n",
+        platform_name(),
         INTEGRATION_VERSION
     )
 }
 
-fn poo_bin() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "poo".into())
+/// The full skill text with the platform's wording and config paths.
+pub fn skill() -> String {
+    if cfg!(windows) {
+        SKILL
+            .replace("developer Mac", "developer Windows PC")
+            .replace("~/.config/poo", r"%APPDATA%\poo")
+            .replace("$TMPDIR", "%TEMP%")
+    } else {
+        SKILL.to_string()
+    }
 }
 
-fn env_dir(var: &str, default: &str) -> PathBuf {
-    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| home().join(default))
+fn poo_bin() -> String {
+    crate::util::current_exe_path()
+}
+
+fn nonempty(get: &dyn Fn(&str) -> Option<OsString>, var: &str) -> Option<OsString> {
+    get(var).filter(|v| !v.is_empty())
+}
+
+fn env_dir_from(get: &dyn Fn(&str) -> Option<OsString>, var: &str, home: &Path, default: &str) -> PathBuf {
+    nonempty(get, var).map(PathBuf::from).unwrap_or_else(|| home.join(default))
+}
+
+fn appdata_from(get: &dyn Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
+    nonempty(get, "APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Roaming"))
+}
+
+fn localappdata_from(get: &dyn Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
+    nonempty(get, "LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Local"))
+}
+
+/// Resolved config locations for every supported integration.
+#[derive(Debug, Clone)]
+pub struct AgentPaths {
+    pub home: PathBuf,
+    pub claude: PathBuf,
+    pub codex: PathBuf,
+    pub gemini: PathBuf,
+    pub antigravity_config: PathBuf,
+    pub antigravity_also: Vec<PathBuf>,
+    pub cursor: PathBuf,
+    pub opencode: PathBuf,
+    pub windsurf: PathBuf,
+    pub claude_desktop: PathBuf,
+    pub agents: PathBuf,
+}
+
+/// The integration locations for the process environment.
+pub fn paths() -> AgentPaths {
+    paths_from(&|k| std::env::var_os(k))
+}
+
+/// The integration locations with the environment supplied by `get`.
+///
+/// Windows: Claude/Codex/Cursor/Gemini/Windsurf/shared agents stay under the user profile
+/// (`%USERPROFILE%\\.claude`, `\\.codex`, `\\.cursor`, `\\.gemini`, `\\.codeium\\windsurf`,
+/// `\\.agents`); Claude Desktop lives in `%APPDATA%\\Claude`. OpenCode uses its XDG-style
+/// `\\.config\\opencode` folder on Windows too (where the app stores it), falling back to
+/// `%APPDATA%\\opencode` only when that folder exists instead. Antigravity's app is found
+/// under `%LOCALAPPDATA%\\Programs\\Antigravity` or `%APPDATA%\\Antigravity`.
+pub fn paths_from(get: &dyn Fn(&str) -> Option<OsString>) -> AgentPaths {
+    let home = crate::platform::home_from(get);
+    let claude = env_dir_from(get, "CLAUDE_CONFIG_DIR", &home, ".claude");
+    let codex = env_dir_from(get, "CODEX_HOME", &home, ".codex");
+    let gemini = home.join(".gemini");
+    let antigravity_config = gemini.join("config");
+    let cursor = home.join(".cursor");
+    let windsurf = home.join(".codeium").join("windsurf");
+    let agents = home.join(".agents");
+    let xdg = nonempty(get, "XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    #[cfg(windows)]
+    let (opencode, claude_desktop, antigravity_also) = {
+        let roaming = appdata_from(get, &home);
+        let local = localappdata_from(get, &home);
+        let dot = xdg.join("opencode");
+        let appdata_open = roaming.join("opencode");
+        let opencode = if dot.exists() || !appdata_open.exists() { dot } else { appdata_open };
+        (
+            opencode,
+            roaming.join("Claude"),
+            vec![
+                gemini.join("antigravity"),
+                gemini.join("antigravity-cli"),
+                local.join("Programs").join("Antigravity"),
+                local.join("Programs").join("Antigravity").join("Antigravity.exe"),
+                roaming.join("Antigravity"),
+            ],
+        )
+    };
+    #[cfg(not(windows))]
+    let (opencode, claude_desktop, antigravity_also) = (
+        xdg.join("opencode"),
+        home.join("Library").join("Application Support").join("Claude"),
+        vec![
+            gemini.join("antigravity"),
+            gemini.join("antigravity-cli"),
+            PathBuf::from("/Applications/Antigravity.app"),
+        ],
+    );
+    AgentPaths { home, claude, codex, gemini, antigravity_config, antigravity_also, cursor, opencode, windsurf, claude_desktop, agents }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,28 +195,26 @@ pub fn canonical_id(id: &str) -> &str {
 }
 
 fn specs() -> Vec<Spec> {
-    let claude = env_dir("CLAUDE_CONFIG_DIR", ".claude");
-    let codex = env_dir("CODEX_HOME", ".codex");
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
+    let p = paths();
     vec![
-        Spec { id: "claude", name: "Claude Code", bin: "claude", dir: claude.clone(), also: vec![], skill_dir: Some(claude.join("skills/poo")), mcp: McpKind::ClaudeCli },
-        Spec { id: "codex", name: "Codex", bin: "codex", dir: codex.clone(), also: vec![], skill_dir: Some(codex.join("skills/poo")), mcp: McpKind::CodexToml(codex.join("config.toml")) },
+        Spec { id: "claude", name: "Claude Code", bin: "claude", dir: p.claude.clone(), also: vec![], skill_dir: Some(p.claude.join("skills").join("poo")), mcp: McpKind::ClaudeCli },
+        Spec { id: "codex", name: "Codex", bin: "codex", dir: p.codex.clone(), also: vec![], skill_dir: Some(p.codex.join("skills").join("poo")), mcp: McpKind::CodexToml(p.codex.join("config.toml")) },
         // The Antigravity App and its CLI (agy) read the same ~/.gemini/config folder.
         Spec {
             id: "antigravity",
             name: "Antigravity",
             bin: "agy",
-            dir: home().join(".gemini/config"),
-            also: vec![home().join(".gemini/antigravity"), home().join(".gemini/antigravity-cli"), PathBuf::from("/Applications/Antigravity.app")],
-            skill_dir: Some(home().join(".gemini/config/skills/poo")),
-            mcp: McpKind::JsonServers(home().join(".gemini/config/mcp_config.json")),
+            dir: p.antigravity_config.clone(),
+            also: p.antigravity_also.clone(),
+            skill_dir: Some(p.antigravity_config.join("skills").join("poo")),
+            mcp: McpKind::JsonServers(p.antigravity_config.join("mcp_config.json")),
         },
-        Spec { id: "cursor", name: "Cursor", bin: "cursor-agent", dir: home().join(".cursor"), also: vec![], skill_dir: Some(home().join(".cursor/skills/poo")), mcp: McpKind::JsonServers(home().join(".cursor/mcp.json")) },
-        Spec { id: "opencode", name: "OpenCode", bin: "opencode", dir: xdg.join("opencode"), also: vec![], skill_dir: Some(xdg.join("opencode/skills/poo")), mcp: McpKind::OpenCode(xdg.join("opencode/opencode.json")) },
-        Spec { id: "gemini", name: "Gemini CLI", bin: "gemini", dir: home().join(".gemini"), also: vec![], skill_dir: None, mcp: McpKind::JsonServers(home().join(".gemini/settings.json")) },
-        Spec { id: "windsurf", name: "Windsurf", bin: "windsurf", dir: home().join(".codeium/windsurf"), also: vec![], skill_dir: None, mcp: McpKind::JsonServers(home().join(".codeium/windsurf/mcp_config.json")) },
-        Spec { id: "claude-desktop", name: "Claude desktop app", bin: "", dir: home().join("Library/Application Support/Claude"), also: vec![], skill_dir: None, mcp: McpKind::JsonServers(home().join("Library/Application Support/Claude/claude_desktop_config.json")) },
-        Spec { id: "agents", name: "Shared skills folder (~/.agents)", bin: "", dir: home().join(".agents"), also: vec![], skill_dir: Some(home().join(".agents/skills/poo")), mcp: McpKind::None },
+        Spec { id: "cursor", name: "Cursor", bin: "cursor-agent", dir: p.cursor.clone(), also: vec![], skill_dir: Some(p.cursor.join("skills").join("poo")), mcp: McpKind::JsonServers(p.cursor.join("mcp.json")) },
+        Spec { id: "opencode", name: "OpenCode", bin: "opencode", dir: p.opencode.clone(), also: vec![], skill_dir: Some(p.opencode.join("skills").join("poo")), mcp: McpKind::OpenCode(p.opencode.join("opencode.json")) },
+        Spec { id: "gemini", name: "Gemini CLI", bin: "gemini", dir: p.gemini.clone(), also: vec![], skill_dir: None, mcp: McpKind::JsonServers(p.gemini.join("settings.json")) },
+        Spec { id: "windsurf", name: "Windsurf", bin: "windsurf", dir: p.windsurf.clone(), also: vec![], skill_dir: None, mcp: McpKind::JsonServers(p.windsurf.join("mcp_config.json")) },
+        Spec { id: "claude-desktop", name: "Claude desktop app", bin: "", dir: p.claude_desktop.clone(), also: vec![], skill_dir: None, mcp: McpKind::JsonServers(p.claude_desktop.join("claude_desktop_config.json")) },
+        Spec { id: "agents", name: "Shared skills folder (~/.agents)", bin: "", dir: p.agents.clone(), also: vec![], skill_dir: Some(p.agents.join("skills").join("poo")), mcp: McpKind::None },
     ]
 }
 
@@ -129,7 +228,10 @@ fn mcp_registered(spec: &Spec) -> bool {
             .is_some_and(|v| v.get(key).and_then(|m| m.as_object()).is_some_and(|m| m.contains_key("poo")))
     };
     match &spec.mcp {
-        McpKind::ClaudeCli => json_has(&home().join(".claude.json"), "mcpServers"),
+        McpKind::ClaudeCli => {
+            let files = [home().join(".claude.json"), spec.dir.join(".claude.json")];
+            files.iter().any(|f| json_has(f, "mcpServers"))
+        }
         // A config this toml parser cannot read still counts by the table header poo writes.
         McpKind::CodexToml(p) => std::fs::read_to_string(p).is_ok_and(|t| match t.parse::<toml::Table>() {
             Ok(table) => table.get("mcp_servers").and_then(|v| v.as_table()).is_some_and(|m| m.contains_key("poo")),
@@ -173,14 +275,11 @@ pub fn status() -> Vec<Target> {
 
 /// Atomic write that refuses hard-linked files and keeps permissions.
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    if let Ok(md) = std::fs::metadata(path) {
-        use std::os::unix::fs::MetadataExt;
-        if md.nlink() > 1 {
-            anyhow::bail!("{} is hard-linked; not touching it", path.display());
-        }
-        if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
-            return Ok(());
-        }
+    if crate::util::hard_linked(path) {
+        anyhow::bail!("{} is hard-linked; not touching it", path.display());
+    }
+    if std::fs::metadata(path).is_ok() && std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(());
     }
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     std::fs::create_dir_all(real.parent().unwrap())?;
@@ -202,6 +301,32 @@ fn merge_json(path: &Path, f: impl FnOnce(&mut serde_json::Value)) -> Result<()>
     write_atomic(path, &(serde_json::to_string_pretty(&v)? + "\n"))
 }
 
+fn toml_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn run_tool(argv: &[&str]) -> std::result::Result<std::process::Output, String> {
+    let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+    let program = which(&argv[0]).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| argv[0].clone());
+    let mut c = crate::util::build_command(&argv)?;
+    c.env("PATH", crate::util::tool_path(&program));
+    crate::platform::configure_capture(&mut c);
+    c.output().map_err(|e| format!("running {}: {}", argv[0], e))
+}
+
 pub fn install(id: &str, skill: bool, mcp: bool) -> Result<Vec<String>> {
     if crate::clean::read_only() {
         return Ok(vec![format!("POO_READ_ONLY set: would install the {} integration; nothing was written", id)]);
@@ -219,16 +344,16 @@ pub fn install(id: &str, skill: bool, mcp: bool) -> Result<Vec<String>> {
     if mcp {
         match &spec.mcp {
             McpKind::ClaudeCli => {
-                if let Some(mut claude) = tool_command("claude") {
-                    let _ = tool_command("claude").map(|mut c| c.args(["mcp", "remove", "--scope", "user", "poo"]).output());
-                    let out = claude
-                        .args(["mcp", "add", "--scope", "user", "poo", "--", &bin, "mcp"])
-                        .output()
-                        .context("running `claude mcp add`")?;
+                if which("claude").is_some() {
+                    let _ = run_tool(&["claude", "mcp", "remove", "--scope", "user", "poo"]);
+                    let out = run_tool(&["claude", "mcp", "add", "--scope", "user", "poo", "--", &bin, "mcp"])
+                        .map_err(|e| anyhow::anyhow!(e))?;
                     if !out.status.success() {
                         anyhow::bail!("claude mcp add failed: {}", String::from_utf8_lossy(&out.stderr).trim());
                     }
                     done.push("mcp → claude mcp add --scope user poo".into());
+                } else if let Some(reason) = crate::util::unsupported_tool_reason("claude") {
+                    anyhow::bail!("{}", reason);
                 } else {
                     done.push(format!("mcp: `claude` not on PATH; run: claude mcp add --scope user poo -- {} mcp", bin));
                 }
@@ -237,10 +362,10 @@ pub fn install(id: &str, skill: bool, mcp: bool) -> Result<Vec<String>> {
                 let text = std::fs::read_to_string(p).unwrap_or_default();
                 if !text.contains("[mcp_servers.poo]") {
                     let add = format!(
-                        "{}\n# managed by poo (POO_INTEGRATION_VERSION={})\n[mcp_servers.poo]\ncommand = {:?}\nargs = [\"mcp\"]\n",
+                        "{}\n# managed by poo (POO_INTEGRATION_VERSION={})\n[mcp_servers.poo]\ncommand = {}\nargs = [\"mcp\"]\n",
                         if text.is_empty() || text.ends_with('\n') { "" } else { "\n" },
                         INTEGRATION_VERSION,
-                        bin
+                        toml_string(&bin)
                     );
                     write_atomic(p, &(text + &add))?;
                 }
@@ -283,7 +408,7 @@ pub fn uninstall(id: &str) -> Result<Vec<String>> {
     }
     match &spec.mcp {
         McpKind::ClaudeCli if which("claude").is_some() => {
-            let _ = tool_command("claude").map(|mut c| c.args(["mcp", "remove", "--scope", "user", "poo"]).output());
+            let _ = run_tool(&["claude", "mcp", "remove", "--scope", "user", "poo"]);
             done.push("claude mcp remove poo".into());
         }
         McpKind::JsonServers(p) if p.exists() => {
@@ -517,5 +642,88 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
     }
     push(&mut s, String::new());
     push(&mut s, "Finish by summarizing for the user what you configured, how much each plan frees now, and what you recommend cleaning first.".into());
+    if cfg!(windows) {
+        s = s.replace("~/.config/poo", r"%APPDATA%\poo");
+    }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_strings_escape_backslashes_and_quotes() {
+        assert_eq!(toml_string(r"C:\Users\me\poo.exe"), r#""C:\\Users\\me\\poo.exe""#);
+        assert_eq!(toml_string("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_use_the_documented_locations() {
+        let get = |k: &str| match k {
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\me")),
+            "APPDATA" => Some(OsString::from(r"C:\Users\me\AppData\Roaming")),
+            "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\me\AppData\Local")),
+            _ => None,
+        };
+        let p = paths_from(&get);
+        let home = PathBuf::from(r"C:\Users\me");
+        assert_eq!(p.claude, home.join(".claude"));
+        assert_eq!(p.codex, home.join(".codex"));
+        assert_eq!(p.gemini, home.join(".gemini"));
+        assert_eq!(p.antigravity_config, home.join(".gemini").join("config"));
+        assert_eq!(p.cursor, home.join(".cursor"));
+        assert_eq!(p.opencode, home.join(".config").join("opencode"));
+        assert_eq!(p.windsurf, home.join(".codeium").join("windsurf"));
+        assert_eq!(p.agents, home.join(".agents"));
+        assert_eq!(p.claude_desktop, PathBuf::from(r"C:\Users\me\AppData\Roaming\Claude"));
+        assert_eq!(
+            p.claude_desktop.join("claude_desktop_config.json"),
+            PathBuf::from(r"C:\Users\me\AppData\Roaming\Claude\claude_desktop_config.json")
+        );
+        assert!(p.antigravity_also.contains(&PathBuf::from(r"C:\Users\me\AppData\Local\Programs\Antigravity")));
+        assert!(p.antigravity_also.contains(&PathBuf::from(r"C:\Users\me\AppData\Roaming\Antigravity")));
+
+        let get = |k: &str| match k {
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\me")),
+            "CLAUDE_CONFIG_DIR" => Some(OsString::from(r"D:\claude")),
+            "CODEX_HOME" => Some(OsString::from(r"D:\codex")),
+            "XDG_CONFIG_HOME" => Some(OsString::from(r"D:\xdg")),
+            _ => None,
+        };
+        let p = paths_from(&get);
+        assert_eq!(p.claude, PathBuf::from(r"D:\claude"));
+        assert_eq!(p.codex, PathBuf::from(r"D:\codex"));
+        assert_eq!(p.opencode, PathBuf::from(r"D:\xdg").join("opencode"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skill_text_is_platform_aware() {
+        let stub = skill_stub();
+        assert!(stub.contains("developer Windows PC"), "{stub}");
+        assert!(stub.contains("POO_INTEGRATION_VERSION=2"), "{stub}");
+        let full = skill();
+        assert!(!full.contains("developer Mac"), "{}", &full[..200]);
+        assert!(full.contains("developer Windows PC"));
+        assert!(full.contains(r"%APPDATA%\poo"));
+        assert!(!full.contains("~/.config/poo"));
+    }
+
+    #[test]
+    fn atomic_write_refuses_hard_linked_files() {
+        let dir = std::env::temp_dir().join(format!("poo-agent-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("config.json");
+        let link = dir.join("linked.json");
+        std::fs::write(&original, "old").unwrap();
+        std::fs::hard_link(&original, &link).unwrap();
+        let err = write_atomic(&link, "new").unwrap_err();
+        assert!(err.to_string().contains("hard-linked"), "{err}");
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

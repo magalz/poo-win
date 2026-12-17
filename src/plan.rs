@@ -214,17 +214,20 @@ pub fn freed_total(items: &[&Item]) -> u64 {
 
 /// When a worktree is removed, its nested artifacts go with it: count them once.
 pub fn drop_nested(items: Vec<Item>) -> Vec<Item> {
-    let wts: Vec<String> = items
+    let wts: Vec<std::path::PathBuf> = items
         .iter()
         .filter(|i| i.action.kind == ActionKind::WorktreeRemove)
-        .map(|i| format!("{}/", i.path))
+        .map(|i| std::path::PathBuf::from(&i.path))
         .collect();
     if wts.is_empty() {
         return items;
     }
     items
         .into_iter()
-        .filter(|i| i.action.kind == ActionKind::WorktreeRemove || !wts.iter().any(|w| i.path.starts_with(w)))
+        .filter(|i| {
+            i.action.kind == ActionKind::WorktreeRemove
+                || !wts.iter().any(|w| std::path::Path::new(&i.path).starts_with(w))
+        })
         .collect()
 }
 

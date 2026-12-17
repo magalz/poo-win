@@ -1012,7 +1012,12 @@ pub fn open_pr(sub: &Submission) -> Result<String> {
         bail!("gh is not installed");
     }
     let gh = |args: &[&str]| -> Result<String> {
-        let out = crate::util::tool_command("gh").context("gh is not installed")?.args(args).output().context("running gh")?;
+        let mut argv = vec!["gh".to_string()];
+        argv.extend(args.iter().map(|a| (*a).to_string()));
+        let program = which("gh").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "gh".into());
+        let mut c = crate::util::build_command(&argv).map_err(|e| anyhow::anyhow!(e))?;
+        c.env("PATH", crate::util::tool_path(&program));
+        let out = c.output().context("running gh")?;
         if !out.status.success() {
             bail!("gh {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
         }

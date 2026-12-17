@@ -68,6 +68,15 @@ and move it to Applications. macOS 15+, signed and notarized. Updates itself.
 curl -fsSL poo.morajabi.com/install | sh
 ```
 
+**Windows 11 (x64):** the CLI installs per user without admin:
+
+```powershell
+irm https://poo.morajabi.com/install.ps1 | iex
+```
+
+The desktop app and the Windows details (paths, scheduler, rules and safety) are covered in
+[docs/windows.md](docs/windows.md).
+
 Already have the app? Use **Poo › Install Command-Line Tool** instead.
 
 **Homebrew:**

@@ -5,6 +5,7 @@
 //! Throwaway HOME, TMPDIR and POO_HOME; nothing real is scanned or cleaned. One test: env vars
 //! are process-wide.
 #![cfg(unix)]
+#![cfg(target_os = "macos")]
 
 use poo::catalog;
 use poo::config::Config;

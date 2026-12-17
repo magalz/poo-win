@@ -27,7 +27,8 @@ pub struct UiOptions {
 }
 
 impl UiOptions {
-    /// Animation is on unless `--no-animation`, POO_NO_ANIMATION, or macOS Reduce Motion.
+    /// Animation is on unless `--no-animation`, POO_NO_ANIMATION, or the system's
+    /// reduce-motion setting (macOS Reduce Motion, Windows animation setting).
     pub fn detect(no_animation_flag: bool) -> UiOptions {
         let off = no_animation_flag || std::env::var_os("POO_NO_ANIMATION").is_some() || reduce_motion();
         UiOptions { animate: !off }
@@ -36,27 +37,51 @@ impl UiOptions {
 
 /// Reads the preference file directly: spawning `defaults` costs ~20 ms before the first frame.
 fn reduce_motion() -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
+    #[cfg(target_os = "macos")]
+    {
+        let p = crate::util::home().join("Library/Preferences/com.apple.universalaccess.plist");
+        let Ok(v) = plist::Value::from_file(p) else { return false };
+        match v.as_dictionary().and_then(|d| d.get("reduceMotion")) {
+            Some(plist::Value::Boolean(b)) => *b,
+            Some(plist::Value::Integer(i)) => i.as_signed() == Some(1),
+            _ => false,
+        }
     }
-    let p = crate::util::home().join("Library/Preferences/com.apple.universalaccess.plist");
-    let Ok(v) = plist::Value::from_file(p) else { return false };
-    match v.as_dictionary().and_then(|d| d.get("reduceMotion")) {
-        Some(plist::Value::Boolean(b)) => *b,
-        Some(plist::Value::Integer(i)) => i.as_signed() == Some(1),
-        _ => false,
+    #[cfg(windows)]
+    {
+        crate::util::run_capture(
+            &["reg", "query", r"HKCU\Control Panel\Desktop\WindowMetrics", "/v", "MinAnimate"],
+            2,
+        )
+        .is_some_and(|out| parse_windows_min_animate(&out))
     }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
+/// Whether `reg query ... MinAnimate` shows Windows animations switched off (`0`).
+#[cfg(windows)]
+fn parse_windows_min_animate(out: &str) -> bool {
+    out.lines().any(|line| {
+        let line = line.trim();
+        line.split_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("MinAnimate"))
+            && matches!(line.split_whitespace().last(), Some("0") | Some("0x0"))
+    })
 }
 
 /// Set by SIGTERM, SIGHUP or SIGINT (e.g. `kill`, a closed terminal tab): leave cleanly,
 /// restoring the terminal, after any clean in flight stops between items.
 static QUIT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_quit_signal(_: libc::c_int) {
     QUIT.store(true, Ordering::SeqCst);
     clean::CANCEL.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
 fn install_quit_handler() {
     unsafe {
         for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
@@ -64,6 +89,9 @@ fn install_quit_handler() {
         }
     }
 }
+
+#[cfg(not(unix))]
+fn install_quit_handler() {}
 
 enum Msg {
     Report(Box<Report>),
@@ -186,11 +214,20 @@ fn start_clean(app: &mut App, tx: &Sender<Msg>, busy: &Arc<AtomicBool>, items: V
 }
 
 fn reveal(path: &str) {
-    let _ = std::process::Command::new("open")
-        .args(["-R", path])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.args(["-R", path]);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new(crate::util::windows_exe("explorer.exe"));
+        c.raw_arg(format!("/select,\"{}\"", path.replace('"', "")));
+        c
+    };
+    let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 pub fn run(o: UiOptions) -> anyhow::Result<()> {
@@ -288,4 +325,16 @@ pub fn run(o: UiOptions) -> anyhow::Result<()> {
     let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn windows_min_animate_zero_means_reduced_motion() {
+        assert!(super::parse_windows_min_animate("HKEY_CURRENT_USER\\Control Panel\\Desktop\\WindowMetrics\r\n    MinAnimate    REG_SZ    0\r\n"));
+        assert!(super::parse_windows_min_animate("MinAnimate    REG_DWORD    0x0\r\n"));
+        assert!(!super::parse_windows_min_animate("MinAnimate    REG_SZ    1\r\n"));
+        assert!(!super::parse_windows_min_animate("MinAnimate2   0\r\n"));
+        assert!(!super::parse_windows_min_animate(""));
+    }
 }

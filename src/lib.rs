@@ -23,15 +23,22 @@ pub mod render;
 pub mod safety;
 pub mod model;
 pub mod plan;
+pub mod platform;
 pub mod procs;
 pub mod providers;
+pub mod recycle_bin;
 pub mod scan;
 pub mod schedule;
+#[cfg(windows)]
+pub mod task_scheduler;
 pub mod telemetry;
 pub mod tui;
 pub mod update;
+pub mod usn;
 pub mod util;
 pub mod watch;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO: &str = "morajabi/poo";
+#[cfg(windows)]
+pub mod floor_windows;

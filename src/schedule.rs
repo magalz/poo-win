@@ -12,14 +12,21 @@ use crate::scan::ScanOptions;
 use crate::util::{bytes, now, parse_bytes};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Seek, Write};
+use std::path::{Path, PathBuf};
 
 pub const LABEL: &str = "com.morajabi.poo.scheduler";
 
 /// How often launchd wakes the scheduler (the agent's `StartInterval`).
 pub const TICK_SECS: i64 = 900;
+
+#[cfg(windows)]
+const TASK_FOLDER: &str = "\\poo\\";
+#[cfg(windows)]
+const TASK_NAME: &str = "poo-scheduler";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunRecord {
@@ -101,6 +108,7 @@ fn parse_at(s: &str) -> Result<(i64, i64)> {
 }
 
 /// Unix time of HH:MM local time, `days` after the local day of `t`.
+#[cfg(unix)]
 fn local_at(t: i64, days: i64, h: i64, m: i64) -> i64 {
     let t = t as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -112,6 +120,27 @@ fn local_at(t: i64, days: i64, h: i64, m: i64) -> i64 {
     // Let mktime work out daylight saving for the new day.
     tm.tm_isdst = -1;
     unsafe { libc::mktime(&mut tm) as i64 }
+}
+
+/// Unix time of HH:MM local time, `days` after the local day of `t`.
+#[cfg(windows)]
+fn local_at(t: i64, days: i64, h: i64, m: i64) -> i64 {
+    extern "C" {
+        #[link_name = "_localtime64_s"]
+        fn localtime64_s(dest: *mut libc::tm, src: *const i64) -> i32;
+        #[link_name = "_mktime64"]
+        fn mktime64(tm: *mut libc::tm) -> i64;
+    }
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { localtime64_s(&mut tm, &t) } != 0 {
+        return t;
+    }
+    tm.tm_mday += days as i32;
+    tm.tm_hour = h as i32;
+    tm.tm_min = m as i32;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    unsafe { mktime64(&mut tm) }
 }
 
 /// The first HH:MM at or after `t`.
@@ -217,30 +246,47 @@ pub fn presets() -> Vec<(&'static str, &'static str, Schedule)> {
     ]
 }
 
+#[cfg(unix)]
 fn plist_path() -> PathBuf {
     crate::util::home().join("Library/LaunchAgents").join(format!("{}.plist", LABEL))
 }
 
+#[cfg(unix)]
 fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+#[cfg(unix)]
 pub fn agent_installed() -> bool {
     plist_path().exists()
 }
 
+#[cfg(windows)]
+pub fn agent_installed() -> bool {
+    crate::task_scheduler::task_exists(TASK_FOLDER, TASK_NAME).unwrap_or(false)
+}
+
+#[cfg(unix)]
 pub fn agent_loaded() -> bool {
     crate::util::run_capture(&["launchctl", "print", &format!("gui/{}/{}", uid(), LABEL)], 5).is_some()
 }
 
+#[cfg(windows)]
+pub fn agent_loaded() -> bool {
+    crate::task_scheduler::task_loaded(TASK_FOLDER, TASK_NAME).unwrap_or(false)
+}
+
+#[cfg(unix)]
 const HOME_VARS: [&str; 5] = ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"];
 
 /// The variables that pick which config and state a poo run uses.
+#[cfg(unix)]
 fn home_vars() -> Vec<(&'static str, String)> {
     HOME_VARS.iter().filter_map(|v| std::env::var(v).ok().map(|x| (*v, x))).collect()
 }
 
 /// The same variables as written into an installed agent's plist.
+#[cfg(unix)]
 fn plist_home_vars(text: &str) -> Vec<(&'static str, String)> {
     HOME_VARS
         .iter()
@@ -253,34 +299,398 @@ fn plist_home_vars(text: &str) -> Vec<(&'static str, String)> {
         .collect()
 }
 
-/// There is one scheduler agent per user. A run with another config (a test sandbox under
-/// POO_HOME, say) must not replace or remove the agent the real config installed, nor
-/// install one that would clean the real disk on a throwaway config.
-fn agent_conflict() -> Option<String> {
-    let ours = home_vars();
-    if let Ok(text) = std::fs::read_to_string(plist_path()) {
-        if plist_home_vars(&text) != ours {
-            return Some("the scheduler agent belongs to another poo config; not touched (run `poo schedule install` to take it over)".into());
+#[cfg(windows)]
+const HOME_VARS: [&str; 3] = ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR"];
+
+#[cfg(windows)]
+const PROFILE_VARS: [&str; 6] = ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME"];
+
+/// The variables that pick which config and state a poo run uses.
+#[cfg(windows)]
+fn home_vars() -> Vec<(&'static str, String)> {
+    HOME_VARS
+        .iter()
+        .chain(PROFILE_VARS.iter())
+        .filter_map(|v| std::env::var(v).ok().filter(|x| !x.is_empty()).map(|x| (*v, x)))
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_TICK_ARGUMENTS: &str = "schedule tick";
+#[cfg(any(windows, test))]
+const PROFILE_TAG_PREFIX: &str = "poo-scheduler profile: ";
+
+#[cfg(any(windows, test))]
+type EnvMap = BTreeMap<String, String>;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RealProfile {
+    userprofile: String,
+    appdata: String,
+    localappdata: String,
+}
+
+#[cfg(windows)]
+fn known_folder(id: &windows::core::GUID) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    let p = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+    let text = unsafe { p.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+    text.filter(|s| !s.is_empty())
+}
+
+#[cfg(windows)]
+fn real_profile() -> Option<RealProfile> {
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData};
+    Some(RealProfile {
+        userprofile: known_folder(&FOLDERID_Profile)?,
+        appdata: known_folder(&FOLDERID_RoamingAppData)?,
+        localappdata: known_folder(&FOLDERID_LocalAppData)?,
+    })
+}
+
+#[cfg(any(windows, test))]
+fn win_path_key(p: &str) -> String {
+    let raw = p.trim().trim_matches('"').replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut out = String::with_capacity(stripped.len());
+    let mut last_sep = false;
+    for c in stripped.to_ascii_lowercase().chars() {
+        if c == '\\' {
+            if !last_sep {
+                out.push(c);
+            }
+            last_sep = true;
+        } else {
+            out.push(c);
+            last_sep = false;
         }
     }
-    let tmp = std::env::temp_dir();
-    let throwaway = ours.iter().any(|(_, v)| {
-        let p = std::path::Path::new(v);
-        p.starts_with(&tmp) || p.starts_with("/tmp") || p.starts_with("/private/tmp") || p.starts_with("/private/var/folders")
-    });
-    throwaway.then(|| "config lives in a temporary folder; launchd agent not touched".into())
+    while out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    if out.len() == 2 && out.ends_with(':') {
+        out.push('\\');
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn same_win_path(a: &str, b: &str) -> bool {
+    win_path_key(a) == win_path_key(b)
+}
+
+#[cfg(any(windows, test))]
+fn env_map(env: &[(&'static str, String)]) -> EnvMap {
+    env.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
+}
+
+#[cfg(any(windows, test))]
+fn effective_profile_env(raw: &EnvMap, real: &RealProfile) -> EnvMap {
+    let mut out = EnvMap::new();
+    for var in HOME_VARS {
+        if let Some(v) = raw.get(var).filter(|v| !v.is_empty()) {
+            out.insert(var.to_string(), v.clone());
+        }
+    }
+    let pick = |var: &str, canonical: &str| match raw.get(var).map(String::as_str).filter(|v| !v.is_empty()) {
+        Some(v) if same_win_path(v, canonical) => canonical.to_string(),
+        Some(v) => v.to_string(),
+        None => canonical.to_string(),
+    };
+    let userprofile = pick("USERPROFILE", &real.userprofile);
+    let appdata = pick("APPDATA", &real.appdata);
+    let localappdata = pick("LOCALAPPDATA", &real.localappdata);
+    let raw_drive = raw.get("HOMEDRIVE").map(String::as_str).filter(|v| !v.is_empty());
+    let raw_path = raw.get("HOMEPATH").map(String::as_str).filter(|v| !v.is_empty());
+    let raw_home_var = raw.get("HOME").map(String::as_str).filter(|v| !v.is_empty());
+    let effective_home = if raw.get("USERPROFILE").is_some_and(|v| !v.is_empty()) {
+        Some(userprofile.clone())
+    } else if raw_drive.is_some() || raw_path.is_some() {
+        let combined = format!("{}{}", raw_drive.unwrap_or(""), raw_path.unwrap_or(""));
+        Some(if same_win_path(&combined, &real.userprofile) { real.userprofile.clone() } else { combined })
+    } else {
+        raw_home_var.map(|v| {
+            if same_win_path(v, &real.userprofile) { real.userprofile.clone() } else { v.to_string() }
+        })
+    };
+    let profile = effective_home.as_deref().unwrap_or(&real.userprofile);
+    out.insert("USERPROFILE".into(), userprofile);
+    out.insert("APPDATA".into(), appdata);
+    out.insert("LOCALAPPDATA".into(), localappdata);
+    out.insert("HOME".into(), profile.to_string());
+    let (drive, path) = if raw_drive.is_some() || raw_path.is_some() {
+        (raw_drive.unwrap_or("").to_string(), raw_path.unwrap_or("").to_string())
+    } else if profile.len() >= 2 && profile.as_bytes()[1] == b':' {
+        (profile[..2].to_string(), profile[2..].to_string())
+    } else {
+        (String::new(), profile.to_string())
+    };
+    out.insert("HOMEDRIVE".into(), drive);
+    out.insert("HOMEPATH".into(), path);
+    out
+}
+
+#[cfg(any(windows, test))]
+fn profile_override_reason(raw: &EnvMap, real: &RealProfile) -> Option<&'static str> {
+    let get = |k: &str| raw.get(k).map(String::as_str).filter(|v| !v.is_empty());
+    if let Some(v) = get("USERPROFILE") {
+        if !same_win_path(v, &real.userprofile) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    if let Some(v) = get("APPDATA") {
+        if !same_win_path(v, &real.appdata) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    if let Some(v) = get("LOCALAPPDATA") {
+        if !same_win_path(v, &real.localappdata) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    if get("HOMEDRIVE").is_some() || get("HOMEPATH").is_some() {
+        let combined = format!("{}{}", get("HOMEDRIVE").unwrap_or(""), get("HOMEPATH").unwrap_or(""));
+        if !same_win_path(&combined, &real.userprofile) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    let effective_home = get("USERPROFILE")
+        .map(String::from)
+        .or_else(|| {
+            (get("HOMEDRIVE").is_some() || get("HOMEPATH").is_some())
+                .then(|| format!("{}{}", get("HOMEDRIVE").unwrap_or(""), get("HOMEPATH").unwrap_or("")))
+        })
+        .or_else(|| get("HOME").map(String::from));
+    if let Some(home) = effective_home {
+        if !same_win_path(&home, &real.userprofile) {
+            return Some(OVERRIDDEN_PROFILE);
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn profile_tag(env: &EnvMap) -> String {
+    let json = serde_json::to_string(env).unwrap_or_default();
+    let digest = Sha256::digest(json.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+    format!("{}{}", PROFILE_TAG_PREFIX, hex)
+}
+
+#[cfg(any(windows, test))]
+fn description_tag(description: &str) -> Option<String> {
+    let text = description.trim();
+    text.starts_with(PROFILE_TAG_PREFIX).then(|| text.to_string())
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AgentMarker {
+    #[serde(default)]
+    exe: String,
+    #[serde(default)]
+    env: EnvMap,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    task: String,
+}
+
+#[cfg(any(windows, test))]
+fn read_marker_at(path: &Path) -> Option<AgentMarker> {
+    std::fs::read(path).ok().and_then(|d| serde_json::from_slice(&d).ok())
+}
+
+#[cfg(any(windows, test))]
+fn write_marker_at(path: &Path, marker: &AgentMarker) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(marker)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn marker_path() -> PathBuf {
+    state_dir().join("scheduler-agent.json")
+}
+
+#[cfg(windows)]
+fn remove_marker(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("removing scheduler marker"),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn action_matches(installed_path: &str, installed_arguments: &str, exe: &Path) -> bool {
+    let expected = exe.to_string_lossy();
+    let expected = expected.trim().trim_matches('"');
+    let installed_path = installed_path.trim().trim_matches('"');
+    installed_arguments.trim() == WINDOWS_TICK_ARGUMENTS && installed_path.eq_ignore_ascii_case(expected)
+}
+
+/// What to do with the user's scheduler agent: there is one per user, and a run with another
+/// config (a test sandbox under POO_HOME, say) must not replace or remove the agent the real
+/// config installed, nor install one that would clean the real disk on a throwaway config.
+#[cfg(any(unix, windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentPlan {
+    Install,
+    Uninstall,
+    None,
+    Refuse(&'static str),
+}
+
+#[cfg(any(unix, windows, test))]
+const OTHER_PROFILE: &str = if cfg!(windows) {
+    "the scheduler task belongs to another poo config; not touched"
+} else {
+    "the scheduler agent belongs to another poo config; not touched"
+};
+#[cfg(any(unix, windows, test))]
+const TEMP_PROFILE: &str = if cfg!(windows) {
+    "config lives in a temporary folder; scheduler task not touched"
+} else {
+    "config lives in a temporary folder; launchd agent not touched"
+};
+#[cfg(any(windows, test))]
+const OVERRIDDEN_PROFILE: &str = "config or state location is overridden; scheduler task not touched";
+
+#[cfg(any(unix, windows, test))]
+fn path_throwaway(p: &Path, tmp: &Path) -> bool {
+    p.starts_with(tmp) || p.starts_with("/tmp") || p.starts_with("/private/tmp") || p.starts_with("/private/var/folders")
+}
+
+#[cfg(any(unix, test))]
+fn is_throwaway(ours: &[(&'static str, String)], tmp: &Path) -> bool {
+    ours.iter().any(|(_, v)| path_throwaway(Path::new(v), tmp))
+}
+
+#[cfg(any(unix, test))]
+fn plan_agent(
+    ours: &[(&'static str, String)],
+    installed_env: Option<&[(&'static str, String)]>,
+    agent_installed: bool,
+    any_enabled: bool,
+    tmp: &Path,
+) -> AgentPlan {
+    if installed_env.is_some_and(|installed| installed != ours) {
+        return AgentPlan::Refuse(OTHER_PROFILE);
+    }
+    if is_throwaway(ours, tmp) {
+        return AgentPlan::Refuse(TEMP_PROFILE);
+    }
+    if any_enabled {
+        AgentPlan::Install
+    } else if agent_installed {
+        AgentPlan::Uninstall
+    } else {
+        AgentPlan::None
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarkerInfo {
+    exe: String,
+    env: EnvMap,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstalledTask {
+    tag: Option<String>,
+    marker: Option<MarkerInfo>,
+    action_matches: bool,
+}
+
+#[cfg(any(windows, test))]
+fn installed_belongs_to_ours(installed: &InstalledTask, ours_env: &EnvMap, ours_tag: &str, exe: &Path) -> bool {
+    if !installed.action_matches {
+        return false;
+    }
+    if let Some(tag) = &installed.tag {
+        if tag != ours_tag {
+            return false;
+        }
+    }
+    if let Some(marker) = &installed.marker {
+        if &marker.env != ours_env {
+            return false;
+        }
+        if !same_win_path(&marker.exe, &exe.to_string_lossy()) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(windows, test))]
+fn plan_agent_windows(
+    raw: &EnvMap,
+    real: &RealProfile,
+    exe: &Path,
+    installed: Option<&InstalledTask>,
+    any_enabled: bool,
+    tmp: &Path,
+    paths: &[PathBuf],
+) -> AgentPlan {
+    let ours = effective_profile_env(raw, real);
+    let ours_tag = profile_tag(&ours);
+    if let Some(inst) = installed {
+        if !installed_belongs_to_ours(inst, &ours, &ours_tag, exe) {
+            return AgentPlan::Refuse(OTHER_PROFILE);
+        }
+    }
+    if profile_override_reason(raw, real).is_some() {
+        return AgentPlan::Refuse(OVERRIDDEN_PROFILE);
+    }
+    if raw.values().any(|v| path_throwaway(Path::new(v), tmp)) || paths.iter().any(|p| path_throwaway(p, tmp)) {
+        return AgentPlan::Refuse(TEMP_PROFILE);
+    }
+    if HOME_VARS.iter().any(|k| raw.get(*k).is_some_and(|v| !v.is_empty())) {
+        return AgentPlan::Refuse(OVERRIDDEN_PROFILE);
+    }
+    if any_enabled {
+        AgentPlan::Install
+    } else if installed.is_some() {
+        AgentPlan::Uninstall
+    } else {
+        AgentPlan::None
+    }
+}
+
+/// Whether the plist exists, and the config profile it was written for.
+#[cfg(unix)]
+fn agent_state() -> (bool, Option<Vec<(&'static str, String)>>) {
+    let installed = plist_path().exists();
+    let env = std::fs::read_to_string(plist_path()).ok().map(|text| plist_home_vars(&text));
+    (installed, env)
 }
 
 /// Where launchd is missing (Linux), schedules run only from the user's own scheduler.
 pub const NO_LAUNCHD: &str = "poo installs its scheduler with launchd, which this system does not have; schedules are saved, and run when `poo schedule tick` runs: call it every 15 minutes from cron or a systemd user timer";
 
 /// Installs (or refreshes) the launchd agent that runs `poo schedule tick`.
+#[cfg(unix)]
 pub fn install_agent() -> Result<PathBuf> {
     if crate::clean::read_only() {
         bail!("POO_READ_ONLY set: the launchd agent was not installed");
     }
     if !cfg!(target_os = "macos") {
         bail!("{}", NO_LAUNCHD);
+    }
+    let (installed, env) = agent_state();
+    if let AgentPlan::Refuse(why) = plan_agent(&home_vars(), env.as_deref(), installed, true, &std::env::temp_dir()) {
+        bail!("{}", why);
     }
     let bin = std::fs::canonicalize(std::env::current_exe()?)?;
     let log = state_dir().join("scheduler.log");
@@ -327,9 +737,99 @@ pub fn install_agent() -> Result<PathBuf> {
     Ok(p)
 }
 
+#[cfg(windows)]
+fn windows_executable() -> Option<PathBuf> {
+    std::env::current_exe().ok().map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+#[cfg(windows)]
+fn windows_agent_state_at(folder: &str, name: &str, marker: &Path) -> Result<Option<InstalledTask>> {
+    let Some(info) = crate::task_scheduler::query_task(folder, name)
+        .with_context(|| format!("reading Task Scheduler task {}", crate::task_scheduler::task_path(folder, name)))?
+    else {
+        return Ok(None);
+    };
+    let marker_info = read_marker_at(marker).and_then(|m| {
+        if (m.folder.is_empty() || m.folder == folder) && (m.task.is_empty() || m.task == name) {
+            Some(MarkerInfo { exe: m.exe, env: m.env })
+        } else {
+            None
+        }
+    });
+    let tag = description_tag(&info.description);
+    let action_ok = windows_executable().is_some_and(|exe| action_matches(&info.path, &info.arguments, &exe));
+    Ok(Some(InstalledTask { tag, marker: marker_info, action_matches: action_ok }))
+}
+
+#[cfg(windows)]
+fn plan_windows(folder: &str, name: &str, any_enabled: bool, marker: &Path) -> Result<(AgentPlan, Option<InstalledTask>)> {
+    let state = windows_agent_state_at(folder, name, marker)?;
+    let real = real_profile().ok_or_else(|| anyhow!("Task Scheduler: could not determine the Windows profile folders"))?;
+    let raw = env_map(&home_vars());
+    let exe = windows_executable().unwrap_or_default();
+    let paths = vec![crate::config::config_dir(), crate::config::state_dir()];
+    let plan = plan_agent_windows(&raw, &real, &exe, state.as_ref(), any_enabled, &std::env::temp_dir(), &paths);
+    Ok((plan, state))
+}
+
+#[cfg(windows)]
+fn task_display_path(folder: &str, name: &str) -> PathBuf {
+    PathBuf::from(crate::task_scheduler::task_path(folder, name))
+}
+
+#[cfg(windows)]
+fn install_agent_for(folder: &str, name: &str, marker: &Path) -> Result<PathBuf> {
+    if crate::clean::read_only() {
+        bail!("POO_READ_ONLY set: the scheduler task was not installed");
+    }
+    let (plan, _) = plan_windows(folder, name, true, marker)?;
+    if let AgentPlan::Refuse(why) = plan {
+        bail!("{}", why);
+    }
+    let exe = std::fs::canonicalize(std::env::current_exe()?)?;
+    let working_dir = exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::util::home);
+    let real = real_profile().ok_or_else(|| anyhow!("Task Scheduler: could not determine the Windows profile folders"))?;
+    let env = effective_profile_env(&env_map(&home_vars()), &real);
+    let description = profile_tag(&env);
+    let spec = crate::task_scheduler::TaskSpec {
+        folder,
+        name,
+        exe: &exe,
+        arguments: WINDOWS_TICK_ARGUMENTS,
+        working_dir: &working_dir,
+        description: &description,
+    };
+    crate::task_scheduler::install_task(&spec)?;
+    let data = AgentMarker {
+        exe: exe.to_string_lossy().into_owned(),
+        env,
+        folder: folder.to_string(),
+        task: name.to_string(),
+    };
+    if let Err(e) = write_marker_at(marker, &data) {
+        let _ = crate::task_scheduler::uninstall_task(folder, name);
+        return Err(e).context("writing scheduler marker");
+    }
+    Ok(task_display_path(folder, name))
+}
+
+#[cfg(windows)]
+pub fn install_agent() -> Result<PathBuf> {
+    install_agent_for(TASK_FOLDER, TASK_NAME, &marker_path())
+}
+
+#[cfg(unix)]
 pub fn uninstall_agent() -> Result<()> {
     if crate::clean::read_only() {
         bail!("POO_READ_ONLY set: the launchd agent was not touched");
+    }
+    let (installed, env) = agent_state();
+    if let AgentPlan::Refuse(why) = plan_agent(&home_vars(), env.as_deref(), installed, false, &std::env::temp_dir()) {
+        bail!("{}", why);
     }
     let _ = std::process::Command::new("launchctl").args(["bootout", &format!("gui/{}/{}", uid(), LABEL)]).output();
     let p = plist_path();
@@ -339,7 +839,27 @@ pub fn uninstall_agent() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn uninstall_agent_for(folder: &str, name: &str, marker: &Path) -> Result<()> {
+    if crate::clean::read_only() {
+        bail!("POO_READ_ONLY set: the scheduler task was not touched");
+    }
+    let (plan, _) = plan_windows(folder, name, false, marker)?;
+    if let AgentPlan::Refuse(why) = plan {
+        bail!("{}", why);
+    }
+    crate::task_scheduler::uninstall_task(folder, name)?;
+    remove_marker(marker)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn uninstall_agent() -> Result<()> {
+    uninstall_agent_for(TASK_FOLDER, TASK_NAME, &marker_path())
+}
+
 /// Keeps the launchd agent in step with config: installed while any schedule is enabled.
+#[cfg(unix)]
 pub fn sync_agent(cfg: &Config) -> Result<Option<String>> {
     if crate::clean::read_only() {
         return Ok(Some("POO_READ_ONLY set; launchd agent not touched (schedules saved to config only)".into()));
@@ -350,21 +870,51 @@ pub fn sync_agent(cfg: &Config) -> Result<Option<String>> {
     if !cfg!(target_os = "macos") {
         return Ok(cfg.schedule.iter().any(|s| s.enabled).then(|| NO_LAUNCHD.to_string()));
     }
-    if let Some(why) = agent_conflict() {
-        return Ok(Some(why));
-    }
     let any = cfg.schedule.iter().any(|s| s.enabled);
-    if any {
-        let p = install_agent()?;
-        Ok(Some(format!("scheduler agent active ({})", crate::util::tilde(&p))))
-    } else if agent_installed() {
-        uninstall_agent()?;
-        Ok(Some("no enabled schedules; scheduler agent removed".into()))
-    } else {
-        Ok(None)
+    let (installed, env) = agent_state();
+    match plan_agent(&home_vars(), env.as_deref(), installed, any, &std::env::temp_dir()) {
+        AgentPlan::Refuse(why) => Ok(Some(why.into())),
+        AgentPlan::Install => {
+            let p = install_agent()?;
+            Ok(Some(format!("scheduler agent active ({})", crate::util::tilde(&p))))
+        }
+        AgentPlan::Uninstall => {
+            uninstall_agent()?;
+            Ok(Some("no enabled schedules; scheduler agent removed".into()))
+        }
+        AgentPlan::None => Ok(None),
     }
 }
 
+#[cfg(windows)]
+pub fn sync_agent(cfg: &Config) -> Result<Option<String>> {
+    if crate::clean::read_only() {
+        return Ok(Some("POO_READ_ONLY set; scheduler task not touched (schedules saved to config only)".into()));
+    }
+    if std::env::var_os("POO_NO_SCHEDULER").is_some() {
+        return Ok(Some("POO_NO_SCHEDULER set; scheduler task not touched".into()));
+    }
+    if std::env::var_os("POO_NO_LAUNCHD").is_some() {
+        return Ok(Some("POO_NO_LAUNCHD set; scheduler task not touched".into()));
+    }
+    let any = cfg.schedule.iter().any(|s| s.enabled);
+    let marker = marker_path();
+    let (plan, _) = plan_windows(TASK_FOLDER, TASK_NAME, any, &marker)?;
+    match plan {
+        AgentPlan::Refuse(why) => Ok(Some(why.into())),
+        AgentPlan::Install => {
+            let p = install_agent()?;
+            Ok(Some(format!("scheduler task active ({})", p.display())))
+        }
+        AgentPlan::Uninstall => {
+            uninstall_agent()?;
+            Ok(Some("no enabled schedules; scheduler task removed".into()))
+        }
+        AgentPlan::None => Ok(None),
+    }
+}
+
+#[cfg(unix)]
 /// Posts a notification as Poo.app when it is installed, so it carries Poo's icon; osascript
 /// (shown as Script Editor) only when there is no app to post it.
 pub fn notify(title: &str, body: &str) {
@@ -379,6 +929,14 @@ pub fn notify(title: &str, body: &str) {
         title.replace('"', "'")
     );
     let _ = std::process::Command::new("osascript").args(["-e", &script]).output();
+}
+
+#[cfg(windows)]
+pub fn notify(title: &str, body: &str) {
+    if let Err(e) = crate::task_scheduler::notify(title, body) {
+        let _ = std::fs::create_dir_all(state_dir());
+        log_line(&format!("notification failed: {} - {} ({:#})", title, body, e));
+    }
 }
 
 /// Poo.app's executable: the app this CLI is bundled in, else one in an Applications folder.
@@ -476,20 +1034,43 @@ fn run_lock_path() -> PathBuf {
     state_dir().join("run.lock")
 }
 
+/// Writes the holder note into an already locked file, so a waiting clean can say who runs.
+fn write_holder(f: &mut std::fs::File, actor: &str) {
+    let h = Holder { pid: std::process::id(), actor: actor.to_string(), since: now() };
+    if f.set_len(0).is_ok() && f.rewind().is_ok() {
+        let _ = f.write_all(serde_json::to_string(&h).unwrap_or_default().as_bytes());
+    }
+}
+
+/// Opens run.lock exclusively: while a clean holds it a second open fails, and the system
+/// releases it when that process exits.
+#[cfg(windows)]
+fn open_run_lock() -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).share_mode(FILE_SHARE_READ).open(run_lock_path())
+}
+
 impl RunLock {
     /// Takes the lock if nobody holds it.
+    #[cfg(unix)]
     pub fn try_acquire(actor: &str) -> Option<RunLock> {
-        use std::io::{Seek, Write};
         use std::os::unix::io::AsRawFd;
         let _ = std::fs::create_dir_all(state_dir());
         let mut f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(run_lock_path()).ok()?;
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return None;
         }
-        let h = Holder { pid: std::process::id(), actor: actor.to_string(), since: now() };
-        if f.set_len(0).is_ok() && f.rewind().is_ok() {
-            let _ = f.write_all(serde_json::to_string(&h).unwrap_or_default().as_bytes());
-        }
+        write_holder(&mut f, actor);
+        Some(RunLock(f))
+    }
+
+    /// Takes the lock if nobody holds it.
+    #[cfg(windows)]
+    pub fn try_acquire(actor: &str) -> Option<RunLock> {
+        let _ = std::fs::create_dir_all(state_dir());
+        let mut f = open_run_lock().ok()?;
+        write_holder(&mut f, actor);
         Some(RunLock(f))
     }
 
@@ -529,8 +1110,16 @@ impl Drop for RunLock {
 /// Whether a clean holds the run lock now, read without taking it (taking it, even for an
 /// instant, could make a scheduled clean find it busy and skip). A note left by a process
 /// that has exited does not count.
+#[cfg(unix)]
 pub fn clean_running() -> bool {
     holder().is_some_and(|h| h.pid != 0 && h.pid != std::process::id() && unsafe { libc::kill(h.pid as libc::pid_t, 0) } == 0)
+}
+
+/// Whether a clean holds the run lock now, read without taking it.
+#[cfg(windows)]
+pub fn clean_running() -> bool {
+    let held = std::fs::OpenOptions::new().write(true).open(run_lock_path()).is_err();
+    held && holder().is_some_and(|h| h.pid != 0 && h.pid != std::process::id())
 }
 
 /// The current holder of the run lock, if any. Only meaningful while the lock is held.
@@ -702,6 +1291,438 @@ pub fn tick() -> Result<Vec<(String, RunRecord)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sched(every: &str, at: Option<&str>) -> Schedule {
+        Schedule {
+            id: "t".into(),
+            plan: "quick".into(),
+            every: every.into(),
+            at: at.map(String::from),
+            when_free_below: None,
+            target_free: None,
+            max_bytes: None,
+            buckets: vec![],
+            exclude_buckets: vec![],
+            tags: vec![],
+            exclude_tags: vec![],
+            enabled: true,
+            notify: true,
+        }
+    }
+
+    #[test]
+    fn every_parses_units_and_refuses_fast_ones() {
+        assert_eq!(parse_every("30m").unwrap(), 1800);
+        assert_eq!(parse_every(" 6h ").unwrap(), 6 * 3600);
+        assert_eq!(parse_every("1d").unwrap(), 86400);
+        assert_eq!(parse_every("2w").unwrap(), 14 * 86400);
+        assert!(parse_every("14m").is_err());
+        assert!(parse_every("6").is_err());
+        assert!(parse_every("6s").is_err());
+    }
+
+    #[test]
+    fn at_is_a_wall_clock_time() {
+        assert_eq!(parse_at("03:30").unwrap(), (3, 30));
+        assert_eq!(parse_at("0:00").unwrap(), (0, 0));
+        assert!(parse_at("24:00").is_err());
+        assert!(parse_at("3:60").is_err());
+        assert!(parse_at("0330").is_err());
+    }
+
+    #[test]
+    fn a_schedule_without_at_is_due_every_interval() {
+        let s = sched("6h", None);
+        assert_eq!(due_at(&s, Some(1_000), 0, 5_000), 1_000 + 6 * 3600);
+        assert_eq!(due_at(&s, None, 0, 5_000), 5_000);
+    }
+
+    #[test]
+    fn a_slot_keeps_its_wall_clock_across_days() {
+        let t = 1_780_000_000;
+        let slot = local_at(t, 0, 3, 30);
+        assert_eq!(local_at(slot, 0, 3, 30), slot);
+        assert!(slot_from(t, 3, 30) >= t);
+        assert!(slot_before(t, 3, 30) <= t);
+        assert!(local_at(t, 1, 3, 30) > slot);
+        assert!(local_at(t, -1, 3, 30) < slot);
+    }
+
+    #[test]
+    fn an_at_schedule_is_due_at_its_next_slot() {
+        let s = sched("1d", Some("03:30"));
+        let from = 1_780_000_000;
+        assert_eq!(due_at(&s, None, from, from), slot_from(from, 3, 30));
+        let last = local_at(from, 0, 3, 30);
+        let next = due_at(&s, Some(last), from, last);
+        assert!(next > last);
+        assert!(next >= last + 22 * 3600, "next slot {} s after the run", next - last);
+    }
+
+    #[test]
+    fn a_busy_or_not_needed_run_leaves_the_last_run_in_place() {
+        let ran = RunRecord { status: "ran".into(), ..Default::default() };
+        let failed = RunRecord { status: "error".into(), ..Default::default() };
+        let busy = RunRecord { status: "busy".into(), ..Default::default() };
+        let not_needed = RunRecord { status: "not-needed".into(), ..Default::default() };
+        assert!(!records(Some(&ran), &busy));
+        assert!(!records(None, &busy));
+        assert!(records(Some(&ran), &failed));
+        assert!(!records(Some(&ran), &not_needed));
+        assert!(records(Some(&failed), &not_needed));
+        assert!(records(None, &not_needed));
+    }
+
+    fn env_of(pairs: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+        pairs.iter().map(|(k, v)| (*k, (*v).to_string())).collect()
+    }
+
+    #[test]
+    fn a_temporary_profile_never_touches_the_agent() {
+        let under_tmp = env_of(&[("POO_HOME", "/tmp/poo-test")]);
+        let under_sandbox = env_of(&[("POO_HOME", "/sandbox/poo")]);
+        assert_eq!(plan_agent(&under_tmp, None, false, true, Path::new("/tmp")), AgentPlan::Refuse(TEMP_PROFILE));
+        assert_eq!(plan_agent(&under_tmp, None, false, false, Path::new("/tmp")), AgentPlan::Refuse(TEMP_PROFILE));
+        assert_eq!(plan_agent(&under_sandbox, None, false, true, Path::new("/sandbox")), AgentPlan::Refuse(TEMP_PROFILE));
+    }
+
+    #[test]
+    fn another_profiles_agent_is_refused_for_install_and_removal() {
+        let ours = env_of(&[("POO_HOME", "/home/me/.config/poo")]);
+        let theirs = env_of(&[("POO_HOME", "/home/me/.poo-dev")]);
+        assert_eq!(plan_agent(&ours, Some(theirs.as_slice()), true, true, Path::new("/tmp")), AgentPlan::Refuse(OTHER_PROFILE));
+        assert_eq!(plan_agent(&ours, Some(theirs.as_slice()), true, false, Path::new("/tmp")), AgentPlan::Refuse(OTHER_PROFILE));
+    }
+
+    #[test]
+    fn the_matching_profile_installs() {
+        let ours = env_of(&[("POO_HOME", "/home/me/.config/poo"), ("XDG_STATE_HOME", "/home/me/.local/state")]);
+        assert_eq!(plan_agent(&ours, None, false, true, Path::new("/tmp")), AgentPlan::Install);
+        assert_eq!(plan_agent(&ours, Some(ours.as_slice()), true, true, Path::new("/tmp")), AgentPlan::Install);
+    }
+
+    #[test]
+    fn the_matching_profile_uninstalls() {
+        let ours = env_of(&[("POO_HOME", "/home/me/.config/poo")]);
+        assert_eq!(plan_agent(&ours, Some(ours.as_slice()), true, false, Path::new("/tmp")), AgentPlan::Uninstall);
+    }
+
+    #[test]
+    fn nothing_installed_and_no_schedules_does_nothing() {
+        let ours = env_of(&[("POO_HOME", "/home/me/.config/poo")]);
+        assert_eq!(plan_agent(&ours, None, false, false, Path::new("/tmp")), AgentPlan::None);
+    }
+
+    fn map_of(pairs: &[(&str, &str)]) -> EnvMap {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    fn real() -> RealProfile {
+        RealProfile {
+            userprofile: r"C:\Users\me".into(),
+            appdata: r"C:\Users\me\AppData\Roaming".into(),
+            localappdata: r"C:\Users\me\AppData\Local".into(),
+        }
+    }
+
+    fn default_raw() -> EnvMap {
+        map_of(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+            ("HOMEDRIVE", "C:"),
+            ("HOMEPATH", r"\Users\me"),
+            ("HOME", r"C:\Users\me"),
+        ])
+    }
+
+    fn test_exe() -> PathBuf {
+        PathBuf::from(r"C:\Tools\poo.exe")
+    }
+
+    fn installed(tag: Option<String>, marker: Option<MarkerInfo>, action_ok: bool) -> InstalledTask {
+        InstalledTask { tag, marker, action_matches: action_ok }
+    }
+
+    fn matching_marker(env: EnvMap) -> Option<MarkerInfo> {
+        Some(MarkerInfo { exe: r"C:\Tools\poo.exe".into(), env })
+    }
+
+    #[test]
+    fn windows_planner_refuses_temporary_and_overridden_profiles() {
+        let temp = map_of(&[("POO_HOME", "/tmp/poo-test")]);
+        let real = real();
+        let exe = test_exe();
+        assert_eq!(
+            plan_agent_windows(&temp, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(TEMP_PROFILE)
+        );
+        assert_eq!(
+            plan_agent_windows(&temp, &real, &exe, None, false, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(TEMP_PROFILE)
+        );
+        let temp_paths = vec![PathBuf::from("/tmp/poo-state")];
+        assert_eq!(
+            plan_agent_windows(&default_raw(), &real, &exe, None, true, Path::new("/tmp"), &temp_paths),
+            AgentPlan::Refuse(TEMP_PROFILE)
+        );
+        let overridden = map_of(&[("POO_HOME", "/home/me/.poo-alt")]);
+        assert_eq!(
+            plan_agent_windows(&overridden, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OVERRIDDEN_PROFILE)
+        );
+        assert_eq!(
+            plan_agent_windows(&overridden, &real, &exe, None, false, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OVERRIDDEN_PROFILE)
+        );
+        for (key, value) in [
+            ("APPDATA", r"C:\Temp\roaming"),
+            ("LOCALAPPDATA", r"C:\Temp\local"),
+            ("USERPROFILE", r"C:\Temp\profile"),
+            ("HOMEDRIVE", "D:"),
+            ("HOMEPATH", r"\Temp\profile"),
+            ("HOME", r"C:\Temp\home"),
+        ] {
+            let mut raw = default_raw();
+            if key == "HOME" {
+                raw.remove("USERPROFILE");
+                raw.remove("HOMEDRIVE");
+                raw.remove("HOMEPATH");
+            }
+            raw.insert(key.to_string(), value.to_string());
+            assert_eq!(
+                plan_agent_windows(&raw, &real, &exe, None, true, Path::new("/tmp"), &[]),
+                AgentPlan::Refuse(OVERRIDDEN_PROFILE),
+                "overridden {} must be refused",
+                key
+            );
+        }
+        let mut defaults = default_raw();
+        defaults.insert("HOME".into(), "/c/Users/me".into());
+        assert_eq!(
+            plan_agent_windows(&defaults, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Install,
+            "a shell HOME that poo never consults is not an override"
+        );
+    }
+
+    #[test]
+    fn windows_other_profiles_and_foreign_tasks_are_refused() {
+        let real = real();
+        let exe = test_exe();
+        let raw = default_raw();
+        let ours = effective_profile_env(&raw, &real);
+        let theirs = map_of(&[("POO_HOME", "/home/me/.poo-dev")]);
+        let other_tag = installed(Some(profile_tag(&theirs)), None, true);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&other_tag), true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE)
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&other_tag), false, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE)
+        );
+        let other_marker = installed(None, matching_marker(theirs.clone()), true);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&other_marker), true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE)
+        );
+        let foreign_action = installed(None, None, false);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&foreign_action), true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE)
+        );
+        let marker_mismatch = installed(Some(profile_tag(&ours)), matching_marker(theirs), true);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&marker_mismatch), false, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE)
+        );
+        let exe_mismatch = installed(
+            Some(profile_tag(&ours)),
+            Some(MarkerInfo { exe: r"C:\Old\poo.exe".into(), env: ours.clone() }),
+            true,
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&exe_mismatch), true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE),
+            "a marker for another executable is refused"
+        );
+        let tag_with_bad_action = installed(Some(profile_tag(&ours)), None, false);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&tag_with_bad_action), true, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE),
+            "a matching description tag does not excuse a foreign action"
+        );
+        let marker_with_bad_action = installed(None, matching_marker(ours.clone()), false);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&marker_with_bad_action), false, Path::new("/tmp"), &[]),
+            AgentPlan::Refuse(OTHER_PROFILE)
+        );
+    }
+
+    #[test]
+    fn windows_empty_env_values_are_unset_for_the_guard_and_tag() {
+        let real = real();
+        let exe = test_exe();
+        let mut empty = EnvMap::new();
+        for key in [
+            "POO_HOME",
+            "POO_CONFIG_DIR",
+            "POO_STATE_DIR",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "HOME",
+        ] {
+            empty.insert(key.to_string(), String::new());
+        }
+        assert_eq!(
+            effective_profile_env(&empty, &real),
+            effective_profile_env(&default_raw(), &real),
+            "empty values resolve to the real profile exactly like absent ones"
+        );
+        assert_eq!(
+            plan_agent_windows(&empty, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Install
+        );
+        let mut mixed = default_raw();
+        for key in ["POO_HOME", "APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
+            mixed.insert(key.into(), String::new());
+        }
+        assert_eq!(
+            plan_agent_windows(&mixed, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Install,
+            "empty overrides never install a wrong-profile task"
+        );
+    }
+
+    #[test]
+    fn windows_matching_profile_installs_refreshes_and_uninstalls() {
+        let real = real();
+        let raw = default_raw();
+        let exe = test_exe();
+        let ours = effective_profile_env(&raw, &real);
+        let tag = Some(profile_tag(&ours));
+        let matching_tag = installed(tag, None, true);
+        let matching_marker = installed(None, matching_marker(ours.clone()), true);
+        let matching_action = installed(None, None, true);
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, None, true, Path::new("/tmp"), &[]),
+            AgentPlan::Install
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_tag), true, Path::new("/tmp"), &[]),
+            AgentPlan::Install
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_marker), true, Path::new("/tmp"), &[]),
+            AgentPlan::Install
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_tag), false, Path::new("/tmp"), &[]),
+            AgentPlan::Uninstall
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_marker), false, Path::new("/tmp"), &[]),
+            AgentPlan::Uninstall
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, Some(&matching_action), false, Path::new("/tmp"), &[]),
+            AgentPlan::Uninstall
+        );
+        assert_eq!(
+            plan_agent_windows(&raw, &real, &exe, None, false, Path::new("/tmp"), &[]),
+            AgentPlan::None
+        );
+        assert_ne!(
+            profile_tag(&effective_profile_env(&map_of(&[("APPDATA", r"C:\Other")]), &real)),
+            profile_tag(&ours),
+            "profile selectors feed the profile tag"
+        );
+    }
+
+    #[test]
+    fn windows_profile_tag_and_marker_track_the_environment() {
+        let a = map_of(&[("POO_HOME", "C:\\poo"), ("POO_STATE_DIR", "C:\\state")]);
+        let b = map_of(&[("POO_STATE_DIR", "C:\\state"), ("POO_HOME", "C:\\poo")]);
+        let c = map_of(&[("POO_HOME", "C:\\other")]);
+        assert_eq!(profile_tag(&a), profile_tag(&b));
+        assert_ne!(profile_tag(&a), profile_tag(&c));
+        assert!(profile_tag(&a).starts_with(PROFILE_TAG_PREFIX));
+        assert_eq!(description_tag(&profile_tag(&a)), Some(profile_tag(&a)));
+        assert_eq!(description_tag("foreign task"), None);
+        let marker = AgentMarker {
+            exe: "C:\\Tools\\poo.exe".into(),
+            env: a,
+            folder: "\\poo\\".into(),
+            task: "poo-scheduler".into(),
+        };
+        let dir = std::env::temp_dir().join(format!("poo-marker-test-{}", std::process::id()));
+        let path = dir.join("scheduler-agent.json");
+        write_marker_at(&path, &marker).unwrap();
+        assert_eq!(read_marker_at(&path), Some(marker));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_action_match_requires_exe_and_tick_arguments() {
+        let exe = Path::new("C:\\Tools\\poo.exe");
+        assert!(action_matches("c:\\tools\\POO.EXE", "schedule tick", exe));
+        assert!(action_matches("\"C:\\Tools\\poo.exe\"", " schedule tick ", exe));
+        assert!(!action_matches("C:\\Tools\\other.exe", "schedule tick", exe));
+        assert!(!action_matches("C:\\Tools\\poo.exe", "schedule run", exe));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scheduler_agent_round_trip_when_opted_in() {
+        if std::env::var("POO_TEST_TASK_SCHEDULER").as_deref() != Ok("1") {
+            return;
+        }
+        let folder = format!("\\poo-test-{}\\", std::process::id());
+        let name = "poo-scheduler-agent-test";
+        let marker_dir = std::env::temp_dir().join(format!("poo-agent-marker-{}", std::process::id()));
+        let marker = marker_dir.join("scheduler-agent.json");
+        let _ = std::fs::remove_dir_all(&marker_dir);
+        struct Cleanup<'a> {
+            folder: &'a str,
+            name: &'a str,
+            marker_dir: &'a Path,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let marker = self.marker_dir.join("scheduler-agent.json");
+                let _ = uninstall_agent_for(self.folder, self.name, &marker);
+                let _ = crate::task_scheduler::uninstall_task(self.folder, self.name);
+                let _ = std::fs::remove_dir_all(self.marker_dir);
+            }
+        }
+        let _cleanup = Cleanup { folder: &folder, name, marker_dir: &marker_dir };
+        let _ = uninstall_agent_for(&folder, name, &marker);
+        let task = install_agent_for(&folder, name, &marker).expect("install scheduler task");
+        assert_eq!(task, PathBuf::from(crate::task_scheduler::task_path(&folder, name)));
+        assert!(crate::task_scheduler::task_exists(&folder, name).unwrap());
+        assert!(crate::task_scheduler::task_loaded(&folder, name).unwrap());
+        let info = crate::task_scheduler::query_task(&folder, name).unwrap().expect("task info");
+        let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert!(action_matches(&info.path, &info.arguments, &exe), "action {} {}", info.path, info.arguments);
+        assert!(description_tag(&info.description).is_some(), "description {}", info.description);
+        let saved = read_marker_at(&marker).expect("scheduler marker");
+        assert_eq!(saved.folder, folder);
+        assert_eq!(saved.task, name);
+        assert_eq!(saved.exe.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        let state = windows_agent_state_at(&folder, name, &marker).unwrap().expect("installed state");
+        let real = real_profile().expect("real profile");
+        let env = effective_profile_env(&env_map(&home_vars()), &real);
+        assert!(installed_belongs_to_ours(&state, &env, &profile_tag(&env), &exe));
+        uninstall_agent_for(&folder, name, &marker).expect("uninstall scheduler task");
+        assert!(!crate::task_scheduler::task_exists(&folder, name).unwrap());
+        assert!(!marker.exists(), "scheduler marker should be removed");
+        let _ = std::fs::remove_dir_all(&marker_dir);
+    }
+
     use std::path::Path;
 
     #[test]

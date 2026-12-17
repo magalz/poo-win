@@ -107,32 +107,69 @@ fn install_id() -> String {
 
 fn os_version() -> String {
     static V: OnceLock<String> = OnceLock::new();
-    V.get_or_init(|| crate::util::run_capture(&["sw_vers", "-productVersion"], 3).map(|s| s.trim().to_string()).unwrap_or_default()).clone()
+    V.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            crate::util::run_capture(&["sw_vers", "-productVersion"], 3).map(|s| s.trim().to_string()).unwrap_or_default()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            String::new()
+        }
+    })
+    .clone()
+}
+
+fn os_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(windows) {
+        "Windows"
+    } else {
+        "Linux"
+    }
+}
+
+/// The login and full name, and the computer's name, as this platform reports them.
+#[cfg(unix)]
+fn platform_identity() -> Vec<String> {
+    use std::ffi::CStr;
+    let mut w: Vec<String> = vec![];
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() {
+            for p in [(*pw).pw_name, (*pw).pw_gecos] {
+                if !p.is_null() {
+                    w.push(CStr::from_ptr(p).to_string_lossy().to_string());
+                }
+            }
+        }
+        let mut buf = [0 as libc::c_char; 256];
+        if libc::gethostname(buf.as_mut_ptr(), buf.len()) == 0 {
+            w.push(CStr::from_ptr(buf.as_ptr()).to_string_lossy().to_string());
+        }
+    }
+    w
+}
+
+#[cfg(windows)]
+fn platform_identity() -> Vec<String> {
+    ["USERNAME", "USERDOMAIN", "COMPUTERNAME"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .filter(|v| !v.is_empty())
+        .collect()
 }
 
 /// Words that would say who or where: the login and full name, the computer's name.
 fn identity_words() -> &'static [String] {
     static W: OnceLock<Vec<String>> = OnceLock::new();
     W.get_or_init(|| {
-        use std::ffi::CStr;
         let mut w: Vec<String> = vec![];
         if let Some(u) = home().file_name() {
             w.push(u.to_string_lossy().to_string());
         }
-        unsafe {
-            let pw = libc::getpwuid(libc::getuid());
-            if !pw.is_null() {
-                for p in [(*pw).pw_name, (*pw).pw_gecos] {
-                    if !p.is_null() {
-                        w.push(CStr::from_ptr(p).to_string_lossy().to_string());
-                    }
-                }
-            }
-            let mut buf = [0 as libc::c_char; 256];
-            if libc::gethostname(buf.as_mut_ptr(), buf.len()) == 0 {
-                w.push(CStr::from_ptr(buf.as_ptr()).to_string_lossy().to_string());
-            }
-        }
+        w.extend(platform_identity());
         let mut out = vec![];
         for x in w {
             // "Jane Doe" goes whole and word by word; "Janes-MacBook-Pro.local" whole and by label.
@@ -159,7 +196,7 @@ fn item_names(item: &Item) -> Vec<String> {
     let mut v: Vec<String> = vec![item.name.clone()];
     for p in [Some(&item.path), item.project.as_ref(), item.repo.as_ref()].into_iter().flatten() {
         v.push(p.clone());
-        v.extend(p.split('/').map(String::from));
+        v.extend(p.split(['/', '\\']).map(String::from));
     }
     v.retain(|x| x.chars().count() >= 3 && !GENERIC.contains(&x.as_str()));
     v
@@ -188,14 +225,33 @@ fn is_sep(c: char) -> bool {
     c.is_whitespace() || "'\"`()[]{}<>=,;".contains(c)
 }
 
+/// The folders that are this user's home: `home()`, plus the native profile on Windows.
+fn home_roots() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = vec![];
+    let h = home();
+    if h.parent().is_some() {
+        v.push(h);
+    }
+    #[cfg(windows)]
+    if let Some(p) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        if !v.contains(&p) {
+            v.push(p);
+        }
+    }
+    v
+}
+
 /// Whether `cand` (a path with a space in it) names something on disk, or the start of a
 /// name in an existing folder: then the words after the space belong to the path.
 fn path_goes_on(cand: &str) -> bool {
     let cand = cand.trim_end_matches([':', '.', ',', ';']);
-    let p = match cand.strip_prefix('~') {
-        Some(rest) => PathBuf::from(format!("{}{}", home().to_string_lossy(), rest)),
-        None => PathBuf::from(cand),
-    };
+    match cand.strip_prefix('~') {
+        Some(rest) => home_roots().iter().any(|h| on_disk(&PathBuf::from(format!("{}{}", h.to_string_lossy(), rest)))),
+        None => on_disk(&PathBuf::from(cand)),
+    }
+}
+
+fn on_disk(p: &std::path::Path) -> bool {
     if p.exists() {
         return true;
     }
@@ -216,8 +272,9 @@ pub fn scrub_with(s: &str, names: &[String]) -> String {
     for n in ns {
         s = replace_ci(&s, n, if n.contains('/') { "<path>" } else { "<name>" });
     }
-    let h = home().to_string_lossy().to_string();
-    s = s.replace(&h, "~");
+    for h in home_roots() {
+        s = s.replace(&h.to_string_lossy().to_string(), "~");
+    }
     for w in identity_words() {
         s = replace_ci(&s, w, "<name>");
     }
@@ -406,7 +463,7 @@ pub fn record(level: &str, area: &str, message: &str, fingerprint: &[&str], tags
         "tags": t,
         // An explicit placeholder IP keeps Sentry from locating the sender from the connection.
         "user": {"id": install_id(), "ip_address": "0.0.0.0"},
-        "contexts": {"os": {"name": "macOS", "version": os_version()}},
+        "contexts": {"os": {"name": os_name(), "version": os_version()}},
         "sdk": {"name": "poo.telemetry", "version": crate::VERSION},
     });
     let p = queue_dir().join(format!("{}.json", id));
@@ -537,7 +594,6 @@ fn queued() -> Vec<PathBuf> {
 
 /// Starts a detached sender when reports are waiting. Returns at once.
 pub fn flush_in_background() {
-    use std::os::unix::process::CommandExt;
     if !enabled() || queued().is_empty() {
         return;
     }
@@ -547,13 +603,53 @@ pub fn flush_in_background() {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    detach(&mut cmd);
+    let _ = cmd.spawn();
+}
+
+/// Starts the sender in its own session or detached from this console.
+#[cfg(unix)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
             Ok(())
         });
     }
-    let _ = cmd.spawn();
+}
+
+#[cfg(windows)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+}
+
+/// One sender at a time, released when the process exits.
+struct SenderLock(#[allow(dead_code)] std::fs::File);
+
+#[cfg(unix)]
+fn lock_sender() -> Option<SenderLock> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir().join("send.lock")).ok()?;
+    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(SenderLock(f))
+}
+
+#[cfg(windows)]
+fn lock_sender() -> Option<SenderLock> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(dir().join("send.lock"))
+        .ok()?;
+    Some(SenderLock(f))
 }
 
 /// Sends what is queued, one sender at a time. Keeps a report when the network or Sentry
@@ -565,11 +661,7 @@ pub fn flush() -> usize {
         return 0;
     }
     let _ = std::fs::create_dir_all(dir());
-    let Ok(lock) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir().join("send.lock")) else { return 0 };
-    use std::os::unix::io::AsRawFd;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return 0;
-    }
+    let Some(_lock) = lock_sender() else { return 0 };
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(10)))
         .user_agent(format!("poo/{}", crate::VERSION))
@@ -646,9 +738,20 @@ mod tests {
         let names = vec!["acme-billing".to_string(), "Secret Project".to_string()];
         assert_eq!(scrub_with("acme-billing-wip is locked by Secret Project", &names), "<name>-wip is locked by <name>");
         // The user's login is never sent, in any case.
-        let user = home().file_name().unwrap().to_string_lossy().to_string();
-        if user.len() >= 3 {
-            assert!(!scrub(&format!("owned by {}", user.to_uppercase())).to_lowercase().contains(&user.to_lowercase()));
+        if let Some(user) = home().file_name().map(|n| n.to_string_lossy().to_string()) {
+            if user.len() >= 3 {
+                assert!(!scrub(&format!("owned by {}", user.to_uppercase())).to_lowercase().contains(&user.to_lowercase()));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scrub_removes_the_native_profile() {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let profile = profile.to_string_lossy();
+            let s = scrub(&format!("could not erase {}\\dev\\secret-app\\x: Permission denied", profile));
+            assert_eq!(s, "could not erase <path>: Permission denied");
         }
     }
 

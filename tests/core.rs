@@ -54,8 +54,14 @@ fn core_mod_loads_cleanly() {
             assert!(r.action != ActionKind::Command || r.command.is_some(), "{} runs a command it does not have", r.id);
         }
     }
-    for id in ["leftovers.caches", "browser.chrome-old-versions", "xcode.device-support", "git.ignored"] {
+    assert_eq!(cat.rule("git.ignored").unwrap().action, ActionKind::Delete);
+    #[cfg(target_os = "macos")]
+    for id in ["leftovers.caches", "browser.chrome-old-versions", "xcode.device-support"] {
         assert_eq!(cat.rule(id).unwrap().action, ActionKind::Delete, "{}", id);
+    }
+    #[cfg(not(target_os = "macos"))]
+    for id in ["leftovers.caches", "browser.chrome-old-versions", "xcode.device-support"] {
+        assert!(cat.rule(id).is_none(), "{} must not load off macOS", id);
     }
     // Folders no rule explains can be anyone's own work: shown, never cleaned.
     assert!(cat.rule("git.ignored").unwrap().report_only, "git.ignored must be report-only");
@@ -69,9 +75,12 @@ fn artifact_matchers() {
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     assert!(rust.matches_artifact("target", p, &s(&["Cargo.toml", "src"]), &s(&["debug", ".rustc_info.json"])));
     assert!(!rust.matches_artifact("target", p, &s(&["pom.xml"]), &s(&["debug"])));
-    let dd = cat.rule("xcode.custom-derived-data").unwrap();
-    assert!(dd.matches_artifact(".dd", p, &s(&[]), &s(&["Build", "Logs", "Index.noindex"])));
-    assert!(!dd.matches_artifact("docs", p, &s(&[]), &s(&["Build", "Notes"])));
+    #[cfg(target_os = "macos")]
+    {
+        let dd = cat.rule("xcode.custom-derived-data").unwrap();
+        assert!(dd.matches_artifact(".dd", p, &s(&[]), &s(&["Build", "Logs", "Index.noindex"])));
+        assert!(!dd.matches_artifact("docs", p, &s(&[]), &s(&["Build", "Notes"])));
+    }
     let dist = cat.rule("node.dist").unwrap();
     assert!(dist.ignored, "dist must require git-ignored folders");
 }
@@ -80,12 +89,16 @@ fn artifact_matchers() {
 fn config_overrides_merge_by_field() {
     let mut cfg = Config::default();
     cfg.rule_overrides.insert("rust.target".into(), RuleSpec { warm_days: Some(3), ..Default::default() });
+    cfg.disabled_rules.push("node.modules".into());
+    #[cfg(target_os = "macos")]
     cfg.disabled_rules.push("system.app-caches".into());
     cfg.bucket_overrides.insert("junk".into(), BucketSpec { name: Some("Junk drawer".into()), ..Default::default() });
     let cat = catalog::load(&cfg);
     let r = cat.rule("rust.target").unwrap();
     assert_eq!(r.warm_days, 3);
     assert!(!r.names.raw.is_empty(), "override must keep other fields");
+    assert!(!cat.rule("node.modules").unwrap().enabled);
+    #[cfg(target_os = "macos")]
     assert!(!cat.rule("system.app-caches").unwrap().enabled);
     assert_eq!(cat.bucket("junk").unwrap().name, "Junk drawer");
 }
@@ -125,6 +138,7 @@ fn safety_floor_refuses_dangerous_paths() {
 }
 
 #[test]
+#[cfg(unix)]
 fn safety_floor_refuses_symlinks_and_repos() {
     let base = std::env::temp_dir().join(format!("poo-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -268,6 +282,7 @@ fn risky_artifact_matchers() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn browser_caches_split_by_permission() {
     let cat = catalog::load(&Config::default());
     for b in ["chrome", "brave", "edge", "arc", "dia", "vivaldi", "opera", "helium", "comet", "chromium", "firefox", "zen", "firefox-forks"] {
@@ -366,35 +381,41 @@ fn versions_keep_newest_per_folder_by_os_version() {
     assert!(version_key("10.0 (14A345)") > version_key("9.3.5 (13G36)"), "numeric, not string, order");
     assert!(version_key("Current").is_none());
 
-    let base = std::env::temp_dir().join(format!("poo-versions-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    for (dir, names) in [
-        ("iOS DeviceSupport", &["16.4 (20E247)", "17.5 (21F79)", "18.1 (22B83)", "9.3 (13E233)"][..]),
-        ("watchOS DeviceSupport", &["Watch6,1 10.5 (21T576)"][..]),
-    ] {
-        for n in names {
-            std::fs::create_dir_all(base.join(dir).join(n)).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let base = std::env::temp_dir().join(format!("poo-versions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for (dir, names) in [
+            ("iOS DeviceSupport", &["16.4 (20E247)", "17.5 (21F79)", "18.1 (22B83)", "9.3 (13E233)"][..]),
+            ("watchOS DeviceSupport", &["Watch6,1 10.5 (21T576)"][..]),
+        ] {
+            for n in names {
+                std::fs::create_dir_all(base.join(dir).join(n)).unwrap();
+            }
         }
+        let cat = catalog::load(&Config::default());
+        let mut rule = cat.rule("xcode.device-support").unwrap().clone();
+        rule.params.insert("path".into(), toml::Value::Array(vec![toml::Value::String(format!("{}/*DeviceSupport", base.display()))]));
+        let names: Vec<String> = poo::providers::versions(&rule).into_iter().map(|r| r.name).collect();
+        assert_eq!(names.len(), 2, "{:?}", names);
+        assert!(names.contains(&"16.4 (20E247)".to_string()) && names.contains(&"9.3 (13E233)".to_string()), "{:?}", names);
+        // A folder with a name it cannot order keeps everything.
+        std::fs::create_dir_all(base.join("iOS DeviceSupport/Unknown")).unwrap();
+        assert!(poo::providers::versions(&rule).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
-    let cat = catalog::load(&Config::default());
-    let mut rule = cat.rule("xcode.device-support").unwrap().clone();
-    rule.params.insert("path".into(), toml::Value::Array(vec![toml::Value::String(format!("{}/*DeviceSupport", base.display()))]));
-    let names: Vec<String> = poo::providers::versions(&rule).into_iter().map(|r| r.name).collect();
-    assert_eq!(names.len(), 2, "{:?}", names);
-    assert!(names.contains(&"16.4 (20E247)".to_string()) && names.contains(&"9.3 (13E233)".to_string()), "{:?}", names);
-    // A folder with a name it cannot order keeps everything.
-    std::fs::create_dir_all(base.join("iOS DeviceSupport/Unknown")).unwrap();
-    assert!(poo::providers::versions(&rule).is_empty());
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn offline_music_and_running_dlx_are_protected() {
     let cat = catalog::load(&Config::default());
-    let sp = cat.rule("app.spotify-cache").unwrap();
-    assert!(sp.exclude.matches("Data"), "Spotify's offline storage is never in the cache rule");
-    assert!(sp.paths.iter().all(|p| !p.contains("PersistentCache")));
-    assert_eq!(cat.rule("app.spotify-offline").unwrap().tier, Some(Tier::Review));
+    #[cfg(target_os = "macos")]
+    {
+        let sp = cat.rule("app.spotify-cache").unwrap();
+        assert!(sp.exclude.matches("Data"), "Spotify's offline storage is never in the cache rule");
+        assert!(sp.paths.iter().all(|p| !p.contains("PersistentCache")));
+        assert_eq!(cat.rule("app.spotify-offline").unwrap().tier, Some(Tier::Review));
+    }
     assert!(cat.rule("pnpm.metadata-cache").unwrap().exclude.matches("dlx"));
     assert!(cat.rule("pnpm.dlx-cache").unwrap().running_apps.iter().any(|a| a == "pnpm"));
     // Catch-all rules sort after every specific rule.
@@ -406,14 +427,22 @@ fn offline_music_and_running_dlx_are_protected() {
 fn elsewhere_rules_are_report_only() {
     let cat = catalog::load(&Config::default());
     let aware: Vec<_> = cat.rules.iter().filter(|r| r.id.starts_with("aware.")).collect();
-    assert!(aware.len() >= 7);
-    for r in aware {
+    for r in &aware {
         assert!(r.report_only, "{} must be report-only", r.id);
         assert!(r.recommend.is_some(), "{} must say where to manage it", r.id);
     }
-    // Partial Steam downloads are the one cleanable piece, and only while Steam is closed.
-    let steam = cat.rule("app.steam-partial-downloads").unwrap();
-    assert!(!steam.report_only && !steam.running_apps.is_empty());
+    #[cfg(target_os = "macos")]
+    {
+        assert!(aware.len() >= 7);
+        // Partial Steam downloads are the one cleanable piece, and only while Steam is closed.
+        let steam = cat.rule("app.steam-partial-downloads").unwrap();
+        assert!(!steam.report_only && !steam.running_apps.is_empty());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(aware.is_empty(), "mac-only awareness rules must not load off macOS");
+        assert!(cat.rule("app.steam-partial-downloads").is_none());
+    }
 }
 
 #[test]

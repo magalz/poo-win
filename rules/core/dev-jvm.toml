@@ -289,6 +289,7 @@ description = "Git dependencies of the Clojure CLI, its user classpath cache and
 
 [[rule]]
 id = "scala.cli-cache"
+os = ["macos"]
 name = "Scala CLI cache"
 bucket = "caches"
 group = "JVM"
@@ -322,6 +323,7 @@ description = "Mill's build output and cache. Only when git ignores it."
 
 [[rule]]
 id = "android.sdk-build-tools"
+os = ["macos"]
 name = "Old Android build-tools"
 bucket = "android"
 group = "Android SDK"
@@ -340,6 +342,7 @@ recommend = "Projects that set buildToolsVersion need that exact version; the An
 
 [[rule]]
 id = "android.sdk-platforms"
+os = ["macos"]
 name = "Old Android platforms"
 bucket = "android"
 group = "Android SDK"
@@ -358,6 +361,7 @@ recommend = "Keep the compileSdk levels of the projects you build."
 
 [[rule]]
 id = "android.sdk-ndk"
+os = ["macos"]
 name = "Old Android NDKs"
 bucket = "android"
 group = "Android SDK"
@@ -376,6 +380,7 @@ recommend = "React Native and Flutter pin an ndkVersion; keep the ones your proj
 
 [[rule]]
 id = "android.sdk-cmake"
+os = ["macos"]
 name = "Old Android CMake versions"
 bucket = "android"
 group = "Android SDK"
@@ -393,6 +398,7 @@ description = "CMake builds installed through the Android SDK, other than the ne
 
 [[rule]]
 id = "android.sdk-sources"
+os = ["macos"]
 name = "Android SDK sources"
 bucket = "android"
 group = "Android SDK"
@@ -410,6 +416,7 @@ description = "Framework sources per API level, used only for browsing in the ID
 
 [[rule]]
 id = "android.sdk-ndk-bundle"
+os = ["macos"]
 name = "Legacy ndk-bundle"
 bucket = "android"
 group = "Android SDK"
@@ -424,6 +431,7 @@ description = "The pre-side-by-side NDK location. Current Android Gradle Plugin 
 
 [[rule]]
 id = "android.sdk-temp"
+os = ["macos"]
 name = "Android SDK download leftovers"
 bucket = "junk"
 group = "Installers"
@@ -451,6 +459,7 @@ description = "The automatic Quick Boot snapshot of each emulator (RAM image, of
 
 [[rule]]
 id = "android.studio-logs"
+os = ["macos"]
 name = "Android Studio logs"
 bucket = "junk"
 group = "Logs"
